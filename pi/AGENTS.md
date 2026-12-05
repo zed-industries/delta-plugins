@@ -1,0 +1,32 @@
+# Delta for Pi
+
+`@zed-industries/delta-pi` (v2) is a ground-up rewrite built around a harness-agnostic TypeScript `core/` designed to be shared with Claude Code later, with thin harness adapters (`pi/`, and Claude Code later) handling I/O, UI, and session locks.
+
+## Non-negotiables (why v2 exists)
+
+- **Never block the user's session:** Sync failures, Delta restarts, slow CLI calls, unhealthy checkouts, or active shares must never drop prompts. Harness hooks fail open.
+- **Unconditional pause:** Pausing must succeed from every active state, cancel in-flight ops cleanly, and leave mounted folders intact on disk.
+- **Eventual automatic recovery:** Transient and self-healable failures (network drops, Delta restarts/updates, stopped mounts) recover on their own without waiting for a prompt or manual command.
+- **Strict sequence integrity:** Producer sequences are strictly monotonic, written atomically (Maildir spool + `delta thread ingest`), never reset, and never lost or duplicated across crashes or concurrent processes.
+- **Single org-policy gate:** Every checkout attachment path enforces `.delta/settings.json` organization matching through one chokepoint.
+- **Low state cardinality:** Model phases with hierarchical discriminated unions instead of flat optional flags or parallel booleans so illegal combinations are unrepresentable.
+
+If investigating a class of bug surfaces a new non-negotiable, suggest adding it here and ask the user first.
+
+## Architecture & coding conventions
+
+- **Fewer concepts, fewer jumps, less state.** Earn every abstraction, type, helper, state, and dependency through present use; collapse types that only rename or mirror an existing shape, and prefer standard/platform primitives over local re-implementations.
+- **Plain names matched to generality.** Name things for what they are (no `Machine`, `Domain*`, or legacy `Binding`). Don't give a single-purpose event or helper a generic name — either make it genuinely generic or name it for its concrete use.
+- **Synchronous transitions, effects as data.** Core classes own encapsulated mutable `#state` (exposed via `get state(): Readonly<State>`), mutate in place inside `step(event)`, prefer `null` over adding/deleting keys, and return `{ effects, notices }`. Inject environment dependencies like `Clock` at construction; keep process/runtime concerns (persistence, shutdown) at the runtime boundary unless domain state depends on them.
+- **Discriminated unions use `tag`.** Use `switch (x.tag)` (without `default:`) when branching across multiple variants so ESLint catches missing cases; single-variant early guards can stay `if`.
+- **Branded IDs.** Brand distinct identifiers (`core/ids.ts`) with a private `unique symbol` so they cannot be mixed up.
+- **Uniform async completions.** Complete async ops with one `*_result` event carrying `Result<T, E>` and a monotonic `opId` to discard stale completions.
+- **Top-down file order & spacing.** Put primary types and the main class first, private constants and helpers below. Use blank lines between `switch` cases, after guards, and between logical blocks.
+- **Minimal comments.** Comment only non-obvious constraints (protocol, safety, platform quirks); skip comments that restate code or implementation details.
+
+## Testing & checks
+
+- **Test through public seams.** Never add production APIs or defensive cloning solely for tests; let tests clone (`structuredClone(session.state)`) when capturing `before` snapshots.
+- **Prefer `fast-check` invariants over overlapping examples.** Assert per-step invariants and quiescence recovery after transient faults heal. Infer action union types directly from arbitraries (`fc.record({ tag: fc.constant(...) })`), and fuzz realistic failure/time regimes (stale async results, transient vs permanent errors, crash/restart from JSON, and same-ms to multi-hour sleep clock jumps).
+- **Environment & checks:** Requires Node `>=22.19.0` (`nix develop -c <command>` when Nix is available, otherwise `npm ci`). Run `npm run format` before committing; run `npm run verify` (or targeted `check`, `lint`, `test`) when changes could affect types, lint, or behavior — not mechanically after unrelated edits.
+
