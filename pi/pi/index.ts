@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../core/ids.ts";
+import type { OpId } from "../core/ids.ts";
 import { createDeltaCli } from "../core/runtime/cli.ts";
 import type { ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
 import { Session } from "../core/session.ts";
@@ -14,19 +15,13 @@ export default function delta(pi: ExtensionAPI): void {
   });
 
   let session: Session | null = null;
-  const timers = new Set<ReturnType<typeof setTimeout>>();
-  const inFlight = new Set<AbortController>();
+  const handles = new Map<OpId, () => void>();
 
   const clearHandles = () => {
-    for (const timer of timers) {
-      clearTimeout(timer);
+    for (const cancel of handles.values()) {
+      cancel();
     }
-    timers.clear();
-
-    for (const controller of inFlight) {
-      controller.abort();
-    }
-    inFlight.clear();
+    handles.clear();
   };
 
   const runEffects = (effects: Effect[], current: Session, ctx: ExtensionContext) => {
@@ -34,10 +29,10 @@ export default function delta(pi: ExtensionAPI): void {
       switch (effect.tag) {
         case "create_thread": {
           const controller = new AbortController();
-          inFlight.add(controller);
+          handles.set(effect.opId, () => controller.abort());
 
           void cli.createThread(effect.producerId, controller.signal).then((result) => {
-            inFlight.delete(controller);
+            handles.delete(effect.opId);
             if (session !== current) return;
 
             dispatch({ tag: "thread_create_result", opId: effect.opId, result }, ctx);
@@ -48,7 +43,7 @@ export default function delta(pi: ExtensionAPI): void {
         case "schedule_timer": {
           const delayMs = Math.max(0, effect.at - Date.now());
           const timer = setTimeout(() => {
-            timers.delete(timer);
+            handles.delete(effect.opId);
             if (session !== current) return;
 
             dispatch(effect.event, ctx);
@@ -56,7 +51,16 @@ export default function delta(pi: ExtensionAPI): void {
 
           // Avoid keeping Node alive if Pi exits without firing session_shutdown.
           timer.unref();
-          timers.add(timer);
+          handles.set(effect.opId, () => clearTimeout(timer));
+          break;
+        }
+
+        case "cancel": {
+          const cancel = handles.get(effect.opId);
+          if (cancel !== undefined) {
+            handles.delete(effect.opId);
+            cancel();
+          }
           break;
         }
       }

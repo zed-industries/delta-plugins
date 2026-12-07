@@ -50,8 +50,8 @@ describe("Session lifecycle", () => {
           session,
           emittedCreates: [] as OpId[],
           pendingCreates: new Set<OpId>(),
-          emittedTimerEvents: [] as SessionEvent[],
-          pendingTimers: [] as { at: number; event: SessionEvent }[],
+          emittedTimers: [] as { opId: OpId; event: SessionEvent }[],
+          pendingTimers: new Map<OpId, { at: number; event: SessionEvent }>(),
         });
 
         let runtime = createRuntime(new Session(clock));
@@ -71,8 +71,13 @@ describe("Session lifecycle", () => {
 
               case "schedule_timer":
                 expect(effect.at).toBeGreaterThan(now);
-                runtime.emittedTimerEvents.push(effect.event);
-                runtime.pendingTimers.push({ at: effect.at, event: effect.event });
+                runtime.emittedTimers.push({ opId: effect.opId, event: effect.event });
+                runtime.pendingTimers.set(effect.opId, { at: effect.at, event: effect.event });
+                break;
+
+              case "cancel":
+                runtime.pendingCreates.delete(effect.opId);
+                runtime.pendingTimers.delete(effect.opId);
                 break;
             }
           }
@@ -118,21 +123,24 @@ describe("Session lifecycle", () => {
               expect(result.notices).toEqual([]);
             }
           }
+
+          // Invariant 4: live runtime handles stay in 1-to-1 sync with Session state (no leaked ops/timers).
+          const expectedCreates = after.tag === "active" && after.thread.tag === "creating" ? [after.thread.opId] : [];
+          const expectedTimers =
+            after.tag === "active" && after.thread.tag === "create_backoff" ? [after.thread.opId] : [];
+          expect([...runtime.pendingCreates]).toEqual(expectedCreates);
+          expect([...runtime.pendingTimers.keys()]).toEqual(expectedTimers);
         };
 
         const fireDueTimers = () => {
-          const remaining: { at: number; event: SessionEvent }[] = [];
           const due: SessionEvent[] = [];
 
-          for (const timer of runtime.pendingTimers) {
+          for (const [opId, timer] of [...runtime.pendingTimers]) {
             if (timer.at <= now) {
+              runtime.pendingTimers.delete(opId);
               due.push(timer.event);
-            } else {
-              remaining.push(timer);
             }
           }
-
-          runtime.pendingTimers = remaining;
 
           for (const event of due) {
             dispatch(event);
@@ -194,10 +202,11 @@ describe("Session lifecycle", () => {
             }
 
             case "fire_stale_timer": {
-              if (runtime.emittedTimerEvents.length === 0) break;
+              if (runtime.emittedTimers.length === 0) break;
 
-              const event = runtime.emittedTimerEvents[action.pickIndex % runtime.emittedTimerEvents.length]!;
-              dispatch(event);
+              const timer = runtime.emittedTimers[action.pickIndex % runtime.emittedTimers.length]!;
+              runtime.pendingTimers.delete(timer.opId);
+              dispatch(timer.event);
               break;
             }
           }
@@ -205,12 +214,12 @@ describe("Session lifecycle", () => {
 
         // Quiescence: heal transient faults, advance clock past pending timers, and resolve all creates.
         let steps = 0;
-        while (runtime.pendingTimers.length > 0 || runtime.pendingCreates.size > 0) {
+        while (runtime.pendingTimers.size > 0 || runtime.pendingCreates.size > 0) {
           steps += 1;
           expect(steps).toBeLessThan(20);
 
-          if (runtime.pendingTimers.length > 0) {
-            const nextAt = Math.min(...runtime.pendingTimers.map((t) => t.at));
+          if (runtime.pendingTimers.size > 0) {
+            const nextAt = Math.min(...[...runtime.pendingTimers.values()].map((t) => t.at));
             now = Math.max(now, nextAt);
             fireDueTimers();
           }

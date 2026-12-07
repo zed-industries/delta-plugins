@@ -43,7 +43,8 @@ export type SessionEvent =
 
 export type Effect =
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; visibility: Visibility }
-  | { tag: "schedule_timer"; at: number; event: SessionEvent };
+  | { tag: "schedule_timer"; opId: OpId; at: number; event: SessionEvent }
+  | { tag: "cancel"; opId: OpId };
 
 export type Notice = { tag: "thread_create_failed"; reason: string };
 
@@ -109,6 +110,7 @@ export class Session {
           case "active":
             this.#state.visibility = event.visibility;
             if (this.#state.thread.tag === "create_backoff") {
+              effects.push({ tag: "cancel", opId: this.#state.thread.opId });
               this.#retryCreateThread(1, effects);
             }
             break;
@@ -137,6 +139,7 @@ export class Session {
 
           effects.push({
             tag: "schedule_timer",
+            opId: timerOpId,
             at: retryAt,
             event: { tag: "retry_create_thread", opId: timerOpId },
           });
@@ -157,6 +160,10 @@ export class Session {
 
       case "pause": {
         if (this.#state.tag !== "active") break;
+
+        if (this.#state.thread.tag === "creating" || this.#state.thread.tag === "create_backoff") {
+          effects.push({ tag: "cancel", opId: this.#state.thread.opId });
+        }
 
         this.#state = {
           tag: "paused",

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -69,4 +69,101 @@ describe("Pi + Delta E2E", () => {
       await pi.stop();
     }
   });
+
+  it("pauses and resumes an active shared session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+    tempDirs.push(dir);
+
+    const pi = await startPi({ dir, env: delta.env });
+
+    try {
+      await pi.client.prompt("/delta-share");
+      await pi.waitForStatus("Delta: org");
+
+      await pi.client.prompt("/delta-pause");
+      await pi.waitForStatus("Delta: paused");
+
+      await pi.client.prompt("/delta-resume");
+      await pi.waitForStatus("Delta: org");
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("cancels an in-flight create on /delta-pause and creates the thread on /delta-resume", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+    tempDirs.push(dir);
+
+    const pidFile = join(dir, "first-create.pid");
+    const wrapper = writeStallOnceWrapper(dir, pidFile, delta.env.DELTA_CLI!);
+    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper } });
+
+    try {
+      const { sessionId } = await pi.client.getState();
+
+      await pi.client.prompt("/delta-share");
+      await pi.waitForStatus("Delta: connecting...");
+      await waitUntil(() => existsSync(pidFile), "stalled delta wrapper to start");
+
+      const stalledPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(isProcessAlive(stalledPid)).toBe(true);
+
+      await pi.client.promptAndWait("while connecting");
+      expect(await pi.client.getLastAssistantText()).toBe("Echo: while connecting");
+
+      await pi.client.prompt("/delta-pause");
+      await pi.waitForStatus("Delta: paused");
+      await waitUntil(() => !isProcessAlive(stalledPid), "in-flight delta process to be aborted on pause");
+
+      await pi.client.prompt("/delta-resume");
+      await pi.waitForStatus("Delta: org");
+
+      const created = delta.runJson(["thread", "create", "--source", "pi", "--external-id", sessionId]) as {
+        thread_id: string;
+        created: boolean;
+      };
+      expect(created.created).toBe(false);
+    } finally {
+      await pi.stop();
+    }
+  });
 });
+
+function writeStallOnceWrapper(dir: string, pidFile: string, realDelta: string): string {
+  const wrapperPath = join(dir, "delta-wrapper.sh");
+  const script = `#!/bin/sh
+if [ ! -f ${shellQuote(pidFile)} ]; then
+  echo $$ > ${shellQuote(pidFile)}
+  exec sleep 30
+fi
+exec ${shellQuote(realDelta)} "$@"
+`;
+  writeFileSync(wrapperPath, script, { mode: 0o755 });
+  chmodSync(wrapperPath, 0o755);
+  return wrapperPath;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntil(predicate: () => boolean, description: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${description}`);
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
