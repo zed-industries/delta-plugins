@@ -112,6 +112,89 @@ describe("Pi + Delta E2E", () => {
       await pi.stop();
     }
   });
+
+  it("restores shared and paused state across Pi restarts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+    tempDirs.push(dir);
+
+    const first = await startPi({ dir, env: delta.env });
+    let sessionId: string;
+    let sessionFile: string;
+
+    try {
+      const state = await first.client.getState();
+      sessionId = state.sessionId;
+      sessionFile = state.sessionFile!;
+      expect(sessionFile).toBeTruthy();
+
+      await first.client.promptAndWait("hi");
+      await first.client.prompt("/delta-share");
+      await first.waitForStatus("Delta: org");
+    } finally {
+      await first.stop();
+    }
+
+    const second = await startPi({ dir, env: delta.env, sessionFile });
+    try {
+      expect((await second.client.getState()).sessionId).toBe(sessionId);
+      await second.waitForStatus("Delta: org");
+
+      const threads = delta.runJson(["thread", "list"]) as { id: string; external_id?: string }[];
+      expect(threads.filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
+
+      await second.client.prompt("/delta-pause");
+      await second.waitForStatus("Delta: paused");
+    } finally {
+      await second.stop();
+    }
+
+    const third = await startPi({ dir, env: delta.env, sessionFile });
+    try {
+      expect((await third.client.getState()).sessionId).toBe(sessionId);
+      await third.waitForStatus("Delta: paused");
+
+      await third.client.prompt("/delta-resume");
+      await third.waitForStatus("Delta: org");
+    } finally {
+      await third.stop();
+    }
+  });
+
+  it("recovers an interrupted thread creation after a Pi restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+    tempDirs.push(dir);
+
+    const pidFile = join(dir, "first-create.pid");
+    const wrapper = writeStallOnceWrapper(dir, pidFile, delta.env.DELTA_CLI!);
+
+    const first = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper } });
+    let sessionId: string;
+    let sessionFile: string;
+
+    try {
+      const state = await first.client.getState();
+      sessionId = state.sessionId;
+      sessionFile = state.sessionFile!;
+
+      await first.client.promptAndWait("hi");
+      await first.client.prompt("/delta-share");
+      await first.waitForStatus("Delta: connecting...");
+      await waitUntil(() => existsSync(pidFile), "stalled delta wrapper to start");
+    } finally {
+      await first.stop();
+    }
+
+    const second = await startPi({ dir, env: delta.env, sessionFile });
+    try {
+      expect((await second.client.getState()).sessionId).toBe(sessionId);
+      await second.waitForStatus("Delta: org");
+
+      const threads = delta.runJson(["thread", "list"]) as { id: string; external_id?: string }[];
+      expect(threads.filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
+    } finally {
+      await second.stop();
+    }
+  });
 });
 
 function writeStallOnceWrapper(dir: string, pidFile: string, realDelta: string): string {

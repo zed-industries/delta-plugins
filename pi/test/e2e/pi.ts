@@ -14,6 +14,7 @@ export type PiHandle = {
 export type StartPiOptions = {
   dir: string;
   env?: Record<string, string>;
+  sessionFile?: string;
 };
 
 export async function startPi(options: StartPiOptions): Promise<PiHandle> {
@@ -22,12 +23,17 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(agentDir, { recursive: true });
 
+  const args = ["-ne", "-e", EXTENSION_PATH, "-e", FAUX_MODEL_PATH, "--session-dir", sessionDir];
+  if (options.sessionFile !== undefined) {
+    args.push("--session", options.sessionFile);
+  }
+
   const client = new RpcClient({
     cliPath: PI_CLI_PATH,
     cwd: options.dir,
     provider: "faux",
     model: "faux-1",
-    args: ["-ne", "-e", EXTENSION_PATH, "-e", FAUX_MODEL_PATH, "--session-dir", sessionDir],
+    args,
     env: {
       ...options.env,
       PI_CODING_AGENT_DIR: agentDir,

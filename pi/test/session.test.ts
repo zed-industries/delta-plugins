@@ -169,8 +169,11 @@ describe("Session lifecycle", () => {
             case "restart": {
               const saved = JSON.parse(diskJson) as SessionState;
               const restored = Session.restore(saved, clock);
-              runtime = createRuntime(restored.session);
-              applyEffects(restored.effects);
+              expect(restored.ok).toBe(true);
+              if (!restored.ok) break;
+
+              runtime = createRuntime(restored.value.session);
+              applyEffects(restored.value.effects);
 
               const state = runtime.session.state;
               expect(state.tag).toBe(saved.tag);
