@@ -16,18 +16,21 @@ If investigating a class of bug surfaces a new non-negotiable, suggest adding it
 ## Architecture & coding conventions
 
 - **Fewer concepts, fewer jumps, less state.** Earn every abstraction, type, helper, state, and dependency through present use; collapse types that only rename or mirror an existing shape, and prefer standard/platform primitives over local re-implementations.
-- **Plain names matched to generality.** Name things for what they are (no `Machine`, `Domain*`, or legacy `Binding`). Don't give a single-purpose event or helper a generic name — either make it genuinely generic or name it for its concrete use.
-- **Synchronous transitions, effects as data.** Core classes own encapsulated mutable `#state` (exposed via `get state(): Readonly<State>`), mutate in place inside `step(event)`, prefer `null` over adding/deleting keys, and return `{ effects, notices }`. Inject environment dependencies like `Clock` at construction; keep process/runtime concerns (persistence, shutdown) at the runtime boundary unless domain state depends on them.
+- **Plain names matched to generality.** Name things for what they are (no `Machine`, `Domain*`, or legacy `Binding`). Name single-purpose events and helpers for their concrete use. Split functions when a mode argument hides distinct paths.
+- **Synchronous transitions, effects as data.** Core classes own encapsulated mutable `#state` (exposed via `get state(): Readonly<State>`), mutate in place inside `step(event)`, prefer `null` over adding/deleting keys, and return `{ effects, notices }`. Inject dependencies like `Clock` at construction. Core decides what to start, cancel, and retry.
+- **Adapters own I/O.** Run effects and own their handles. Pass the hook's context through instead of caching it. Only guard against races the host actually allows. Keep persistence and shutdown at the runtime boundary unless domain state depends on them.
 - **Discriminated unions use `tag`.** Use `switch (x.tag)` (without `default:`) when branching across multiple variants so ESLint catches missing cases; single-variant early guards can stay `if`.
 - **Branded IDs.** Brand distinct identifiers (`core/ids.ts`) with a private `unique symbol` so they cannot be mixed up.
 - **Uniform async completions.** Complete async ops with one `*_result` event carrying `Result<T, E>` and a monotonic `opId` to discard stale completions.
-- **Top-down file order & spacing.** Put primary types and the main class first, private constants and helpers below. Use blank lines between `switch` cases, after guards, and between logical blocks.
+- **Errors.** Return `Result` for failures callers are expected to handle. Don't throw from state transitions. Catch unexpected exceptions at the command or hook boundary so the user can keep working.
+- **Persistence.** Use async disk I/O. Coalesce saves when only the latest snapshot matters, and flush it on shutdown.
+- **Top-down file order & spacing.** Lead with the module's main concept, then show the types and helpers it uses. Keep short exit guards inline; brace branches that do work. Use blank lines between `switch` cases, after guards, and between distinct steps.
 - **Minimal comments.** Comment only non-obvious constraints (protocol, safety, platform quirks); skip comments that restate code or implementation details.
 
 ## Testing & checks
 
 - **Test through public seams.** Never add production APIs or defensive cloning solely for tests; let tests clone (`structuredClone(session.state)`) when capturing `before` snapshots.
 - **Prefer `fast-check` invariants over overlapping examples.** Assert per-step invariants and quiescence recovery after transient faults heal. Infer action union types directly from arbitraries (`fc.record({ tag: fc.constant(...) })`), and fuzz realistic failure/time regimes (stale async results, transient vs permanent errors, crash/restart from JSON, and same-ms to multi-hour sleep clock jumps).
-- **Skip mock-fixture CLI unit tests.** Unless parsing logic is genuinely non-trivial, verify CLI commands end-to-end against the real `delta` binary rather than hand-written fixtures that can drift from it.
+- **Test real workflows.** Drive real Pi commands and UI against the real Delta CLI with isolated mock auth and a faux model. Assert observable outcomes through read-only queries when available. Check arguments directly when testing the command contract itself. Skip fixture tests for straightforward CLI parsing.
 - **Environment & checks:** Requires Node `>=22.19.0` (`nix develop -c <command>` when Nix is available, otherwise `npm ci`). Run `npm run format` before committing; run `npm run verify` (or targeted `check`, `lint`, `test`) when changes could affect types, lint, or behavior — not mechanically after unrelated edits.
 
