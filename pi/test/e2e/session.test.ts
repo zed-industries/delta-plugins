@@ -37,8 +37,7 @@ describe("Pi + Delta E2E", () => {
       await pi.client.prompt("/delta-share");
       await pi.waitForStatus("Delta: org");
 
-      const threads = delta.runJson(["thread", "list"]) as { id: string; external_id?: string }[];
-      const matching = threads.filter((thread) => thread.external_id === sessionId);
+      const matching = delta.listThreads().filter((thread) => thread.external_id === sessionId);
       expect(matching).toHaveLength(1);
 
       const threadId = matching[0]!.id;
@@ -106,8 +105,7 @@ describe("Pi + Delta E2E", () => {
       await pi.client.prompt("/delta-resume");
       await pi.waitForStatus("Delta: org");
 
-      const threads = delta.runJson(["thread", "list"]) as { id: string; external_id?: string }[];
-      expect(threads.filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
+      expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
       await pi.stop();
     }
@@ -139,8 +137,7 @@ describe("Pi + Delta E2E", () => {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
       await second.waitForStatus("Delta: org");
 
-      const threads = delta.runJson(["thread", "list"]) as { id: string; external_id?: string }[];
-      expect(threads.filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
+      expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
 
       await second.client.prompt("/delta-pause");
       await second.waitForStatus("Delta: paused");
@@ -189,8 +186,7 @@ describe("Pi + Delta E2E", () => {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
       await second.waitForStatus("Delta: org");
 
-      const threads = delta.runJson(["thread", "list"]) as { id: string; external_id?: string }[];
-      expect(threads.filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
+      expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
       await second.stop();
     }

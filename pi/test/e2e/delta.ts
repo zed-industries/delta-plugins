@@ -4,9 +4,16 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+export type ThreadListEntry = {
+  id: string;
+  name: string;
+  external_id?: string;
+};
+
 export type DeltaHandle = {
   env: Record<string, string>;
   runJson(args: string[]): unknown;
+  listThreads(): ThreadListEntry[];
   stop(): Promise<void>;
 };
 
@@ -23,6 +30,7 @@ export async function startDelta(): Promise<DeltaHandle> {
     return {
       env,
       runJson: (args) => runDeltaJson(env, args),
+      listThreads: () => runDeltaJson(env, ["thread", "list"]) as ThreadListEntry[],
       stop: async () => {},
     };
   }
@@ -59,6 +67,7 @@ export async function startDelta(): Promise<DeltaHandle> {
   return {
     env,
     runJson: (args) => runDeltaJson(env, args),
+    listThreads: () => runDeltaJson(env, ["thread", "list"]) as ThreadListEntry[],
     async stop() {
       await stopChild(child);
       rmSync(rootDir, { recursive: true, force: true });
