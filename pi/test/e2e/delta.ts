@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+export type DeltaOrganization = { id: string; name: string; current: boolean };
+
 export type ThreadListEntry = {
   id: string;
   name: string;
@@ -13,6 +15,7 @@ export type ThreadListEntry = {
 export type DeltaHandle = {
   env: Record<string, string>;
   runJson(args: string[]): unknown;
+  currentOrganization(): DeltaOrganization;
   listThreads(): ThreadListEntry[];
   stop(): Promise<void>;
 };
@@ -27,9 +30,11 @@ export async function startDelta(): Promise<DeltaHandle> {
 
   if (process.env.DELTA_DATABASE_DIR !== undefined) {
     const env = mockEnv(cli, process.env.DELTA_DATABASE_DIR);
+    verifyMockAuth(env);
     return {
       env,
       runJson: (args) => runDeltaJson(env, args),
+      currentOrganization: () => currentOrganization(env),
       listThreads: () => runDeltaJson(env, ["thread", "list"]) as ThreadListEntry[],
       stop: async () => {},
     };
@@ -67,6 +72,7 @@ export async function startDelta(): Promise<DeltaHandle> {
   return {
     env,
     runJson: (args) => runDeltaJson(env, args),
+    currentOrganization: () => currentOrganization(env),
     listThreads: () => runDeltaJson(env, ["thread", "list"]) as ThreadListEntry[],
     async stop() {
       await stopChild(child);
@@ -77,15 +83,21 @@ export async function startDelta(): Promise<DeltaHandle> {
 
 // `mock_auth::user_for_index(0)` in Delta (`MOCK_AUTH=0`).
 const MOCK_USER_ID = "user_00000000000000000000000000";
-const MOCK_REMOTE_URL = "http://127.0.0.1:8080";
+const OFFLINE_URL = "http://127.0.0.1:1";
 
 function mockEnv(cli: string, databaseDir: string): Record<string, string> {
+  const remoteUrl = process.env.DELTA_REMOTE_URL ?? OFFLINE_URL;
+  if (!["127.0.0.1", "[::1]", "localhost"].includes(new URL(remoteUrl).hostname)) {
+    throw new Error("E2E publication requires a loopback mock-auth Delta server");
+  }
+
   return {
     DELTA_CLI: cli,
     DELTA_DATABASE_DIR: databaseDir,
     MOCK_AUTH: "0",
     DELTA_ENABLE_ENROUTE_GIT: "0",
-    DELTA_REMOTE_URL: process.env.DELTA_REMOTE_URL ?? MOCK_REMOTE_URL,
+    DELTA_REMOTE_URL: remoteUrl,
+    DELTA_AUTH: OFFLINE_URL,
   };
 }
 
@@ -102,6 +114,20 @@ function runDeltaJson(env: Record<string, string>, args: string[]): unknown {
   });
 
   return JSON.parse(stdout);
+}
+
+function currentOrganization(env: Record<string, string>): DeltaOrganization {
+  const { organizations } = runDeltaJson(env, ["org", "list"]) as { organizations: DeltaOrganization[] };
+  const current = organizations.find((organization) => organization.current);
+  if (current === undefined) throw new Error("The mock-auth Delta app has no current organization");
+  return current;
+}
+
+function verifyMockAuth(env: Record<string, string>): void {
+  const auth = runDeltaJson(env, ["auth", "status"]) as { status?: string; account?: { account_id?: string } };
+  if (auth.status !== "signed_in" || auth.account?.account_id !== MOCK_USER_ID) {
+    throw new Error(`Expected ${MOCK_USER_ID} from a mock-auth Delta app, got ${JSON.stringify(auth)}`);
+  }
 }
 
 async function waitForMockAuth(
@@ -133,20 +159,10 @@ async function waitForMockAuth(
     }
 
     try {
-      const auth = runDeltaJson(env, ["auth", "status"]) as {
-        status?: string;
-        account?: { account_id?: string };
-      };
-
-      if (auth.status === "signed_in" && auth.account?.account_id === MOCK_USER_ID) {
-        return;
-      }
-
-      throw new Error(
-        `DELTA_CLI did not authenticate as mock user ${MOCK_USER_ID} (got ${JSON.stringify(auth)}). Ensure DELTA_CLI was built with --features mock-auth.`,
-      );
+      verifyMockAuth(env);
+      return;
     } catch (error: unknown) {
-      if (error instanceof Error && error.message.startsWith("DELTA_CLI did not authenticate")) {
+      if (error instanceof Error && error.message.startsWith("Expected")) {
         throw error;
       }
       await new Promise((resolve) => setTimeout(resolve, 100));

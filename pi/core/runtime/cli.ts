@@ -1,6 +1,7 @@
 import { threadId } from "../ids.ts";
 import type { ProducerId, ThreadId } from "../ids.ts";
-import type { CommandError, Result } from "../session.ts";
+import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
+import type { CommandError, Publication, Result } from "../session.ts";
 
 export type ProducerSource = "pi" | "claude-code";
 
@@ -26,7 +27,12 @@ export type DeltaCliOptions = {
 };
 
 export type DeltaCli = {
-  createThread(producer: ProducerId, signal?: AbortSignal): Promise<Result<ThreadId, CommandError>>;
+  listOrganizations(): Promise<Result<Organization[], CommandError>>;
+  createThread(
+    producer: ProducerId,
+    publication: Publication,
+    options: { signal: AbortSignal; checkAudience: boolean },
+  ): Promise<Result<ThreadId, CommandError>>;
   appendMessage(
     thread: ThreadId,
     producer: ProducerId,
@@ -37,33 +43,80 @@ export type DeltaCli = {
 };
 
 export type RecordedMessage = { id: string; role: "user" | "assistant"; text: string };
+export type Organization = { id: string; name: string; current: boolean };
 
 export function createDeltaCli(options: DeltaCliOptions): DeltaCli {
   const executable = options.executable ?? "delta";
 
+  function run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
+    return options.runProcess([executable, "--json", ...args], {
+      env: { DELTA_CLI_INTEGRATION: options.source },
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      signal,
+      stdin,
+    });
+  }
+
   return {
-    async createThread(producer, signal) {
-      // `delta thread create` rejects `--visibility` without `--organization`, so publication stays
-      // separate until org policy and `thread share` are added to Session.
-      const argv = [executable, "--json", "thread", "create", "--source", options.source, "--external-id", producer];
-
-      const output = await options.runProcess(argv, {
-        env: { DELTA_CLI_INTEGRATION: options.source },
-        timeoutMs: COMMAND_TIMEOUT_MS,
-        signal,
+    async listOrganizations() {
+      return parseOutput(await run(["org", "list"]), (value) => {
+        const organizations: unknown = value.organizations;
+        if (!Array.isArray(organizations) || !organizations.every(isOrganization)) return null;
+        return { ok: true, value: organizations };
       });
+    },
 
-      return parseOutput(output, (value) =>
-        value.operation === "created" && typeof value.thread_id === "string" && value.thread_id.length > 0
-          ? { ok: true, value: threadId(value.thread_id) }
+    async createThread(producer, publication, { signal, checkAudience }) {
+      const output = await run(
+        [
+          "thread",
+          "create",
+          "--source",
+          options.source,
+          "--external-id",
+          producer,
+          "--organization",
+          publication.organizationId,
+          "--visibility",
+          publication.visibility,
+        ],
+        signal,
+      );
+
+      const created = parseOutput(output, (value) =>
+        value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
+          ? { ok: true, value: { id: threadId(value.thread_id), created: value.created } }
           : null,
       );
+      if (!created.ok) return created;
+
+      const { id } = created.value;
+      if (checkAudience && !created.value.created) {
+        // Create does not change the audience of an already published thread.
+        const status = parseOutput(
+          await run(["thread", "status", id, "--source", options.source, "--external-id", producer], signal),
+          (value) => (value.thread_id === id ? { ok: true, value } : null),
+        );
+        if (!status.ok) return status;
+
+        const { upload, url, visibility } = status.value;
+        if (
+          !isRecord(upload) ||
+          upload.organization_id !== publication.organizationId ||
+          (typeof url === "string" && visibility !== publication.visibility)
+        ) {
+          return {
+            ok: false,
+            error: { retryable: false, reason: "the existing Delta thread has a different destination or audience" },
+          };
+        }
+      }
+
+      return { ok: true, value: id };
     },
 
     async appendMessage(thread, producer, sequence, message, signal) {
       const argv = [
-        executable,
-        "--json",
         "thread",
         "append",
         thread,
@@ -85,19 +138,13 @@ export function createDeltaCli(options: DeltaCliOptions): DeltaCli {
           },
         }) + "\n";
 
-      const output = await options.runProcess(argv, {
-        env: { DELTA_CLI_INTEGRATION: options.source },
-        timeoutMs: COMMAND_TIMEOUT_MS,
-        signal,
-        stdin,
-      });
+      const output = await run(argv, signal, stdin);
 
       return parseOutput(output, (value) =>
         value.operation === "appended" &&
         value.thread_id === thread &&
         value.sequence === sequence &&
-        typeof value.next_sequence === "number" &&
-        Number.isSafeInteger(value.next_sequence) &&
+        isPositiveSafeInt(value.next_sequence) &&
         value.next_sequence > sequence &&
         (value.disposition === "recorded" || value.disposition === "duplicate")
           ? { ok: true, value: undefined }
@@ -160,6 +207,11 @@ function tryParseJson(text: string): unknown {
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function isOrganization(value: unknown): value is Organization {
+  return (
+    isRecord(value) &&
+    isNonEmptyString(value.id) &&
+    typeof value.name === "string" &&
+    typeof value.current === "boolean"
+  );
 }

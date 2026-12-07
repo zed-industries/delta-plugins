@@ -3,8 +3,11 @@ import { describe, expect, test } from "vitest";
 import { producerId, Session, threadId } from "../core/index.ts";
 import type { Effect, OpId, SessionEvent, SessionState, ThreadId, Visibility } from "../core/index.ts";
 
-const visibilityArb = fc.constantFrom<Visibility>("private", "org");
 const outcomeArb = fc.constantFrom("ok", "transient", "permanent");
+const publicationArb = fc.record({
+  visibility: fc.constantFrom<Visibility>("private", "organization"),
+  organizationId: fc.constantFrom("org-a", "org-b"),
+});
 
 const deltaMsArb = fc.oneof(
   fc.integer({ min: 0, max: 1_500 }),
@@ -13,7 +16,7 @@ const deltaMsArb = fc.oneof(
 );
 
 const actionArb = fc.oneof(
-  { weight: 3, arbitrary: fc.record({ tag: fc.constant("share"), visibility: visibilityArb }) },
+  { weight: 3, arbitrary: fc.record({ tag: fc.constant("share"), publication: publicationArb }) },
   { weight: 2, arbitrary: fc.record({ tag: fc.constant("pause") }) },
   { weight: 2, arbitrary: fc.record({ tag: fc.constant("resume") }) },
   { weight: 2, arbitrary: fc.record({ tag: fc.constant("restart") }) },
@@ -37,15 +40,52 @@ const actionArb = fc.oneof(
 function stateThreadId(state: SessionState): ThreadId | null {
   switch (state.tag) {
     case "active":
-      return state.thread.tag === "ready" ? state.thread.id : null;
+      return state.thread.tag === "ready" ? state.thread.threadId : state.thread.binding.threadId;
     case "paused":
-      return state.threadId;
+      return state.binding.threadId;
     case "unbound":
       return null;
   }
 }
 
 describe("Session lifecycle", () => {
+  test("requires choosing a destination before publishing an existing local-only session", () => {
+    const restored = Session.restore(
+      {
+        tag: "active",
+        producerId: "old-session",
+        visibility: "org",
+        thread: { tag: "ready", id: "old-thread" },
+        cursor: { entryId: "old-entry", sequence: 2 },
+      },
+      { now: () => 0 },
+    );
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) return;
+
+    const { session, effects } = restored.value;
+    expect(effects).toEqual([]);
+    expect(session.step({ tag: "resume" }).effects).toEqual([]);
+
+    const publication = { organizationId: "org-explicit", visibility: "private" } as const;
+    const [create] = session.step({ tag: "share", producerId: producerId("old-session"), publication }).effects;
+    expect(create).toMatchObject({ tag: "create_thread", producerId: "old-session", publication });
+    if (create?.tag !== "create_thread") return;
+
+    const result = session.step({
+      tag: "create_thread_result",
+      opId: create.opId,
+      result: { ok: true, value: threadId("old-thread") },
+    });
+    expect(result.effects).toEqual([
+      expect.objectContaining({
+        tag: "record_messages",
+        threadId: "old-thread",
+        cursor: { entryId: "old-entry", sequence: 2 },
+      }),
+    ]);
+  });
+
   test("preserves lifecycle and recording order across pauses, lost receipts, and restarts", () => {
     fc.assert(
       fc.property(fc.array(actionArb, { maxLength: 60 }), (actions) => {
@@ -117,13 +157,27 @@ describe("Session lifecycle", () => {
 
           // Invariant 1: pause succeeds unconditionally from every active state.
           if (event.tag === "pause" && before.tag === "active") {
-            expect(after.tag).toBe("paused");
+            expect(after).toMatchObject({ tag: "paused", error: null });
           }
 
           // Invariant 2: once a thread ID is assigned, it never changes or disappears.
           const beforeThreadId = stateThreadId(before);
           if (beforeThreadId !== null) {
             expect(stateThreadId(after)).toBe(beforeThreadId);
+          }
+
+          if (before.tag !== "unbound" && before.publication !== null) {
+            const rejectedDestination =
+              before.tag === "active" &&
+              before.thread.tag === "creating" &&
+              before.thread.binding.tag === "pending" &&
+              event.tag === "create_thread_result" &&
+              before.thread.opId === event.opId &&
+              !event.result.ok &&
+              !event.result.error.retryable;
+            expect(after.tag !== "unbound" && after.publication).toEqual(
+              rejectedDestination ? null : before.publication,
+            );
           }
 
           // Invariant 3: stale opId completions and stale timers are silently ignored.
@@ -134,6 +188,8 @@ describe("Session lifecycle", () => {
               expect(after).toEqual(before);
               expect(result.effects).toEqual([]);
               expect(result.notices).toEqual([]);
+            } else if (!event.result.ok && !event.result.error.retryable) {
+              expect(after).toMatchObject({ tag: "paused", error: event.result.error.reason });
             }
           }
 
@@ -152,7 +208,7 @@ describe("Session lifecycle", () => {
 
           if (event.tag === "retry_create_thread") {
             const wasExpected =
-              before.tag === "active" && before.thread.tag === "create_backoff" && before.thread.opId === event.opId;
+              before.tag === "active" && before.thread.tag === "backoff" && before.thread.opId === event.opId;
             if (!wasExpected) {
               expect(after).toEqual(before);
               expect(result.effects).toEqual([]);
@@ -166,7 +222,7 @@ describe("Session lifecycle", () => {
           const expectedTimers =
             recording?.tag === "backoff"
               ? [recording.opId]
-              : after.tag === "active" && after.thread.tag === "create_backoff"
+              : after.tag === "active" && after.thread.tag === "backoff"
                 ? [after.thread.opId]
                 : [];
           expect([...runtime.pendingCreates]).toEqual(expectedCreates);
@@ -217,7 +273,7 @@ describe("Session lifecycle", () => {
         for (const action of actions) {
           switch (action.tag) {
             case "share":
-              dispatch({ tag: "share", producerId: producer, visibility: action.visibility });
+              dispatch({ tag: "share", producerId: producer, publication: action.publication });
               break;
 
             case "pause":
@@ -250,11 +306,10 @@ describe("Session lifecycle", () => {
               const state = runtime.session.state;
               expect(state.tag).toBe(saved.tag);
               expect(stateThreadId(state)).toBe(stateThreadId(saved));
-              if (
-                (state.tag === "active" || state.tag === "paused") &&
-                (saved.tag === "active" || saved.tag === "paused")
-              ) {
-                expect(state.visibility).toBe(saved.visibility);
+              if (saved.tag === "paused") {
+                expect(state).toEqual(saved);
+              } else if (saved.tag === "active" && state.tag === "active") {
+                expect(state.publication).toEqual(saved.publication);
               }
               break;
             }
@@ -327,7 +382,7 @@ describe("Session lifecycle", () => {
 
         const finalState = runtime.session.state;
         if (finalState.tag === "active") {
-          expect(finalState.thread).toEqual({ tag: "ready", id, recording: { tag: "idle" } });
+          expect(finalState.thread).toEqual({ tag: "ready", threadId: id, recording: { tag: "idle" } });
           expect(recorded).toEqual(history);
         }
       }),

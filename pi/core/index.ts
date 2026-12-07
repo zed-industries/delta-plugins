@@ -6,6 +6,7 @@ export type {
   CommandError,
   Effect,
   Notice,
+  Publication,
   Result,
   SessionEvent,
   SessionState,

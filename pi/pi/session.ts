@@ -38,6 +38,10 @@ export class DeltaPiSession {
     return instance;
   }
 
+  get state(): Readonly<SessionState> {
+    return this.#session.state;
+  }
+
   dispatch(event: SessionEvent, ctx: ExtensionContext): void {
     if (this.#closed) return;
 
@@ -101,12 +105,17 @@ export class DeltaPiSession {
           const controller = new AbortController();
           this.#handles.set(effect.opId, () => controller.abort());
 
-          void this.#cli.createThread(effect.producerId, controller.signal).then((result) => {
-            this.#handles.delete(effect.opId);
-            if (this.#closed) return;
+          void this.#cli
+            .createThread(effect.producerId, effect.publication, {
+              signal: controller.signal,
+              checkAudience: effect.binding.tag === "pending",
+            })
+            .then((result) => {
+              this.#handles.delete(effect.opId);
+              if (this.#closed) return;
 
-            this.dispatch({ tag: "create_thread_result", opId: effect.opId, result }, ctx);
-          });
+              this.dispatch({ tag: "create_thread_result", opId: effect.opId, result }, ctx);
+            });
           break;
         }
 
@@ -218,24 +227,25 @@ function formatStatus(state: Readonly<SessionState>): string | undefined {
       return undefined;
 
     case "paused":
-      return "Delta: paused";
+      if (state.error !== null) return "Delta: share failed";
+      return state.publication === null ? "Delta: choose where to share" : "Delta: paused";
 
     case "active": {
       switch (state.thread.tag) {
         case "creating":
           return "Delta: connecting...";
 
-        case "create_backoff":
+        case "backoff":
           return "Delta: reconnecting...";
 
         case "ready":
-          return state.visibility === "org" ? "Delta: org" : "Delta: private";
+          return state.thread.recording.tag === "blocked" ? "Delta: not recording" : "Delta: recording";
       }
     }
   }
 }
 
-function notifyError(text: string, ctx: ExtensionContext): void {
+export function notifyError(text: string, ctx: ExtensionContext): void {
   if (ctx.hasUI) {
     ctx.ui.notify(text, "error");
   } else {
