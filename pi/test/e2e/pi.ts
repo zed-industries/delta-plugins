@@ -1,0 +1,85 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { RpcClient } from "@earendil-works/pi-coding-agent";
+import type { RpcExtensionUIRequest } from "@earendil-works/pi-coding-agent";
+
+export type PiHandle = {
+  client: RpcClient;
+  status(key?: string): string | undefined;
+  notices(): string[];
+  waitForStatus(expected: string | undefined, timeoutMs?: number): Promise<void>;
+  stop(): Promise<void>;
+};
+
+export type StartPiOptions = {
+  dir: string;
+  env?: Record<string, string>;
+};
+
+export async function startPi(options: StartPiOptions): Promise<PiHandle> {
+  const sessionDir = join(options.dir, "sessions");
+  const agentDir = join(options.dir, "agent");
+  mkdirSync(sessionDir, { recursive: true });
+  mkdirSync(agentDir, { recursive: true });
+
+  const client = new RpcClient({
+    cliPath: PI_CLI_PATH,
+    cwd: options.dir,
+    provider: "faux",
+    model: "faux-1",
+    args: ["-ne", "-e", EXTENSION_PATH, "-e", FAUX_MODEL_PATH, "--session-dir", sessionDir],
+    env: {
+      ...options.env,
+      PI_CODING_AGENT_DIR: agentDir,
+      PI_OFFLINE: "1",
+    },
+  });
+
+  const statuses = new Map<string, string | undefined>();
+  const notices: string[] = [];
+
+  client.onEvent((event) => {
+    const ui = asExtensionUiRequest(event);
+    if (ui === null) return;
+
+    if (ui.method === "setStatus") {
+      statuses.set(ui.statusKey, ui.statusText);
+    } else if (ui.method === "notify") {
+      notices.push(ui.message);
+    }
+  });
+
+  await client.start();
+
+  return {
+    client,
+    status: (key = "delta") => statuses.get(key),
+    notices: () => [...notices],
+    async waitForStatus(expected, timeoutMs = 15_000) {
+      const deadline = Date.now() + timeoutMs;
+
+      while (statuses.get("delta") !== expected) {
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Timed out waiting for status ${JSON.stringify(expected)} (got ${JSON.stringify(statuses.get("delta"))}, notices: ${JSON.stringify(notices)}, stderr: ${client.getStderr()})`,
+          );
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    },
+    stop: () => client.stop(),
+  };
+}
+
+const REPO_ROOT = join(import.meta.dirname, "..", "..");
+const PI_CLI_PATH = join(REPO_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
+const EXTENSION_PATH = join(REPO_ROOT, "pi", "index.ts");
+const FAUX_MODEL_PATH = join(import.meta.dirname, "faux-model.ts");
+
+function asExtensionUiRequest(event: unknown): RpcExtensionUIRequest | null {
+  if (typeof event !== "object" || event === null) return null;
+  if (!("type" in event) || event.type !== "extension_ui_request") return null;
+
+  return event as RpcExtensionUIRequest;
+}
