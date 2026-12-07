@@ -1,15 +1,17 @@
 import { ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { RpcClient } from "@earendil-works/pi-coding-agent";
 import type { RpcExtensionUIRequest, RpcExtensionUIResponse } from "@earendil-works/pi-coding-agent";
 
 export type PiHandle = {
   client: RpcClient;
   promptWithSelections(prompt: string, selections: readonly string[]): Promise<void>;
-  status(key?: string): string | undefined;
+  widget(key?: string): string[] | undefined;
+  widgetPlacement(key?: string): "aboveEditor" | "belowEditor" | undefined;
   notices(): string[];
-  waitForStatus(expected: string | undefined, timeoutMs?: number): Promise<void>;
+  waitForWidget(expected: readonly string[] | undefined, timeoutMs?: number): Promise<void>;
   stop(): Promise<void>;
 };
 
@@ -43,15 +45,21 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
     },
   });
 
-  const statuses = new Map<string, string | undefined>();
+  const widgets = new Map<
+    string,
+    { lines: string[] | undefined; placement: "aboveEditor" | "belowEditor" | undefined }
+  >();
   const notices: string[] = [];
 
   client.onEvent((event) => {
     const ui = asExtensionUiRequest(event);
     if (ui === null) return;
 
-    if (ui.method === "setStatus") {
-      statuses.set(ui.statusKey, ui.statusText);
+    if (ui.method === "setWidget") {
+      widgets.set(ui.widgetKey, {
+        lines: ui.widgetLines?.map(stripVTControlCharacters),
+        placement: ui.widgetPlacement,
+      });
     } else if (ui.method === "notify") {
       notices.push(ui.message);
     }
@@ -62,15 +70,16 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
   return {
     client,
     promptWithSelections: (prompt, selections) => promptWithSelections(client, prompt, selections),
-    status: (key = "delta") => statuses.get(key),
+    widget: (key = "delta") => widgets.get(key)?.lines,
+    widgetPlacement: (key = "delta") => widgets.get(key)?.placement,
     notices: () => [...notices],
-    async waitForStatus(expected, timeoutMs = 15_000) {
+    async waitForWidget(expected, timeoutMs = 15_000) {
       const deadline = Date.now() + timeoutMs;
 
-      while (statuses.get("delta") !== expected) {
+      while (!linesEqual(widgets.get("delta")?.lines, expected)) {
         if (Date.now() >= deadline) {
           throw new Error(
-            `Timed out waiting for status ${JSON.stringify(expected)} (got ${JSON.stringify(statuses.get("delta"))}, notices: ${JSON.stringify(notices)}, stderr: ${client.getStderr()})`,
+            `Timed out waiting for widget ${JSON.stringify(expected)} (got ${JSON.stringify(widgets.get("delta")?.lines)}, notices: ${JSON.stringify(notices)}, stderr: ${client.getStderr()})`,
           );
         }
 
@@ -141,4 +150,9 @@ function asExtensionUiRequest(event: unknown): RpcExtensionUIRequest | null {
   if (!("type" in event) || event.type !== "extension_ui_request") return null;
 
   return event as RpcExtensionUIRequest;
+}
+
+function linesEqual(actual: readonly string[] | undefined, expected: readonly string[] | undefined): boolean {
+  if (actual === undefined || expected === undefined) return actual === expected;
+  return actual.length === expected.length && actual.every((line, index) => line === expected[index]);
 }

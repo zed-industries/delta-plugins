@@ -17,27 +17,34 @@ export type SessionState =
       publication: Publication | null;
       binding: ThreadBinding;
       cursor: RecordingCursor;
-      error: string | null;
+      error: Failure | null;
     };
 
 export type ThreadState =
-  | { tag: "creating"; opId: OpId; attempt: number; binding: ThreadBinding }
-  | { tag: "backoff"; opId: OpId; attempt: number; binding: ThreadBinding }
-  | { tag: "ready"; threadId: ThreadId; recording: RecordingState };
+  | { tag: "creating"; opId: OpId; attempt: number; binding: ThreadBinding; lastError: Failure | null }
+  | { tag: "backoff"; opId: OpId; attempt: number; binding: ThreadBinding; error: Failure }
+  | { tag: "ready"; threadId: ThreadId; recording: RecordingState; link: LinkState };
 
-type ThreadBinding = { tag: "pending"; threadId: ThreadId | null } | { tag: "accepted"; threadId: ThreadId };
+type ThreadBinding =
+  { tag: "pending"; threadId: ThreadId | null } | { tag: "accepted"; threadId: ThreadId; url: string | null };
+
+type LinkState =
+  | { tag: "ready"; url: string }
+  | { tag: "fetching"; opId: OpId; attempt: number }
+  | { tag: "backoff"; opId: OpId; attempt: number }
+  | { tag: "stopped" };
 
 type RecordingState =
   | { tag: "idle" }
-  | { tag: "recording"; opId: OpId; attempt: number; dirty: boolean }
-  | { tag: "backoff"; opId: OpId; attempt: number }
-  | { tag: "blocked" };
+  | { tag: "recording"; opId: OpId; attempt: number; dirty: boolean; lastError: Failure | null }
+  | { tag: "backoff"; opId: OpId; attempt: number; error: Failure }
+  | { tag: "blocked"; error: Failure };
 
 type RecordingCursor = { readonly entryId: string | null; readonly sequence: number };
 
 type RecordingSession = Pick<Extract<SessionState, { tag: "active" }>, "producerId" | "publication" | "cursor">;
 
-export type Publication = { organizationId: string; visibility: Visibility };
+export type Publication = { organizationId: string; organizationName: string | null; visibility: Visibility };
 export type Visibility = "private" | "organization";
 
 export type SessionEvent =
@@ -47,16 +54,20 @@ export type SessionEvent =
   | { tag: "check_messages" }
   | { tag: "record_messages_result"; opId: OpId; cursor: RecordingCursor; result: Result<void, CommandError> }
   | { tag: "retry_record_messages"; opId: OpId }
+  | { tag: "fetch_thread_url_result"; opId: OpId; result: Result<string | null, CommandError> }
+  | { tag: "retry_fetch_thread_url"; opId: OpId }
   | { tag: "pause" }
   | { tag: "resume" };
 
 export type Effect =
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; publication: Publication; binding: ThreadBinding }
   | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
+  | { tag: "fetch_thread_url"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
   | { tag: "schedule_timer"; opId: OpId; at: number; event: SessionEvent }
   | { tag: "cancel"; opId: OpId };
 
-export type Notice = { tag: "thread_create_failed" | "record_messages_failed"; reason: string };
+export type Notice =
+  { tag: "thread_create_failed" | "record_messages_failed"; error: Failure } | { tag: "thread_url_ready"; url: string };
 
 export type StepResult = {
   effects: Effect[];
@@ -67,9 +78,13 @@ export type Clock = {
   now(): number;
 };
 
-export type CommandError = {
-  retryable: boolean;
+export type Failure = {
+  code: string | null;
   reason: string;
+};
+
+export type CommandError = Failure & {
+  retryable: boolean;
 };
 
 export type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
@@ -111,6 +126,19 @@ export class Session {
     return this.#state;
   }
 
+  get isSyncing(): boolean {
+    if (this.#state.tag !== "active") return false;
+    if (this.#state.thread.tag === "creating") return this.#state.thread.lastError === null;
+    if (this.#state.thread.tag !== "ready") return false;
+
+    const { recording } = this.#state.thread;
+    return recording.tag === "idle" || (recording.tag === "recording" && recording.lastError === null);
+  }
+
+  get url(): string | null {
+    return threadUrlOf(this.#state);
+  }
+
   step(event: SessionEvent): StepResult {
     const effects: Effect[] = [];
     const notices: Notice[] = [];
@@ -144,18 +172,20 @@ export class Session {
                 break;
 
               case "ready": {
-                const { recording } = thread;
+                const { recording, link } = thread;
                 switch (recording.tag) {
                   case "recording":
                     break;
 
                   case "backoff":
                     effects.push({ tag: "cancel", opId: recording.opId });
+                    cancelLink(link, effects);
                     this.#ensureThread(this.#state, bindingOf(thread), effects);
                     break;
 
                   case "idle":
                   case "blocked":
+                    cancelLink(link, effects);
                     this.#ensureThread(this.#state, bindingOf(thread), effects);
                     break;
                 }
@@ -175,12 +205,16 @@ export class Session {
         const { attempt, binding } = this.#state.thread;
         const result =
           event.result.ok && binding.threadId !== null && event.result.value !== binding.threadId
-            ? err({ retryable: false, reason: "Delta returned a different thread; the existing binding was preserved" })
+            ? err({
+                code: "thread_mismatch",
+                retryable: false,
+                reason: "Delta returned a different thread; the existing binding was preserved",
+              })
             : event.result;
 
         if (result.ok) {
-          this.#state.thread = { tag: "ready", threadId: result.value, recording: { tag: "idle" } };
-          this.#startRecordingPass(1, effects);
+          const url = binding.tag === "accepted" ? binding.url : null;
+          this.#enterReady(this.#state, result.value, url, effects);
         } else if (result.error.retryable) {
           const timerOpId = this.#allocOp();
           const retryAt = this.#clock.now() + backoffDelayMs(attempt);
@@ -190,6 +224,7 @@ export class Session {
             opId: timerOpId,
             attempt,
             binding,
+            error: toFailure(result.error),
           };
 
           effects.push({
@@ -199,8 +234,9 @@ export class Session {
             event: { tag: "retry_create_thread", opId: timerOpId },
           });
         } else {
-          this.#pause(this.#state, result.error.reason);
-          notices.push({ tag: "thread_create_failed", reason: result.error.reason });
+          const error = toFailure(result.error);
+          this.#pause(this.#state, error);
+          notices.push({ tag: "thread_create_failed", error });
         }
         break;
       }
@@ -209,7 +245,13 @@ export class Session {
         if (this.#state.tag !== "active") break;
         if (this.#state.thread.tag !== "backoff" || this.#state.thread.opId !== event.opId) break;
 
-        this.#ensureThread(this.#state, this.#state.thread.binding, effects, this.#state.thread.attempt + 1);
+        this.#ensureThread(
+          this.#state,
+          this.#state.thread.binding,
+          effects,
+          this.#state.thread.attempt + 1,
+          this.#state.thread.error,
+        );
         break;
       }
 
@@ -218,7 +260,7 @@ export class Session {
 
         const { recording } = this.#state.thread;
         if (recording.tag === "idle") {
-          this.#startRecordingPass(1, effects);
+          this.#startRecordingPass(1, null, effects);
         } else if (recording.tag === "recording") {
           recording.dirty = true;
         }
@@ -237,11 +279,16 @@ export class Session {
           this.#state.thread.recording = { tag: "idle" };
 
           if (recording.dirty) {
-            this.#startRecordingPass(1, effects);
+            this.#startRecordingPass(1, null, effects);
           }
         } else if (event.result.error.retryable) {
           const opId = this.#allocOp();
-          this.#state.thread.recording = { tag: "backoff", opId, attempt: recording.attempt };
+          this.#state.thread.recording = {
+            tag: "backoff",
+            opId,
+            attempt: recording.attempt,
+            error: toFailure(event.result.error),
+          };
 
           effects.push({
             tag: "schedule_timer",
@@ -250,8 +297,9 @@ export class Session {
             event: { tag: "retry_record_messages", opId },
           });
         } else {
-          this.#state.thread.recording = { tag: "blocked" };
-          notices.push({ tag: "record_messages_failed", reason: event.result.error.reason });
+          const error = toFailure(event.result.error);
+          this.#state.thread.recording = { tag: "blocked", error };
+          notices.push({ tag: "record_messages_failed", error });
         }
         break;
       }
@@ -261,7 +309,42 @@ export class Session {
 
         const { recording } = this.#state.thread;
         if (recording.tag === "backoff" && recording.opId === event.opId) {
-          this.#startRecordingPass(recording.attempt + 1, effects);
+          this.#startRecordingPass(recording.attempt + 1, recording.error, effects);
+        }
+        break;
+      }
+
+      case "fetch_thread_url_result": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+
+        const { link } = this.#state.thread;
+        if (link.tag !== "fetching" || link.opId !== event.opId) break;
+
+        if (event.result.ok && event.result.value !== null) {
+          this.#state.thread.link = { tag: "ready", url: event.result.value };
+          notices.push({ tag: "thread_url_ready", url: event.result.value });
+        } else if (event.result.ok || event.result.error.retryable) {
+          const opId = this.#allocOp();
+          this.#state.thread.link = { tag: "backoff", opId, attempt: link.attempt };
+
+          effects.push({
+            tag: "schedule_timer",
+            opId,
+            at: this.#clock.now() + backoffDelayMs(link.attempt),
+            event: { tag: "retry_fetch_thread_url", opId },
+          });
+        } else {
+          this.#state.thread.link = { tag: "stopped" };
+        }
+        break;
+      }
+
+      case "retry_fetch_thread_url": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+
+        const { link } = this.#state.thread;
+        if (link.tag === "backoff" && link.opId === event.opId) {
+          this.#startLinkFetch(link.attempt + 1, effects);
         }
         break;
       }
@@ -274,10 +357,11 @@ export class Session {
         }
 
         if (this.#state.thread.tag === "ready") {
-          const { recording } = this.#state.thread;
+          const { recording, link } = this.#state.thread;
           if (recording.tag === "recording" || recording.tag === "backoff") {
             effects.push({ tag: "cancel", opId: recording.opId });
           }
+          cancelLink(link, effects);
         }
 
         this.#pause(this.#state, null);
@@ -285,10 +369,40 @@ export class Session {
       }
 
       case "resume": {
-        if (this.#state.tag !== "paused" || this.#state.publication === null) break;
+        switch (this.#state.tag) {
+          case "unbound":
+            break;
 
-        const { producerId, publication, binding, cursor } = this.#state;
-        this.#resume({ producerId, publication, cursor }, binding, effects);
+          case "paused": {
+            if (this.#state.publication === null) break;
+            const { producerId, publication, binding, cursor } = this.#state;
+            this.#resume({ producerId, publication, cursor }, binding, effects);
+            break;
+          }
+
+          case "active": {
+            const { thread } = this.#state;
+            if (thread.tag === "backoff") {
+              effects.push({ tag: "cancel", opId: thread.opId });
+              this.#ensureThread(this.#state, thread.binding, effects);
+            } else if (thread.tag === "ready") {
+              if (thread.recording.tag === "backoff") {
+                effects.push({ tag: "cancel", opId: thread.recording.opId });
+                this.#startRecordingPass(1, null, effects);
+              } else if (thread.recording.tag === "blocked") {
+                this.#startRecordingPass(1, null, effects);
+              }
+
+              if (thread.link.tag === "backoff") {
+                effects.push({ tag: "cancel", opId: thread.link.opId });
+                this.#startLinkFetch(1, effects);
+              } else if (thread.link.tag === "stopped") {
+                this.#startLinkFetch(1, effects);
+              }
+            }
+            break;
+          }
+        }
         break;
       }
     }
@@ -302,19 +416,31 @@ export class Session {
       return;
     }
 
+    this.#enterReady(session, binding.threadId, binding.url, effects);
+  }
+
+  #enterReady(session: RecordingSession, id: ThreadId, url: string | null, effects: Effect[]): void {
     const { producerId, publication, cursor } = session;
     this.#state = {
       tag: "active",
       producerId,
       publication,
-      thread: { tag: "ready", threadId: binding.threadId, recording: { tag: "idle" } },
+      thread: {
+        tag: "ready",
+        threadId: id,
+        recording: { tag: "idle" },
+        link: url === null ? { tag: "stopped" } : { tag: "ready", url },
+      },
       cursor,
     };
 
-    this.#startRecordingPass(1, effects);
+    this.#startRecordingPass(1, null, effects);
+    if (url === null) {
+      this.#startLinkFetch(1, effects);
+    }
   }
 
-  #pause(state: Extract<SessionState, { tag: "active" }>, error: string | null): void {
+  #pause(state: Extract<SessionState, { tag: "active" }>, error: Failure | null): void {
     const binding = bindingOf(state.thread);
     this.#state = {
       tag: "paused",
@@ -331,24 +457,25 @@ export class Session {
     binding: ThreadBinding,
     effects: Effect[],
     attempt = 1,
+    lastError: Failure | null = null,
   ): void {
     const opId = this.#allocOp();
     this.#state = {
       tag: "active",
       producerId,
       publication,
-      thread: { tag: "creating", opId, attempt, binding },
+      thread: { tag: "creating", opId, attempt, binding, lastError },
       cursor,
     };
 
     effects.push({ tag: "create_thread", opId, producerId, publication, binding });
   }
 
-  #startRecordingPass(attempt: number, effects: Effect[]): void {
+  #startRecordingPass(attempt: number, lastError: Failure | null, effects: Effect[]): void {
     if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
     const opId = this.#allocOp();
-    this.#state.thread.recording = { tag: "recording", opId, attempt, dirty: false };
+    this.#state.thread.recording = { tag: "recording", opId, attempt, dirty: false, lastError };
     effects.push({
       tag: "record_messages",
       opId,
@@ -358,8 +485,40 @@ export class Session {
     });
   }
 
+  // TODO: Replace thread status polling with push updates once delta thread watch delivers the URL.
+  #startLinkFetch(attempt: number, effects: Effect[]): void {
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
+
+    const opId = this.#allocOp();
+    this.#state.thread.link = { tag: "fetching", opId, attempt };
+    effects.push({
+      tag: "fetch_thread_url",
+      opId,
+      threadId: this.#state.thread.threadId,
+      producerId: this.#state.producerId,
+    });
+  }
+
   #allocOp(): OpId {
     return opId(this.#nextOpId++);
+  }
+}
+
+export function threadUrlOf(state: Readonly<SessionState>): string | null {
+  switch (state.tag) {
+    case "unbound":
+      return null;
+
+    case "paused":
+      return state.binding.tag === "accepted" ? state.binding.url : null;
+
+    case "active": {
+      const { thread } = state;
+      if (thread.tag === "ready") {
+        return thread.link.tag === "ready" ? thread.link.url : null;
+      }
+      return thread.binding.tag === "accepted" ? thread.binding.url : null;
+    }
   }
 }
 
@@ -370,8 +529,20 @@ function backoffDelayMs(attempt: number): number {
   return Math.min(BASE_BACKOFF_MS * 2 ** Math.max(0, attempt - 1), MAX_BACKOFF_MS);
 }
 
+function toFailure({ code, reason }: Failure): Failure {
+  return { code, reason };
+}
+
+function cancelLink(link: LinkState, effects: Effect[]): void {
+  if (link.tag === "fetching" || link.tag === "backoff") {
+    effects.push({ tag: "cancel", opId: link.opId });
+  }
+}
+
 function bindingOf(thread: ThreadState): ThreadBinding {
-  return thread.tag === "ready" ? { tag: "accepted", threadId: thread.threadId } : thread.binding;
+  return thread.tag === "ready"
+    ? { tag: "accepted", threadId: thread.threadId, url: thread.link.tag === "ready" ? thread.link.url : null }
+    : thread.binding;
 }
 
 function parseSessionState(value: unknown): Result<SessionState, string> {
@@ -392,7 +563,15 @@ function parseSessionState(value: unknown): Result<SessionState, string> {
       return err("invalid publication");
     }
 
-    publication = { organizationId: target.organizationId, visibility: target.visibility };
+    const organizationName =
+      target.organizationName === undefined || target.organizationName === null
+        ? null
+        : isNonEmptyString(target.organizationName)
+          ? target.organizationName
+          : undefined;
+    if (organizationName === undefined) return err("invalid publication.organizationName");
+
+    publication = { organizationId: target.organizationId, organizationName, visibility: target.visibility };
   }
 
   const producer = producerId(value.producerId);
@@ -400,8 +579,8 @@ function parseSessionState(value: unknown): Result<SessionState, string> {
     const binding = parseBinding(value.binding, value.threadId);
     if (!binding.ok) return binding;
     if (binding.value.tag === "accepted" && publication === null) return err("missing accepted publication");
-    const error = value.error ?? null;
-    if (error !== null && typeof error !== "string") return err("invalid paused.error");
+    const error = parseOptionalFailure(value.error);
+    if (!error.ok) return err(`invalid paused.error: ${error.error}`);
 
     return ok({
       tag: "paused",
@@ -409,7 +588,7 @@ function parseSessionState(value: unknown): Result<SessionState, string> {
       publication,
       binding: binding.value,
       cursor: cursor.value,
-      error,
+      error: error.value,
     });
   }
 
@@ -435,19 +614,38 @@ function parseThreadState(value: unknown): Result<ThreadState, string> {
   if (typeof value.tag !== "string") return err("missing string tag");
 
   switch (value.tag) {
-    case "creating":
+    case "creating": {
+      if (!isPositiveSafeInt(value.opId)) return err("invalid creating.opId");
+      if (!isPositiveSafeInt(value.attempt)) return err("invalid creating.attempt");
+      const binding = parseBinding(value.binding, value.existingId ?? null);
+      if (!binding.ok) return binding;
+      const lastError = parseOptionalFailure(value.lastError);
+      if (!lastError.ok) return err(`invalid creating.lastError: ${lastError.error}`);
+
+      return ok({
+        tag: "creating",
+        opId: opId(value.opId),
+        attempt: value.attempt,
+        binding: binding.value,
+        lastError: lastError.value,
+      });
+    }
+
     case "create_backoff":
     case "backoff": {
       if (!isPositiveSafeInt(value.opId)) return err(`invalid ${value.tag}.opId`);
       if (!isPositiveSafeInt(value.attempt)) return err(`invalid ${value.tag}.attempt`);
       const binding = parseBinding(value.binding, value.existingId ?? null);
       if (!binding.ok) return binding;
+      const error = parseOptionalFailure(value.error);
+      if (!error.ok) return err(`invalid ${value.tag}.error: ${error.error}`);
 
       return ok({
-        tag: value.tag === "creating" ? "creating" : "backoff",
+        tag: "backoff",
         opId: opId(value.opId),
         attempt: value.attempt,
         binding: binding.value,
+        error: error.value ?? { code: null, reason: "" },
       });
     }
 
@@ -455,7 +653,12 @@ function parseThreadState(value: unknown): Result<ThreadState, string> {
       const id = value.threadId ?? value.id;
       if (!isNonEmptyString(id)) return err("invalid ready.threadId");
 
-      return ok({ tag: "ready", threadId: threadId(id), recording: { tag: "idle" } });
+      const link: LinkState =
+        isRecord(value.link) && value.link.tag === "ready" && isNonEmptyString(value.link.url)
+          ? { tag: "ready", url: value.link.url }
+          : { tag: "stopped" };
+
+      return ok({ tag: "ready", threadId: threadId(id), recording: { tag: "idle" }, link });
     }
 
     default:
@@ -463,12 +666,31 @@ function parseThreadState(value: unknown): Result<ThreadState, string> {
   }
 }
 
+function parseOptionalFailure(value: unknown): Result<Failure | null, string> {
+  if (value === undefined || value === null) return ok(null);
+  if (typeof value === "string") return ok({ code: null, reason: value });
+  if (!isRecord(value) || typeof value.reason !== "string") return err("expected a failure object");
+  if (value.code !== undefined && value.code !== null && typeof value.code !== "string") {
+    return err("invalid code");
+  }
+
+  return ok({ code: value.code ?? null, reason: value.reason });
+}
+
 function parseBinding(value: unknown, oldThreadId: unknown): Result<ThreadBinding, string> {
   const binding = value === undefined ? { tag: "pending", threadId: oldThreadId } : value;
   if (!isRecord(binding)) return err("invalid thread binding");
 
   if (binding.tag === "accepted" && isNonEmptyString(binding.threadId)) {
-    return ok({ tag: "accepted", threadId: threadId(binding.threadId) });
+    const url =
+      binding.url === undefined || binding.url === null
+        ? null
+        : isNonEmptyString(binding.url)
+          ? binding.url
+          : undefined;
+    if (url === undefined) return err("invalid thread binding url");
+
+    return ok({ tag: "accepted", threadId: threadId(binding.threadId), url });
   }
 
   if (binding.tag === "pending" && (binding.threadId === null || isNonEmptyString(binding.threadId))) {

@@ -39,14 +39,46 @@ const syncCoreRestrictedSyntax = [
   },
 ];
 
+const localPlugin = {
+  rules: {
+    "no-em-dash": {
+      meta: { type: "suggestion", schema: [] },
+      /** @param {import("eslint").Rule.RuleContext} context */
+      create(context) {
+        return {
+          Program() {
+            const { lines } = context.sourceCode;
+            for (let index = 0; index < lines.length; index++) {
+              const line = lines[index] ?? "";
+              let column = line.indexOf("\u2014");
+              while (column !== -1) {
+                context.report({
+                  loc: {
+                    start: { line: index + 1, column },
+                    end: { line: index + 1, column: column + 1 },
+                  },
+                  message: "Avoid em dashes; use a comma, period, colon, or middle dot instead.",
+                });
+                column = line.indexOf("\u2014", column + 1);
+              }
+            }
+          },
+        };
+      },
+    },
+  },
+};
+
 export default tseslint.config(
   { ignores: ["node_modules/"] },
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
   {
+    plugins: { local: localPlugin },
     languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
     linterOptions: { reportUnusedDisableDirectives: "error" },
     rules: {
+      "local/no-em-dash": "error",
       "@typescript-eslint/switch-exhaustiveness-check": [
         "error",
         { considerDefaultExhaustiveForUnions: true, requireDefaultForNonUnion: false },

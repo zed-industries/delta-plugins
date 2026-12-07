@@ -6,13 +6,16 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { OpId } from "../core/ids.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
 import { Session } from "../core/session.ts";
-import type { Effect, Notice, SessionEvent, SessionState } from "../core/session.ts";
+import type { Effect, SessionEvent, SessionState } from "../core/session.ts";
+import { createStatusBarComponent, formatNotice, notify, renderStatusBar } from "./ui.ts";
+import type { RetryCommand, StatusBarComponent } from "./ui.ts";
 
 export class DeltaPiSession {
   #session: Session;
   #cli: DeltaCli;
   #statePath: string;
   #handles = new Map<OpId, () => void>();
+  #statusBar: StatusBarComponent | null = null;
   #pendingSave: { json: string | null; ctx: ExtensionContext } | null = null;
   #saving: Promise<void> | null = null;
   #closed = false;
@@ -29,7 +32,7 @@ export class DeltaPiSession {
     const restored = await restoreSession(statePath, clock, ctx);
 
     const instance = new DeltaPiSession(restored?.session ?? new Session(clock), cli, statePath);
-    ctx.ui.setStatus("delta", formatStatus(instance.#session.state));
+    instance.#updateStatusBar(ctx);
 
     if (restored !== null) {
       instance.#runEffects(restored.effects, ctx);
@@ -42,16 +45,29 @@ export class DeltaPiSession {
     return this.#session.state;
   }
 
+  get isSyncing(): boolean {
+    return this.#session.isSyncing;
+  }
+
+  get url(): string | null {
+    return this.#session.url;
+  }
+
   dispatch(event: SessionEvent, ctx: ExtensionContext): void {
     if (this.#closed) return;
 
     const { effects, notices } = this.#session.step(event);
 
     this.#scheduleSave(ctx);
-    ctx.ui.setStatus("delta", formatStatus(this.#session.state));
+    this.#updateStatusBar(ctx);
 
+    const retry: RetryCommand =
+      this.#session.state.tag === "paused" && this.#session.state.publication === null
+        ? "/delta-share"
+        : "/delta-resume";
     for (const notice of notices) {
-      notifyError(formatNotice(notice), ctx);
+      const level = notice.tag === "thread_url_ready" ? "info" : "error";
+      notify(formatNotice(notice, retry), level, ctx);
     }
 
     this.#runEffects(effects, ctx);
@@ -67,8 +83,41 @@ export class DeltaPiSession {
     }
     this.#handles.clear();
 
-    ctx.ui.setStatus("delta", undefined);
+    this.#statusBar = null;
+    ctx.ui.setWidget("delta", undefined);
     await this.#saving;
+  }
+
+  #updateStatusBar(ctx: ExtensionContext): void {
+    const state = this.#session.state;
+    if (state.tag === "unbound") {
+      this.#statusBar = null;
+      ctx.ui.setWidget("delta", undefined);
+      return;
+    }
+
+    if (this.#statusBar !== null) {
+      this.#statusBar.update(state);
+      return;
+    }
+
+    let mounted: StatusBarComponent | null = null;
+    ctx.ui.setWidget(
+      "delta",
+      (tui, theme) => {
+        mounted = createStatusBarComponent(state, tui, theme);
+        return mounted;
+      },
+      { placement: "aboveEditor" },
+    );
+
+    if (mounted !== null) {
+      this.#statusBar = mounted;
+      return;
+    }
+
+    // RPC mode ignores widget factories, so fall back to plain lines.
+    ctx.ui.setWidget("delta", renderStatusBar(state, ctx.ui.theme, { showUrl: true }), { placement: "aboveEditor" });
   }
 
   #scheduleSave(ctx: ExtensionContext): void {
@@ -88,7 +137,11 @@ export class DeltaPiSession {
             await writeSessionState(this.#statePath, next.json);
           } catch (error: unknown) {
             if (!this.#closed) {
-              notifyError(`Delta: could not save session state (${errorMessage(error)})`, next.ctx);
+              notify(
+                `Couldn't save sync state to disk (${errorMessage(error)}). Syncing continues for now, but may not resume automatically after restarting Pi.`,
+                "warning",
+                next.ctx,
+              );
             }
           }
         }
@@ -126,6 +179,19 @@ export class DeltaPiSession {
           void this.#recordMessages(effect, ctx, controller.signal).then(({ cursor, result }) => {
             this.#handles.delete(effect.opId);
             this.dispatch({ tag: "record_messages_result", opId: effect.opId, cursor, result }, ctx);
+          });
+          break;
+        }
+
+        case "fetch_thread_url": {
+          const controller = new AbortController();
+          this.#handles.set(effect.opId, () => controller.abort());
+
+          void this.#cli.getThreadUrl(effect.threadId, effect.producerId, controller.signal).then((result) => {
+            this.#handles.delete(effect.opId);
+            if (this.#closed) return;
+
+            this.dispatch({ tag: "fetch_thread_url_result", opId: effect.opId, result }, ctx);
           });
           break;
         }
@@ -173,7 +239,10 @@ export class DeltaPiSession {
       if (entryId !== null && index === -1) {
         return {
           cursor,
-          result: { ok: false, error: { retryable: false, reason: "saved message is missing from Pi history" } },
+          result: {
+            ok: false,
+            error: { code: "history_missing", retryable: false, reason: "saved message is missing from Pi history" },
+          },
         };
       }
 
@@ -197,7 +266,10 @@ export class DeltaPiSession {
         if (!ctx.sessionManager.getSessionFile()) {
           return {
             cursor,
-            result: { ok: false, error: { retryable: false, reason: "Pi session history is not saved" } },
+            result: {
+              ok: false,
+              error: { code: "session_not_saved", retryable: false, reason: "Pi session history is not saved" },
+            },
           };
         }
 
@@ -216,50 +288,8 @@ export class DeltaPiSession {
 
       return { cursor, result: { ok: true, value: undefined } };
     } catch (error: unknown) {
-      return { cursor, result: { ok: false, error: { retryable: true, reason: errorMessage(error) } } };
+      return { cursor, result: { ok: false, error: { code: null, retryable: true, reason: errorMessage(error) } } };
     }
-  }
-}
-
-function formatStatus(state: Readonly<SessionState>): string | undefined {
-  switch (state.tag) {
-    case "unbound":
-      return undefined;
-
-    case "paused":
-      if (state.error !== null) return "Delta: share failed";
-      return state.publication === null ? "Delta: choose where to share" : "Delta: paused";
-
-    case "active": {
-      switch (state.thread.tag) {
-        case "creating":
-          return "Delta: connecting...";
-
-        case "backoff":
-          return "Delta: reconnecting...";
-
-        case "ready":
-          return state.thread.recording.tag === "blocked" ? "Delta: not recording" : "Delta: recording";
-      }
-    }
-  }
-}
-
-export function notifyError(text: string, ctx: ExtensionContext): void {
-  if (ctx.hasUI) {
-    ctx.ui.notify(text, "error");
-  } else {
-    process.stderr.write(`${text}\n`);
-  }
-}
-
-function formatNotice(notice: Notice): string {
-  switch (notice.tag) {
-    case "thread_create_failed":
-      return `Delta: could not create thread (${notice.reason})`;
-
-    case "record_messages_failed":
-      return `Delta: could not record messages (${notice.reason})`;
   }
 }
 
@@ -278,7 +308,7 @@ async function restoreSession(
     raw = await readFile(path, "utf8");
   } catch (error: unknown) {
     if (!isEnoent(error)) {
-      notifyError(`Delta: could not read saved session state (${errorMessage(error)})`, ctx);
+      notify(restoreFailedNotice(errorMessage(error)), "warning", ctx);
     }
     return null;
   }
@@ -287,17 +317,21 @@ async function restoreSession(
   try {
     parsed = JSON.parse(raw);
   } catch (error: unknown) {
-    notifyError(`Delta: saved session state is corrupted (${errorMessage(error)})`, ctx);
+    notify(restoreFailedNotice(errorMessage(error)), "warning", ctx);
     return null;
   }
 
   const restored = Session.restore(parsed, clock);
   if (!restored.ok) {
-    notifyError(`Delta: saved session state is invalid (${restored.error}); starting unbound`, ctx);
+    notify(restoreFailedNotice(restored.error), "warning", ctx);
     return null;
   }
 
   return restored.value;
+}
+
+function restoreFailedNotice(detail: string): string {
+  return `Couldn't restore this session's previous Delta sync state (${detail}). Your Pi conversation is unaffected; run /delta-share if you want to reconnect it.`;
 }
 
 async function writeSessionState(path: string, json: string | null): Promise<void> {

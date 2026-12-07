@@ -13,6 +13,8 @@ import {
 import type { RecordingMode } from "../core/project-policy.ts";
 import type { DeltaCli, Organization } from "../core/runtime/cli.ts";
 import type { Publication, Result } from "../core/session.ts";
+import { formatFailure } from "./ui.ts";
+import type { RetryCommand } from "./ui.ts";
 
 export async function choosePublication(
   args: string,
@@ -27,16 +29,24 @@ export async function choosePublication(
       (visibility !== "private" && visibility !== "organization") ||
       extra.length
     ) {
-      return { ok: false, error: "use /delta-share or /delta-share <org-id> <private|organization>" };
+      return { ok: false, error: "Usage: /delta-share or /delta-share <org-id> <private|organization>" };
     }
-    return { ok: true, value: { organizationId, visibility } };
+    return { ok: true, value: { organizationId, organizationName: null, visibility } };
   }
 
-  if (!ctx.hasUI) return { ok: false, error: "use /delta-share <org-id> <private|organization>" };
+  if (!ctx.hasUI) {
+    return { ok: false, error: "Run /delta-share <org-id> <private|organization> when Pi has no interactive UI." };
+  }
 
   // Repository settings only suggest an organization for manual shares.
   const repo = await readRepositorySettings(ctx.cwd).catch(() => null);
-  const choice = await chooseOrganization(cli, ctx, repo === null ? null : configuredOrganizationId(repo.settings));
+  const choice = await chooseOrganization(
+    cli,
+    ctx,
+    repo === null ? null : configuredOrganizationId(repo.settings),
+    "Which Delta organization should store this session?",
+    "/delta-share",
+  );
   if (!choice.ok) return choice;
 
   const organization = choice.value;
@@ -53,7 +63,11 @@ export async function choosePublication(
 
   return {
     ok: true,
-    value: { organizationId: organization.id, visibility: answer === organizationAccess ? "organization" : "private" },
+    value: {
+      organizationId: organization.id,
+      organizationName: organization.name,
+      visibility: answer === organizationAccess ? "organization" : "private",
+    },
   };
 }
 
@@ -62,35 +76,53 @@ export async function setupRepository(
   ctx: ExtensionContext,
   isCurrent: () => boolean,
 ): Promise<Result<string | null, string>> {
-  if (!ctx.hasUI) return { ok: false, error: "open an interactive Pi session to run /delta-setup" };
+  if (!ctx.hasUI) return { ok: false, error: "Open an interactive Pi session to run /delta-setup." };
 
   const repo = await readRepositorySettings(ctx.cwd);
   if (repo === null) {
     return {
       ok: false,
       error:
-        "/delta-setup sets defaults for a Git checkout. Start Pi inside a checkout, or use /delta-share for this session.",
+        "/delta-setup sets defaults for a Git repository. Start Pi inside a repo, or run /delta-share for this session.",
     };
   }
 
-  const choice = await chooseOrganization(cli, ctx, configuredOrganizationId(repo.settings));
+  const choice = await chooseOrganization(
+    cli,
+    ctx,
+    configuredOrganizationId(repo.settings),
+    "Which Delta organization should this repo use?",
+    "/delta-setup",
+  );
   if (!isCurrent()) return { ok: true, value: null };
   if (!choice.ok) return choice;
 
   const organization = choice.value;
   if (organization === null) return { ok: true, value: null };
 
-  const modes: [RecordingMode, string][] = [
-    ["manual", "Do nothing unless I run /delta-share"],
-    ["private", "Save them privately"],
-    ["organization", `Share them with ${organization.name}`],
+  const modes: { mode: RecordingMode; label: string; saved: string }[] = [
+    {
+      mode: "manual",
+      label: "Do nothing unless I run /delta-share",
+      saved: "New Pi sessions in this repo won't sync automatically. Run /delta-share whenever you want to share one.",
+    },
+    {
+      mode: "private",
+      label: "Save them privately",
+      saved: `New Pi sessions in this repo will save privately to Delta (${organization.name}).`,
+    },
+    {
+      mode: "organization",
+      label: `Share them with ${organization.name}`,
+      saved: `New Pi sessions in this repo will be shared with ${organization.name} in Delta.`,
+    },
   ];
   const answer = await ctx.ui.select("What should Delta do with new Pi sessions in this repo?", [
-    ...modes.map(([, label]) => label),
+    ...modes.map(({ label }) => label),
     "Cancel",
   ]);
-  const mode = modes.find(([, label]) => label === answer)?.[0];
-  if (mode === undefined || !isCurrent()) return { ok: true, value: null };
+  const selected = modes.find(({ label }) => label === answer);
+  if (selected === undefined || !isCurrent()) return { ok: true, value: null };
 
   const commonDir = await git(repo.root, ["rev-parse", "--git-common-dir"]);
   const latest = await readSettings(repo.path);
@@ -103,23 +135,35 @@ export async function setupRepository(
     return { ok: true, value: null };
   }
 
-  await savePolicy(repo.path, serializeProjectPolicy(latest, mode, organization.id));
+  await savePolicy(repo.path, serializeProjectPolicy(latest, selected.mode, organization.id));
 
-  return { ok: true, value: `saved ${mode} recording for new sessions in ${organization.name}` };
+  return { ok: true, value: selected.saved };
 }
 
-export async function repositoryPublication(cwd: string): Promise<Publication | null> {
-  const repo = await readRepositorySettings(cwd);
-  if (repo === null) return null;
+export async function repositoryPublication(cwd: string): Promise<Result<Publication | null, string>> {
+  let repo: { root: string; path: string; settings: Record<string, unknown> } | null;
+  try {
+    repo = await readRepositorySettings(cwd);
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      error: `Automatic syncing skipped because ${SETTINGS_PATH} couldn't be read (${detail}). Fix the file, or run /delta-share for this session.`,
+    };
+  }
+
+  if (repo === null) return { ok: true, value: null };
 
   try {
     const { mode, organizationId } = parseProjectPolicy(repo.settings);
-    if (mode === "manual" || organizationId === null) return null;
-    return { organizationId, visibility: mode };
+    if (mode === "manual" || organizationId === null) return { ok: true, value: null };
+    return { ok: true, value: { organizationId, organizationName: null, visibility: mode } };
   } catch (error: unknown) {
-    throw new Error(`invalid ${SETTINGS_PATH}: ${error instanceof Error ? error.message : String(error)}`, {
-      cause: error,
-    });
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      error: `Automatic syncing skipped because ${SETTINGS_PATH} has an invalid threads setting (${detail}). Run /delta-setup to fix it, or /delta-share for this session.`,
+    };
   }
 }
 
@@ -130,10 +174,17 @@ async function chooseOrganization(
   cli: DeltaCli,
   ctx: ExtensionContext,
   configured: string | null,
+  prompt: string,
+  retry: RetryCommand,
 ): Promise<Result<Organization | null, string>> {
   const result = await cli.listOrganizations();
-  if (!result.ok) return { ok: false, error: result.error.reason };
-  if (result.value.length === 0) return { ok: false, error: "no Delta organizations found; check delta auth status" };
+  if (!result.ok) return { ok: false, error: formatFailure(result.error, retry) };
+  if (result.value.length === 0) {
+    return {
+      ok: false,
+      error: "No Delta organizations found for your account. Sign in to Delta (or join an organization) and try again.",
+    };
+  }
 
   const organizations = result.value;
   const preferred = (organization: Organization): number =>
@@ -144,7 +195,7 @@ async function chooseOrganization(
       ? `Use ${name}`
       : `Use ${name} (${id})`,
   );
-  const answer = await ctx.ui.select("Which organization should store the session?", [...labels, "Cancel"]);
+  const answer = await ctx.ui.select(prompt, [...labels, "Cancel"]);
   return { ok: true, value: answer === undefined ? null : (organizations[labels.indexOf(answer)] ?? null) };
 }
 

@@ -4,9 +4,11 @@ import { producerId, Session, threadId } from "../core/index.ts";
 import type { Effect, OpId, SessionEvent, SessionState, ThreadId, Visibility } from "../core/index.ts";
 
 const outcomeArb = fc.constantFrom("ok", "transient", "permanent");
+const linkOutcomeArb = fc.constantFrom("url", "pending", "transient", "permanent");
 const publicationArb = fc.record({
   visibility: fc.constantFrom<Visibility>("private", "organization"),
   organizationId: fc.constantFrom("org-a", "org-b"),
+  organizationName: fc.option(fc.constantFrom("Acme", "Beta"), { nil: null }),
 });
 
 const deltaMsArb = fc.oneof(
@@ -34,6 +36,10 @@ const actionArb = fc.oneof(
       pickIndex: fc.nat(10),
       failsAfter: fc.option(fc.nat(5)),
     }),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.record({ tag: fc.constant("complete_link_fetch"), pickIndex: fc.nat(10), outcome: linkOutcomeArb }),
   },
 );
 
@@ -67,7 +73,7 @@ describe("Session lifecycle", () => {
     expect(effects).toEqual([]);
     expect(session.step({ tag: "resume" }).effects).toEqual([]);
 
-    const publication = { organizationId: "org-explicit", visibility: "private" } as const;
+    const publication = { organizationId: "org-explicit", organizationName: null, visibility: "private" } as const;
     const [create] = session.step({ tag: "share", producerId: producerId("old-session"), publication }).effects;
     expect(create).toMatchObject({ tag: "create_thread", producerId: "old-session", publication });
     if (create?.tag !== "create_thread") return;
@@ -83,6 +89,10 @@ describe("Session lifecycle", () => {
         threadId: "old-thread",
         cursor: { entryId: "old-entry", sequence: 2 },
       }),
+      expect.objectContaining({
+        tag: "fetch_thread_url",
+        threadId: "old-thread",
+      }),
     ]);
   });
 
@@ -91,6 +101,7 @@ describe("Session lifecycle", () => {
       fc.property(fc.array(actionArb, { maxLength: 60 }), (actions) => {
         const id = threadId("thread-1");
         const producer = producerId("session-1");
+        const url = "https://delta.dev/join/thread-1";
 
         let now = 1_000;
         const clock = { now: () => now };
@@ -104,10 +115,13 @@ describe("Session lifecycle", () => {
           pendingTimers: new Map<OpId, { at: number; event: SessionEvent }>(),
           emittedRecordings: [] as RecordingPass[],
           pendingRecordings: new Map<OpId, RecordingPass>(),
+          emittedLinkFetches: [] as OpId[],
+          pendingLinkFetches: new Set<OpId>(),
         });
 
         const history: string[] = [];
         const recorded: string[] = [];
+        let urlNotices = 0;
         let runtime = createRuntime(new Session(clock));
         let diskJson = JSON.stringify(runtime.session.state);
 
@@ -137,10 +151,16 @@ describe("Session lifecycle", () => {
                 break;
               }
 
+              case "fetch_thread_url":
+                runtime.emittedLinkFetches.push(effect.opId);
+                runtime.pendingLinkFetches.add(effect.opId);
+                break;
+
               case "cancel":
                 runtime.pendingCreates.delete(effect.opId);
                 runtime.pendingTimers.delete(effect.opId);
                 runtime.pendingRecordings.delete(effect.opId);
+                runtime.pendingLinkFetches.delete(effect.opId);
                 break;
             }
           }
@@ -148,12 +168,19 @@ describe("Session lifecycle", () => {
 
         const dispatch = (event: SessionEvent) => {
           const before = structuredClone(runtime.session.state);
+          const beforeUrl = runtime.session.url;
           const result = runtime.session.step(event);
           const after = runtime.session.state;
 
           // Runtime persists after every step before running effects.
           persist();
           applyEffects(result.effects);
+
+          urlNotices += result.notices.filter((notice) => notice.tag === "thread_url_ready").length;
+          expect(urlNotices).toBeLessThanOrEqual(1);
+          if (beforeUrl !== null) {
+            expect(runtime.session.url).toBe(beforeUrl);
+          }
 
           // Invariant 1: pause succeeds unconditionally from every active state.
           if (event.tag === "pause" && before.tag === "active") {
@@ -189,7 +216,10 @@ describe("Session lifecycle", () => {
               expect(result.effects).toEqual([]);
               expect(result.notices).toEqual([]);
             } else if (!event.result.ok && !event.result.error.retryable) {
-              expect(after).toMatchObject({ tag: "paused", error: event.result.error.reason });
+              expect(after).toMatchObject({
+                tag: "paused",
+                error: { code: event.result.error.code, reason: event.result.error.reason },
+              });
             }
           }
 
@@ -219,15 +249,21 @@ describe("Session lifecycle", () => {
           // Invariant 4: live runtime handles stay in 1-to-1 sync with Session state (no leaked ops/timers).
           const expectedCreates = after.tag === "active" && after.thread.tag === "creating" ? [after.thread.opId] : [];
           const recording = after.tag === "active" && after.thread.tag === "ready" ? after.thread.recording : null;
-          const expectedTimers =
-            recording?.tag === "backoff"
-              ? [recording.opId]
-              : after.tag === "active" && after.thread.tag === "backoff"
-                ? [after.thread.opId]
-                : [];
+          const link = after.tag === "active" && after.thread.tag === "ready" ? after.thread.link : null;
+          const expectedTimers: OpId[] = [];
+          if (after.tag === "active" && after.thread.tag === "backoff") {
+            expectedTimers.push(after.thread.opId);
+          }
+          if (recording?.tag === "backoff") {
+            expectedTimers.push(recording.opId);
+          }
+          if (link?.tag === "backoff") {
+            expectedTimers.push(link.opId);
+          }
           expect([...runtime.pendingCreates]).toEqual(expectedCreates);
-          expect([...runtime.pendingTimers.keys()]).toEqual(expectedTimers);
+          expect([...runtime.pendingTimers.keys()].sort((a, b) => a - b)).toEqual(expectedTimers.sort((a, b) => a - b));
           expect([...runtime.pendingRecordings.keys()]).toEqual(recording?.tag === "recording" ? [recording.opId] : []);
+          expect([...runtime.pendingLinkFetches]).toEqual(link?.tag === "fetching" ? [link.opId] : []);
         };
 
         const finishRecording = ({ effect, end }: RecordingPass, failsAfter: number | null): SessionEvent => {
@@ -250,7 +286,7 @@ describe("Session lifecycle", () => {
             opId: effect.opId,
             cursor: { entryId: history[acknowledged - 1] ?? null, sequence: acknowledged + 1 },
             result: failed
-              ? { ok: false, error: { retryable: true, reason: "lost acknowledgment" } }
+              ? { ok: false, error: { code: "app_unavailable", retryable: true, reason: "lost acknowledgment" } }
               : { ok: true, value: undefined },
           };
         };
@@ -324,8 +360,11 @@ describe("Session lifecycle", () => {
                 action.outcome === "ok"
                   ? ({ ok: true, value: id } as const)
                   : action.outcome === "transient"
-                    ? ({ ok: false, error: { retryable: true, reason: "network" } } as const)
-                    : ({ ok: false, error: { retryable: false, reason: "auth_required" } } as const);
+                    ? ({ ok: false, error: { code: "remote", retryable: true, reason: "network" } } as const)
+                    : ({
+                        ok: false,
+                        error: { code: "authentication_required", retryable: false, reason: "sign in" },
+                      } as const);
 
               dispatch({ tag: "create_thread_result", opId, result });
               break;
@@ -341,6 +380,25 @@ describe("Session lifecycle", () => {
               if (passes.length > 0) {
                 dispatch(finishRecording(passes[action.pickIndex % passes.length]!, action.failsAfter));
               }
+              break;
+            }
+
+            case "complete_link_fetch": {
+              if (runtime.emittedLinkFetches.length === 0) break;
+
+              const opId = runtime.emittedLinkFetches[action.pickIndex % runtime.emittedLinkFetches.length]!;
+              runtime.pendingLinkFetches.delete(opId);
+
+              const result =
+                action.outcome === "url"
+                  ? ({ ok: true, value: url } as const)
+                  : action.outcome === "pending"
+                    ? ({ ok: true, value: null } as const)
+                    : action.outcome === "transient"
+                      ? ({ ok: false, error: { code: "remote", retryable: true, reason: "offline" } } as const)
+                      : ({ ok: false, error: { code: "not_visible", retryable: false, reason: "gone" } } as const);
+
+              dispatch({ tag: "fetch_thread_url_result", opId, result });
               break;
             }
 
@@ -360,7 +418,8 @@ describe("Session lifecycle", () => {
         while (
           runtime.pendingTimers.size > 0 ||
           runtime.pendingCreates.size > 0 ||
-          runtime.pendingRecordings.size > 0
+          runtime.pendingRecordings.size > 0 ||
+          runtime.pendingLinkFetches.size > 0
         ) {
           steps += 1;
           expect(steps).toBeLessThan(history.length + 10);
@@ -378,11 +437,15 @@ describe("Session lifecycle", () => {
           for (const pass of [...runtime.pendingRecordings.values()]) {
             dispatch(finishRecording(pass, null));
           }
+          for (const opId of [...runtime.pendingLinkFetches]) {
+            runtime.pendingLinkFetches.delete(opId);
+            dispatch({ tag: "fetch_thread_url_result", opId, result: { ok: true, value: url } });
+          }
         }
 
         const finalState = runtime.session.state;
         if (finalState.tag === "active") {
-          expect(finalState.thread).toEqual({ tag: "ready", threadId: id, recording: { tag: "idle" } });
+          expect(finalState.thread).toMatchObject({ tag: "ready", threadId: id, recording: { tag: "idle" } });
           expect(recorded).toEqual(history);
         }
       }),

@@ -33,6 +33,11 @@ export type DeltaCli = {
     publication: Publication,
     options: { signal: AbortSignal; checkAudience: boolean },
   ): Promise<Result<ThreadId, CommandError>>;
+  getThreadUrl(
+    thread: ThreadId,
+    producer: ProducerId,
+    signal: AbortSignal,
+  ): Promise<Result<string | null, CommandError>>;
   appendMessage(
     thread: ThreadId,
     producer: ProducerId,
@@ -107,12 +112,26 @@ export function createDeltaCli(options: DeltaCliOptions): DeltaCli {
         ) {
           return {
             ok: false,
-            error: { retryable: false, reason: "the existing Delta thread has a different destination or audience" },
+            error: {
+              code: "audience_conflict",
+              retryable: false,
+              reason: "the existing Delta thread has a different destination or audience",
+            },
           };
         }
       }
 
       return { ok: true, value: id };
+    },
+
+    async getThreadUrl(thread, producer, signal) {
+      const output = await run(
+        ["thread", "status", thread, "--source", options.source, "--external-id", producer],
+        signal,
+      );
+      return parseOutput(output, (value) =>
+        value.thread_id === thread ? { ok: true, value: isNonEmptyString(value.url) ? value.url : null } : null,
+      );
     },
 
     async appendMessage(thread, producer, sequence, message, signal) {
@@ -162,13 +181,13 @@ function parseOutput<T>(
 ): Result<T, CommandError> {
   switch (output.tag) {
     case "not_found":
-      return { ok: false, error: { retryable: false, reason: "Delta CLI not found on PATH" } };
+      return { ok: false, error: { code: "cli_not_found", retryable: false, reason: "Delta CLI not found on PATH" } };
 
     case "aborted":
-      return { ok: false, error: { retryable: true, reason: "cancelled" } };
+      return { ok: false, error: { code: "aborted", retryable: true, reason: "cancelled" } };
 
     case "failed":
-      return { ok: false, error: { retryable: true, reason: output.reason } };
+      return { ok: false, error: { code: null, retryable: true, reason: output.reason } };
 
     case "exited": {
       const parsed = tryParseJson(output.stdout.trim());
@@ -177,9 +196,8 @@ function parseOutput<T>(
         const retryable = parsed.error.retryable === true;
         const message = typeof parsed.error.message === "string" ? parsed.error.message : "Delta CLI error";
         const code = typeof parsed.error.code === "string" ? parsed.error.code : null;
-        const reason = code !== null ? `${code}: ${message}` : message;
 
-        return { ok: false, error: { retryable, reason } };
+        return { ok: false, error: { code, retryable, reason: message } };
       }
 
       if (output.exitCode === 0 && isRecord(parsed)) {
@@ -192,7 +210,7 @@ function parseOutput<T>(
         (output.exitCode === 0
           ? "invalid Delta CLI acknowledgment"
           : `delta exited with code ${output.exitCode ?? "unknown"}`);
-      return { ok: false, error: { retryable: true, reason: detail } };
+      return { ok: false, error: { code: null, retryable: true, reason: detail } };
     }
   }
 }

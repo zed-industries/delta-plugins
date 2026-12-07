@@ -37,14 +37,15 @@ describe("Pi + Delta E2E", () => {
 
     try {
       const { sessionId } = await pi.client.getState();
-      expect(pi.status()).toBeUndefined();
+      expect(pi.widget()).toBeUndefined();
 
       await pi.client.promptAndWait("before sharing");
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, "Cancel"]);
       expect(delta.listThreads().some((thread) => thread.external_id === sessionId)).toBe(false);
 
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, `Members of ${organization.name}`]);
-      await pi.waitForStatus("Delta: recording");
+      await pi.waitForWidget([`● Delta · ${organization.name} · Syncing`]);
+      expect(pi.widgetPlacement()).toBe("aboveEditor");
 
       const matching = delta.listThreads().filter((thread) => thread.external_id === sessionId);
       expect(matching).toHaveLength(1);
@@ -80,7 +81,7 @@ describe("Pi + Delta E2E", () => {
     try {
       const { sessionId } = await pi.client.getState();
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, "Just me"]);
-      await pi.waitForStatus("Delta: recording");
+      await pi.waitForWidget(["● Delta · Private · Syncing"]);
 
       const thread = delta.listThreads().find((entry) => entry.external_id === sessionId)!;
       expect(threadStatus(delta, thread.id, sessionId).upload?.organization_id).toBe(organization.id);
@@ -103,16 +104,17 @@ describe("Pi + Delta E2E", () => {
     try {
       const { sessionId } = await pi.client.getState();
       await pi.client.prompt(share);
-      await pi.waitForStatus("Delta: recording");
+      await pi.waitForWidget(["● Delta · Organization · Syncing"]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
 
       await pi.client.prompt("/delta-pause");
-      await pi.waitForStatus("Delta: paused");
+      await pi.waitForWidget(["○ Delta · Organization · Paused"]);
+      expect(pi.notices()).toContain("Delta · Syncing paused. Run /delta-resume when you want to continue.");
       await pi.client.promptAndWait("while paused");
       expect(transcript(delta, threadId)).toEqual([]);
 
       await pi.client.prompt("/delta-resume");
-      await pi.waitForStatus("Delta: recording");
+      await pi.waitForWidget(["● Delta · Organization · Syncing"]);
       await waitUntil(() => transcript(delta, threadId).length >= 2, "paused messages in Delta");
       expect(transcript(delta, threadId)).toEqual(["while paused", "Echo: while paused"]);
     } finally {
@@ -132,7 +134,7 @@ describe("Pi + Delta E2E", () => {
       const { sessionId } = await pi.client.getState();
 
       await pi.client.prompt(share);
-      await pi.waitForStatus("Delta: connecting...");
+      await pi.waitForWidget(["◌ Delta · Organization · Connecting"]);
       await waitUntil(() => existsSync(pidFile), "stalled delta wrapper to start");
 
       const stalledPid = Number(readFileSync(pidFile, "utf8").trim());
@@ -142,11 +144,11 @@ describe("Pi + Delta E2E", () => {
       expect(await pi.client.getLastAssistantText()).toBe("Echo: while connecting");
 
       await pi.client.prompt("/delta-pause");
-      await pi.waitForStatus("Delta: paused");
+      await pi.waitForWidget(["○ Delta · Organization · Paused"]);
       await waitUntil(() => !isProcessAlive(stalledPid), "in-flight delta process to be aborted on pause");
 
       await pi.client.prompt("/delta-resume");
-      await pi.waitForStatus("Delta: recording");
+      await pi.waitForWidget(["● Delta · Organization · Syncing"]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
@@ -170,7 +172,7 @@ describe("Pi + Delta E2E", () => {
 
       await first.client.promptAndWait("hi");
       await first.client.prompt(share);
-      await first.waitForStatus("Delta: recording");
+      await first.waitForWidget(["● Delta · Organization · Syncing"]);
     } finally {
       await first.stop();
     }
@@ -189,12 +191,12 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForStatus("Delta: recording");
+      await second.waitForWidget(["● Delta · Organization · Syncing"]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
 
       await second.client.prompt("/delta-pause");
-      await second.waitForStatus("Delta: paused");
+      await second.waitForWidget(["○ Delta · Organization · Paused"]);
     } finally {
       await second.stop();
     }
@@ -202,10 +204,10 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const third = await startPi({ dir, env, sessionFile });
     try {
       expect((await third.client.getState()).sessionId).toBe(sessionId);
-      await third.waitForStatus("Delta: paused");
+      await third.waitForWidget(["○ Delta · Organization · Paused"]);
 
       await third.client.prompt("/delta-resume");
-      await third.waitForStatus("Delta: recording");
+      await third.waitForWidget(["● Delta · Organization · Syncing"]);
       await third.client.promptAndWait("after restart");
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
       await waitUntil(() => transcript(delta, threadId).length === 4, "messages in the original thread");
@@ -233,7 +235,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
       await first.client.promptAndWait("hi");
       await first.client.prompt(share);
-      await first.waitForStatus("Delta: connecting...");
+      await first.waitForWidget(["◌ Delta · Organization · Connecting"]);
       await waitUntil(() => existsSync(pidFile), "stalled delta wrapper to start");
     } finally {
       await first.stop();
@@ -242,7 +244,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env: delta.env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForStatus("Delta: recording");
+      await second.waitForWidget(["● Delta · Organization · Syncing"]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
@@ -283,12 +285,13 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
         await pi.client.promptAndWait("new session");
         if (mode === "manual") {
-          expect(pi.status()).toBeUndefined();
+          expect(pi.widget()).toBeUndefined();
           expect(delta.listThreads().some((thread) => thread.external_id === sessionId)).toBe(false);
           return;
         }
 
-        await pi.waitForStatus("Delta: recording");
+        const expectedAudience = mode === "private" ? "Private" : "Organization";
+        await pi.waitForWidget([`● Delta · ${expectedAudience} · Syncing`]);
         const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
         expect(threadStatus(delta, threadId, sessionId).upload?.organization_id).toBe(organization.id);
 
@@ -299,6 +302,89 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       }
     },
   );
+
+  it("announces the thread link once, exposes it via /delta-link, and preserves it across restarts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+    tempDirs.push(dir);
+
+    const publishedUrl = "https://delta.dev/join/thread_e2e_link";
+    const statusUrlWrapper = join(dir, "delta-with-url");
+    writeFileSync(
+      statusUrlWrapper,
+      `#!/bin/sh
+if [ "$2" = "thread" ] && [ "$3" = "status" ]; then
+  out=$(${shellQuote(delta.env.DELTA_CLI!)} "$@") || exit $?
+  node -e 'const d = JSON.parse(process.argv[1]); d.url = process.argv[2]; console.log(JSON.stringify(d));' "$out" ${shellQuote(publishedUrl)}
+  exit 0
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const env = { ...delta.env, DELTA_CLI: statusUrlWrapper };
+
+    const first = await startPi({ dir, env });
+    let sessionId: string;
+    let sessionFile: string;
+    try {
+      const state = await first.client.getState();
+      sessionId = state.sessionId;
+      sessionFile = state.sessionFile!;
+
+      await first.client.promptAndWait("hi");
+      await first.client.prompt("/delta-link");
+      await waitUntil(
+        () => first.notices().includes("Delta · This session isn't syncing to Delta yet. Run /delta-share to start."),
+        "unbound /delta-link notice",
+      );
+
+      await first.client.prompt(share);
+      await first.waitForWidget([`● Delta · Organization · Syncing · ${publishedUrl}`]);
+      expect(first.notices().filter((notice) => notice === `Delta · Syncing to ${publishedUrl}`)).toHaveLength(1);
+
+      await first.client.prompt("/delta-link");
+      await waitUntil(
+        () =>
+          first
+            .notices()
+            .some((notice) => notice.includes(publishedUrl) && notice !== `Delta · Syncing to ${publishedUrl}`),
+        "/delta-link notice with URL",
+      );
+    } finally {
+      await first.stop();
+    }
+
+    const second = await startPi({ dir, env, sessionFile });
+    try {
+      expect((await second.client.getState()).sessionId).toBe(sessionId);
+      await second.waitForWidget([`● Delta · Organization · Syncing · ${publishedUrl}`]);
+      expect(second.notices()).not.toContain(`Delta · Syncing to ${publishedUrl}`);
+    } finally {
+      await second.stop();
+    }
+  });
+
+  it("shows a 2-line error widget on permanent share failure without blocking prompts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+    tempDirs.push(dir);
+
+    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: join(dir, "missing-delta") } });
+    try {
+      await pi.client.prompt(share);
+      await pi.waitForWidget([
+        "✕ Delta · Couldn't share",
+        "The Delta CLI isn't installed or isn't on your PATH. Install it from https://delta.dev, then run /delta-share.",
+      ]);
+      expect(pi.notices()).toContain(
+        "Delta · Couldn't share this session. The Delta CLI isn't installed or isn't on your PATH. Install it from https://delta.dev, then run /delta-share.",
+      );
+
+      await pi.client.promptAndWait("still works");
+      expect(await pi.client.getLastAssistantText()).toBe("Echo: still works");
+    } finally {
+      await pi.stop();
+    }
+  });
 });
 
 async function expectPublication(

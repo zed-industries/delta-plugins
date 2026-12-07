@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
+import { copyToClipboard } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../core/ids.ts";
 import { createDeltaCli } from "../core/runtime/cli.ts";
 import type { ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
-import { DeltaPiSession, notifyError } from "./session.ts";
+import { DeltaPiSession } from "./session.ts";
 import { choosePublication, repositoryPublication, setupRepository } from "./sharing.ts";
+import { notify } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
   const cli = createDeltaCli({
@@ -34,12 +36,18 @@ export default function delta(pi: ExtensionAPI): void {
 
     pendingAutomaticShare = session;
     void repositoryPublication(ctx.cwd)
-      .then((publication) => {
+      .then((result) => {
         if (pendingAutomaticShare !== session) return;
         pendingAutomaticShare = null;
-        if (publication !== null) {
+
+        if (!result.ok) {
+          notify(result.error, "warning", ctx);
+          return;
+        }
+
+        if (result.value !== null) {
           session.dispatch(
-            { tag: "share", producerId: producerId(ctx.sessionManager.getSessionId()), publication },
+            { tag: "share", producerId: producerId(ctx.sessionManager.getSessionId()), publication: result.value },
             ctx,
           );
         }
@@ -68,20 +76,29 @@ export default function delta(pi: ExtensionAPI): void {
   pi.on("agent_settled", recordSavedMessages);
 
   pi.registerCommand("delta-share", {
-    description: "Share this Pi session to a Delta thread",
+    description: "Sync this Pi session to Delta",
     handler: async (args, ctx) => {
       pendingAutomaticShare = null;
       const session = active;
       if (session === null) return;
 
       if (!ctx.sessionManager.getSessionFile()) {
-        notifyError("Delta: this session doesn't save history. Start Pi without --no-session to share it.", ctx);
+        notify(
+          "This session doesn't save history (started with --no-session). Start Pi without --no-session to sync to Delta.",
+          "error",
+          ctx,
+        );
         return;
       }
 
       const saved = session.state.tag === "unbound" ? null : session.state.publication;
       if (saved !== null && args.trim()) {
-        notifyError("Delta: this session's organization and visibility are already set.", ctx);
+        notify("This session's organization and visibility are already set.", "warning", ctx);
+        return;
+      }
+
+      if (session.isSyncing) {
+        notify("This session is already syncing to Delta.", "info", ctx);
         return;
       }
 
@@ -89,7 +106,7 @@ export default function delta(pi: ExtensionAPI): void {
         const choice = saved === null ? await choosePublication(args, cli, ctx) : { ok: true as const, value: saved };
         if (active !== session) return;
         if (!choice.ok) {
-          notifyError(`Delta: ${choice.error}`, ctx);
+          notify(choice.error, "error", ctx);
           return;
         }
 
@@ -105,16 +122,16 @@ export default function delta(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("delta-setup", {
-    description: "Choose how new Pi sessions in this repository publish to Delta",
+    description: "Configure automatic Delta syncing for this repo",
     handler: async (_args, ctx) => {
       const session = active;
       try {
         const result = await setupRepository(cli, ctx, () => active === session);
         if (active !== session) return;
         if (!result.ok) {
-          notifyError(`Delta: ${result.error}`, ctx);
+          notify(result.error, "error", ctx);
         } else if (result.value !== null) {
-          ctx.ui.notify(`Delta: ${result.value}`, "info");
+          notify(result.value, "info", ctx);
         }
       } catch (error: unknown) {
         if (active === session) {
@@ -125,27 +142,89 @@ export default function delta(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("delta-pause", {
-    description: "Pause Delta syncing for this Pi session",
+    description: "Pause syncing this Pi session to Delta",
     handler: async (_args, ctx) => {
       pendingAutomaticShare = null;
-      active?.dispatch({ tag: "pause" }, ctx);
+      const session = active;
+      if (session === null) return;
+
+      if (session.state.tag === "unbound") {
+        notify("This session isn't syncing to Delta.", "info", ctx);
+        return;
+      }
+
+      if (session.state.tag === "paused") {
+        const message =
+          session.state.publication === null
+            ? "Syncing is already paused. Run /delta-share to choose a destination."
+            : "Syncing is already paused. Run /delta-resume to continue.";
+        notify(message, "info", ctx);
+        return;
+      }
+
+      session.dispatch({ tag: "pause" }, ctx);
+      notify("Syncing paused. Run /delta-resume when you want to continue.", "info", ctx);
     },
   });
 
   pi.registerCommand("delta-resume", {
-    description: "Resume Delta syncing for this Pi session",
+    description: "Resume syncing this Pi session to Delta",
     handler: async (_args, ctx) => {
-      if (active?.state.tag === "paused" && active.state.publication === null) {
-        notifyError("Delta: run /delta-share to choose where this session should publish", ctx);
+      const session = active;
+      if (session === null) return;
+
+      if (session.state.tag === "unbound") {
+        notify("This session isn't syncing to Delta yet. Run /delta-share to start.", "info", ctx);
         return;
       }
-      active?.dispatch({ tag: "resume" }, ctx);
+
+      if (session.isSyncing) {
+        notify("This session is already syncing to Delta.", "info", ctx);
+        return;
+      }
+
+      if (session.state.tag === "paused" && session.state.publication === null) {
+        notify("No destination is set for this session. Run /delta-share to choose one.", "error", ctx);
+        return;
+      }
+
+      session.dispatch({ tag: "resume" }, ctx);
+    },
+  });
+
+  pi.registerCommand("delta-link", {
+    description: "Show and copy the Delta link for this session",
+    handler: async (_args, ctx) => {
+      const session = active;
+      if (session === null) return;
+
+      if (session.state.tag === "unbound") {
+        notify("This session isn't syncing to Delta yet. Run /delta-share to start.", "info", ctx);
+        return;
+      }
+
+      if (session.url === null) {
+        const message =
+          session.state.tag === "paused" && session.state.publication === null
+            ? "No destination is set for this session. Run /delta-share to choose one."
+            : "The link isn't ready yet. It will appear once Delta finishes uploading this session.";
+        notify(message, "info", ctx);
+        return;
+      }
+
+      const { url } = session;
+      try {
+        await copyToClipboard(url);
+        notify(`Copied link: ${url}`, "info", ctx);
+      } catch {
+        notify(url, "info", ctx);
+      }
     },
   });
 }
 
 function reportError(ctx: ExtensionContext, error: unknown): void {
-  notifyError(`Delta: ${error instanceof Error ? error.message : String(error)}`, ctx);
+  notify(error instanceof Error ? error.message : String(error), "error", ctx);
 }
 
 const MAX_BUFFER_BYTES = 1024 * 1024;
