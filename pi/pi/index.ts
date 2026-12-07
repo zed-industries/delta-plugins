@@ -2,14 +2,14 @@ import { execFile } from "node:child_process";
 import { copyToClipboard } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../core/ids.ts";
-import { createDeltaCli } from "../core/runtime/cli.ts";
+import { DeltaCli } from "../core/runtime/cli.ts";
 import type { ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
 import { DeltaPiSession } from "./session.ts";
 import { choosePublication, repositoryPublication, setupRepository } from "./sharing.ts";
 import { notify } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
-  const cli = createDeltaCli({
+  const cli = new DeltaCli({
     source: "pi",
     runProcess,
     executable: process.env.DELTA_CLI,

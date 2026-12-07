@@ -3,7 +3,157 @@ import type { ProducerId, ThreadId } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
 import type { CommandError, Publication, Result } from "../session.ts";
 
+export class DeltaCli {
+  #source: ProducerSource;
+  #runProcess: RunProcess;
+  #executable: string;
+
+  constructor(options: DeltaCliOptions) {
+    this.#source = options.source;
+    this.#runProcess = options.runProcess;
+    this.#executable = options.executable ?? "delta";
+  }
+
+  async listOrganizations(): Promise<Result<Organization[], CommandError>> {
+    return parseOutput(await this.#run(["org", "list"]), (value) => {
+      const organizations: unknown = value.organizations;
+      if (!Array.isArray(organizations) || !organizations.every(isOrganization)) return null;
+      return { ok: true, value: organizations };
+    });
+  }
+
+  async createThread(
+    producer: ProducerId,
+    publication: Publication,
+    { signal, checkAudience }: { signal: AbortSignal; checkAudience: boolean },
+  ): Promise<Result<ThreadId, CommandError>> {
+    const output = await this.#run(
+      [
+        "thread",
+        "create",
+        "--source",
+        this.#source,
+        "--external-id",
+        producer,
+        "--organization",
+        publication.organizationId,
+        "--visibility",
+        publication.visibility,
+      ],
+      signal,
+    );
+
+    const created = parseOutput(output, (value) =>
+      value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
+        ? { ok: true, value: { id: threadId(value.thread_id), created: value.created } }
+        : null,
+    );
+    if (!created.ok) return created;
+
+    const { id } = created.value;
+    if (checkAudience && !created.value.created) {
+      // Create does not change the audience of an already published thread.
+      const status = parseOutput(
+        await this.#run(["thread", "status", id, "--source", this.#source, "--external-id", producer], signal),
+        (value) => (value.thread_id === id ? { ok: true, value } : null),
+      );
+      if (!status.ok) return status;
+
+      const { upload, url, visibility } = status.value;
+      if (
+        !isRecord(upload) ||
+        upload.organization_id !== publication.organizationId ||
+        (typeof url === "string" && visibility !== publication.visibility)
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "audience_conflict",
+            retryable: false,
+            reason: "the existing Delta thread has a different destination or audience",
+          },
+        };
+      }
+    }
+
+    return { ok: true, value: id };
+  }
+
+  async getThreadUrl(
+    thread: ThreadId,
+    producer: ProducerId,
+    signal: AbortSignal,
+  ): Promise<Result<string | null, CommandError>> {
+    const output = await this.#run(
+      ["thread", "status", thread, "--source", this.#source, "--external-id", producer],
+      signal,
+    );
+    return parseOutput(output, (value) =>
+      value.thread_id === thread ? { ok: true, value: isNonEmptyString(value.url) ? value.url : null } : null,
+    );
+  }
+
+  async appendMessage(
+    thread: ThreadId,
+    producer: ProducerId,
+    sequence: number,
+    message: RecordedMessage,
+    signal: AbortSignal,
+  ): Promise<Result<void, CommandError>> {
+    const argv = [
+      "thread",
+      "append",
+      thread,
+      "--source",
+      this.#source,
+      "--external-id",
+      producer,
+      "--acknowledge",
+      "local",
+    ];
+    const stdin =
+      JSON.stringify({
+        schemaVersion: 1,
+        sequence,
+        update: {
+          sessionUpdate: message.role === "user" ? "user_message" : "agent_message",
+          messageId: message.id,
+          content: [{ type: "text", text: message.text }],
+        },
+      }) + "\n";
+
+    const output = await this.#run(argv, signal, stdin);
+
+    return parseOutput(output, (value) =>
+      value.operation === "appended" &&
+      value.thread_id === thread &&
+      value.sequence === sequence &&
+      isPositiveSafeInt(value.next_sequence) &&
+      value.next_sequence > sequence &&
+      (value.disposition === "recorded" || value.disposition === "duplicate")
+        ? { ok: true, value: undefined }
+        : null,
+    );
+  }
+
+  #run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
+    return this.#runProcess([this.#executable, "--json", ...args], {
+      env: { DELTA_CLI_INTEGRATION: this.#source },
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      signal,
+      stdin,
+    });
+  }
+}
+
+export type DeltaCliOptions = {
+  source: ProducerSource;
+  runProcess: RunProcess;
+  executable?: string;
+};
+
 export type ProducerSource = "pi" | "claude-code";
+export type RunProcess = (argv: string[], options: RunProcessOptions) => Promise<ProcessOutput>;
 
 export type RunProcessOptions = {
   env?: Record<string, string>;
@@ -18,160 +168,8 @@ export type ProcessOutput =
   | { tag: "aborted" }
   | { tag: "failed"; reason: string };
 
-export type RunProcess = (argv: string[], options: RunProcessOptions) => Promise<ProcessOutput>;
-
-export type DeltaCliOptions = {
-  source: ProducerSource;
-  runProcess: RunProcess;
-  executable?: string;
-};
-
-export type DeltaCli = {
-  listOrganizations(): Promise<Result<Organization[], CommandError>>;
-  createThread(
-    producer: ProducerId,
-    publication: Publication,
-    options: { signal: AbortSignal; checkAudience: boolean },
-  ): Promise<Result<ThreadId, CommandError>>;
-  getThreadUrl(
-    thread: ThreadId,
-    producer: ProducerId,
-    signal: AbortSignal,
-  ): Promise<Result<string | null, CommandError>>;
-  appendMessage(
-    thread: ThreadId,
-    producer: ProducerId,
-    sequence: number,
-    message: RecordedMessage,
-    signal: AbortSignal,
-  ): Promise<Result<void, CommandError>>;
-};
-
 export type RecordedMessage = { id: string; role: "user" | "assistant"; text: string };
 export type Organization = { id: string; name: string; current: boolean };
-
-export function createDeltaCli(options: DeltaCliOptions): DeltaCli {
-  const executable = options.executable ?? "delta";
-
-  function run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
-    return options.runProcess([executable, "--json", ...args], {
-      env: { DELTA_CLI_INTEGRATION: options.source },
-      timeoutMs: COMMAND_TIMEOUT_MS,
-      signal,
-      stdin,
-    });
-  }
-
-  return {
-    async listOrganizations() {
-      return parseOutput(await run(["org", "list"]), (value) => {
-        const organizations: unknown = value.organizations;
-        if (!Array.isArray(organizations) || !organizations.every(isOrganization)) return null;
-        return { ok: true, value: organizations };
-      });
-    },
-
-    async createThread(producer, publication, { signal, checkAudience }) {
-      const output = await run(
-        [
-          "thread",
-          "create",
-          "--source",
-          options.source,
-          "--external-id",
-          producer,
-          "--organization",
-          publication.organizationId,
-          "--visibility",
-          publication.visibility,
-        ],
-        signal,
-      );
-
-      const created = parseOutput(output, (value) =>
-        value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
-          ? { ok: true, value: { id: threadId(value.thread_id), created: value.created } }
-          : null,
-      );
-      if (!created.ok) return created;
-
-      const { id } = created.value;
-      if (checkAudience && !created.value.created) {
-        // Create does not change the audience of an already published thread.
-        const status = parseOutput(
-          await run(["thread", "status", id, "--source", options.source, "--external-id", producer], signal),
-          (value) => (value.thread_id === id ? { ok: true, value } : null),
-        );
-        if (!status.ok) return status;
-
-        const { upload, url, visibility } = status.value;
-        if (
-          !isRecord(upload) ||
-          upload.organization_id !== publication.organizationId ||
-          (typeof url === "string" && visibility !== publication.visibility)
-        ) {
-          return {
-            ok: false,
-            error: {
-              code: "audience_conflict",
-              retryable: false,
-              reason: "the existing Delta thread has a different destination or audience",
-            },
-          };
-        }
-      }
-
-      return { ok: true, value: id };
-    },
-
-    async getThreadUrl(thread, producer, signal) {
-      const output = await run(
-        ["thread", "status", thread, "--source", options.source, "--external-id", producer],
-        signal,
-      );
-      return parseOutput(output, (value) =>
-        value.thread_id === thread ? { ok: true, value: isNonEmptyString(value.url) ? value.url : null } : null,
-      );
-    },
-
-    async appendMessage(thread, producer, sequence, message, signal) {
-      const argv = [
-        "thread",
-        "append",
-        thread,
-        "--source",
-        options.source,
-        "--external-id",
-        producer,
-        "--acknowledge",
-        "local",
-      ];
-      const stdin =
-        JSON.stringify({
-          schemaVersion: 1,
-          sequence,
-          update: {
-            sessionUpdate: message.role === "user" ? "user_message" : "agent_message",
-            messageId: message.id,
-            content: [{ type: "text", text: message.text }],
-          },
-        }) + "\n";
-
-      const output = await run(argv, signal, stdin);
-
-      return parseOutput(output, (value) =>
-        value.operation === "appended" &&
-        value.thread_id === thread &&
-        value.sequence === sequence &&
-        isPositiveSafeInt(value.next_sequence) &&
-        value.next_sequence > sequence &&
-        (value.disposition === "recorded" || value.disposition === "duplicate")
-          ? { ok: true, value: undefined }
-          : null,
-      );
-    },
-  };
-}
 
 const COMMAND_TIMEOUT_MS = 30_000;
 
