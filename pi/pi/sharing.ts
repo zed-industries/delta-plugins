@@ -38,6 +38,7 @@ export async function choosePublication(
     return { ok: false, error: "Run /delta-share <org-id> <private|organization> when Pi has no interactive UI." };
   }
 
+  // TODO: Check for an existing thread upload intent before opening the /delta-share picker.
   // Repository settings only suggest an organization for manual shares.
   const repo = await readRepositorySettings(ctx.cwd).catch(() => null);
   const choice = await chooseOrganization(
@@ -100,6 +101,7 @@ export async function setupRepository(
   const organization = choice.value;
   if (organization === null) return { ok: true, value: null };
 
+  // TODO: Hide team-sharing options for personal organizations.
   const modes: { mode: RecordingMode; label: string; saved: string }[] = [
     {
       mode: "manual",
@@ -140,6 +142,7 @@ export async function setupRepository(
   return { ok: true, value: selected.saved };
 }
 
+// TODO: Resolve and cache organizationName when auto-sharing from .delta/settings.json (or restoring a binding that only has an ID).
 export async function repositoryPublication(cwd: string): Promise<Result<Publication | null, string>> {
   let repo: { root: string; path: string; settings: Record<string, unknown> } | null;
   try {

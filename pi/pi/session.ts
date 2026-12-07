@@ -10,6 +10,7 @@ import type { Effect, SessionEvent, SessionState } from "../core/session.ts";
 import { createStatusBarComponent, formatNotice, notify, renderStatusBar } from "./ui.ts";
 import type { RetryCommand, StatusBarComponent } from "./ui.ts";
 
+// TODO: Persist a ledger of remote item IDs and project collaborator messages and comments into Pi's transcript and model context.
 export class DeltaPiSession {
   #session: Session;
   #cli: DeltaCli;
@@ -27,6 +28,8 @@ export class DeltaPiSession {
   }
 
   static async start(cli: DeltaCli, ctx: ExtensionContext): Promise<DeltaPiSession> {
+    // TODO: Acquire an adapter-owned per-session lock so two Pi processes on the same session file can't write to Delta concurrently.
+    // TODO: Detect Delta-managed checkouts on startup and offer to continue the session as a subthread.
     const clock = { now: () => Date.now() };
     const statePath = sessionStatePath(ctx.sessionManager.getSessionId());
     const restored = await restoreSession(statePath, clock, ctx);
@@ -223,6 +226,8 @@ export class DeltaPiSession {
     }
   }
 
+  // TODO: Translate tool calls, tool results, thinking blocks, images/attachments, and compaction entries instead of only user/assistant text.
+  // TODO: Handle Pi /tree branch switches cleanly and record subagent sessions.
   async #recordMessages(
     effect: Extract<Effect, { tag: "record_messages" }>,
     ctx: ExtensionContext,

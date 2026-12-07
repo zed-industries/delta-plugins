@@ -67,6 +67,7 @@ export function createStatusBarComponent(
   };
 }
 
+// TODO: Render collaborator presence, active remote turns, subagent activity, and multi-step progress (join/update) once watch and install flows exist.
 export function renderStatusBar(
   state: Readonly<SessionState>,
   theme: StatusBarTheme,

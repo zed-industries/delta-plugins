@@ -34,6 +34,7 @@ export default function delta(pi: ExtensionAPI): void {
       if (hasMessages) return;
     }
 
+    // TODO: Offer one-time /delta-setup on startup when a trusted Git repo has no .delta/settings.json yet.
     pendingAutomaticShare = session;
     void repositoryPublication(ctx.cwd)
       .then((result) => {
@@ -65,6 +66,7 @@ export default function delta(pi: ExtensionAPI): void {
     active = null;
   });
 
+  // TODO: Wire live turn start/end and abort hooks for streaming status and turn fencing.
   // Read saved history; message_end runs before Pi saves the final message.
   const recordSavedMessages = (_event: unknown, ctx: ExtensionContext): void => {
     active?.dispatch({ tag: "check_messages" }, ctx);
@@ -75,6 +77,7 @@ export default function delta(pi: ExtensionAPI): void {
   pi.on("turn_end", recordSavedMessages);
   pi.on("agent_settled", recordSavedMessages);
 
+  // TODO: Add /delta-join, /delta-attach (and directory additions), /delta-unshare, /delta-invite, /delta-org, and /delta-update commands.
   pi.registerCommand("delta-share", {
     description: "Sync this Pi session to Delta",
     handler: async (args, ctx) => {

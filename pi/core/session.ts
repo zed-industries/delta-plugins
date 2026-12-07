@@ -2,6 +2,7 @@ import { opId, producerId, threadId } from "./ids.ts";
 import type { OpId, ProducerId, ThreadId } from "./ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "./json.ts";
 
+// TODO: Add exclusive session ownership state so concurrent processes on the same session don't race on recording, mounts, or watches.
 export type SessionState =
   | { tag: "unbound" }
   | {
@@ -20,6 +21,8 @@ export type SessionState =
       error: Failure | null;
     };
 
+// TODO: Model unified thread worktree mounts (attach, mount stream, ref-counted holders, automatic recovery) behind a single org-policy gate.
+// TODO: Add delta thread watch state (remote items, comments, presence, collaborator turns, subagents, thread.meta) with reconnect grace and recovery wakeups.
 export type ThreadState =
   | { tag: "creating"; opId: OpId; attempt: number; binding: ThreadBinding; lastError: Failure | null }
   | { tag: "backoff"; opId: OpId; attempt: number; binding: ThreadBinding; error: Failure }
@@ -34,6 +37,7 @@ type LinkState =
   | { tag: "backoff"; opId: OpId; attempt: number }
   | { tag: "stopped" };
 
+// TODO: Track live turn_start/turn_end signals and abort the local turn when Delta returns a fenced receipt.
 type RecordingState =
   | { tag: "idle" }
   | { tag: "recording"; opId: OpId; attempt: number; dirty: boolean; lastError: Failure | null }
@@ -139,6 +143,7 @@ export class Session {
     return threadUrlOf(this.#state);
   }
 
+  // TODO: Support forked sessions via delta thread create --parent --fork-after (for Pi /fork and /tree branches).
   step(event: SessionEvent): StepResult {
     const effects: Effect[] = [];
     const notices: Notice[] = [];
@@ -315,6 +320,7 @@ export class Session {
       }
 
       case "fetch_thread_url_result": {
+        // TODO: Surface background upload failures from thread status/watch (upload.state === "failed") instead of waiting forever for a URL.
         if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
 
         const { link } = this.#state.thread;

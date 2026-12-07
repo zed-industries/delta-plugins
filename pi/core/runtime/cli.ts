@@ -3,6 +3,7 @@ import type { ProducerId, ThreadId } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
 import type { CommandError, Publication, Result } from "../session.ts";
 
+// TODO: Check delta thread contract version and add thread watch, unified thread mount, worktree attach, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
   #source: ProducerSource;
   #runProcess: RunProcess;
@@ -93,6 +94,8 @@ export class DeltaCli {
     );
   }
 
+  // TODO: Batch multiple records per delta thread append call.
+  // TODO: Support tool calls, tool results, thinking, attachments, turn signals, and compactions in delta thread append.
   async appendMessage(
     thread: ThreadId,
     producer: ProducerId,
