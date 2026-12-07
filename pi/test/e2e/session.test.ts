@@ -37,29 +37,17 @@ describe("Pi + Delta E2E", () => {
       await pi.client.prompt("/delta-share");
       await pi.waitForStatus("Delta: org");
 
-      const threads = delta.runJson(["thread", "list"]) as { id: string }[];
-      expect(threads.length).toBeGreaterThanOrEqual(1);
+      const threads = delta.runJson(["thread", "list"]) as { id: string; external_id?: string }[];
+      const matching = threads.filter((thread) => thread.external_id === sessionId);
+      expect(matching).toHaveLength(1);
 
-      const created = delta.runJson(["thread", "create", "--source", "pi", "--external-id", sessionId]) as {
-        thread_id: string;
-        created: boolean;
-      };
-      expect(created.created).toBe(false);
-
-      const status = delta.runJson([
-        "thread",
-        "status",
-        created.thread_id,
-        "--source",
-        "pi",
-        "--external-id",
-        sessionId,
-      ]) as {
+      const threadId = matching[0]!.id;
+      const status = delta.runJson(["thread", "status", threadId, "--source", "pi", "--external-id", sessionId]) as {
         thread_id: string;
         producer: { source: string; external_id: string } | null;
       };
 
-      expect(status.thread_id).toBe(created.thread_id);
+      expect(status.thread_id).toBe(threadId);
       expect(status.producer?.source).toBe("pi");
       expect(status.producer?.external_id).toBe(sessionId);
 
@@ -118,11 +106,8 @@ describe("Pi + Delta E2E", () => {
       await pi.client.prompt("/delta-resume");
       await pi.waitForStatus("Delta: org");
 
-      const created = delta.runJson(["thread", "create", "--source", "pi", "--external-id", sessionId]) as {
-        thread_id: string;
-        created: boolean;
-      };
-      expect(created.created).toBe(false);
+      const threads = delta.runJson(["thread", "list"]) as { id: string; external_id?: string }[];
+      expect(threads.filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
       await pi.stop();
     }
