@@ -1,6 +1,6 @@
 import { threadId } from "../ids.ts";
 import type { ProducerId, ThreadId } from "../ids.ts";
-import type { CreateThreadError, Result } from "../session.ts";
+import type { CommandError, Result } from "../session.ts";
 
 export type ProducerSource = "pi" | "claude-code";
 
@@ -8,6 +8,7 @@ export type RunProcessOptions = {
   env?: Record<string, string>;
   timeoutMs?: number;
   signal?: AbortSignal;
+  stdin?: string;
 };
 
 export type ProcessOutput =
@@ -25,8 +26,17 @@ export type DeltaCliOptions = {
 };
 
 export type DeltaCli = {
-  createThread(producer: ProducerId, signal?: AbortSignal): Promise<Result<ThreadId, CreateThreadError>>;
+  createThread(producer: ProducerId, signal?: AbortSignal): Promise<Result<ThreadId, CommandError>>;
+  appendMessage(
+    thread: ThreadId,
+    producer: ProducerId,
+    sequence: number,
+    message: RecordedMessage,
+    signal: AbortSignal,
+  ): Promise<Result<void, CommandError>>;
 };
+
+export type RecordedMessage = { id: string; role: "user" | "assistant"; text: string };
 
 export function createDeltaCli(options: DeltaCliOptions): DeltaCli {
   const executable = options.executable ?? "delta";
@@ -39,18 +49,70 @@ export function createDeltaCli(options: DeltaCliOptions): DeltaCli {
 
       const output = await options.runProcess(argv, {
         env: { DELTA_CLI_INTEGRATION: options.source },
-        timeoutMs: CREATE_TIMEOUT_MS,
+        timeoutMs: COMMAND_TIMEOUT_MS,
         signal,
       });
 
-      return parseCreateThreadOutput(output);
+      return parseOutput(output, (value) =>
+        value.operation === "created" && typeof value.thread_id === "string" && value.thread_id.length > 0
+          ? { ok: true, value: threadId(value.thread_id) }
+          : null,
+      );
+    },
+
+    async appendMessage(thread, producer, sequence, message, signal) {
+      const argv = [
+        executable,
+        "--json",
+        "thread",
+        "append",
+        thread,
+        "--source",
+        options.source,
+        "--external-id",
+        producer,
+        "--acknowledge",
+        "local",
+      ];
+      const stdin =
+        JSON.stringify({
+          schemaVersion: 1,
+          sequence,
+          update: {
+            sessionUpdate: message.role === "user" ? "user_message" : "agent_message",
+            messageId: message.id,
+            content: [{ type: "text", text: message.text }],
+          },
+        }) + "\n";
+
+      const output = await options.runProcess(argv, {
+        env: { DELTA_CLI_INTEGRATION: options.source },
+        timeoutMs: COMMAND_TIMEOUT_MS,
+        signal,
+        stdin,
+      });
+
+      return parseOutput(output, (value) =>
+        value.operation === "appended" &&
+        value.thread_id === thread &&
+        value.sequence === sequence &&
+        typeof value.next_sequence === "number" &&
+        Number.isSafeInteger(value.next_sequence) &&
+        value.next_sequence > sequence &&
+        (value.disposition === "recorded" || value.disposition === "duplicate")
+          ? { ok: true, value: undefined }
+          : null,
+      );
     },
   };
 }
 
-const CREATE_TIMEOUT_MS = 30_000;
+const COMMAND_TIMEOUT_MS = 30_000;
 
-function parseCreateThreadOutput(output: ProcessOutput): Result<ThreadId, CreateThreadError> {
+function parseOutput<T>(
+  output: ProcessOutput,
+  receipt: (value: Record<string, unknown>) => Result<T, never> | null,
+): Result<T, CommandError> {
   switch (output.tag) {
     case "not_found":
       return { ok: false, error: { retryable: false, reason: "Delta CLI not found on PATH" } };
@@ -73,17 +135,16 @@ function parseCreateThreadOutput(output: ProcessOutput): Result<ThreadId, Create
         return { ok: false, error: { retryable, reason } };
       }
 
-      if (
-        output.exitCode === 0 &&
-        isRecord(parsed) &&
-        parsed.operation === "created" &&
-        typeof parsed.thread_id === "string" &&
-        parsed.thread_id.length > 0
-      ) {
-        return { ok: true, value: threadId(parsed.thread_id) };
+      if (output.exitCode === 0 && isRecord(parsed)) {
+        const result = receipt(parsed);
+        if (result !== null) return result;
       }
 
-      const detail = output.stderr.trim() || `delta exited with code ${output.exitCode ?? "unknown"}`;
+      const detail =
+        output.stderr.trim() ||
+        (output.exitCode === 0
+          ? "invalid Delta CLI acknowledgment"
+          : `delta exited with code ${output.exitCode ?? "unknown"}`);
       return { ok: false, error: { retryable: true, reason: detail } };
     }
   }

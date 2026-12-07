@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../core/ids.ts";
 import { createDeltaCli } from "../core/runtime/cli.ts";
 import type { ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
@@ -23,6 +23,16 @@ export default function delta(pi: ExtensionAPI): void {
     await active?.close(ctx);
     active = null;
   });
+
+  // Read saved history; message_end runs before Pi saves the final message.
+  const recordSavedMessages = (_event: unknown, ctx: ExtensionContext): void => {
+    active?.dispatch({ tag: "check_messages" }, ctx);
+  };
+  pi.on("message_start", recordSavedMessages);
+  pi.on("context", recordSavedMessages);
+  pi.on("tool_execution_start", recordSavedMessages);
+  pi.on("turn_end", recordSavedMessages);
+  pi.on("agent_settled", recordSavedMessages);
 
   pi.registerCommand("delta-share", {
     description: "Share this Pi session to a Delta thread",
@@ -63,7 +73,7 @@ function runProcess(argv: string[], options: RunProcessOptions): Promise<Process
   }
 
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       executable,
       args,
       {
@@ -98,6 +108,11 @@ function runProcess(argv: string[], options: RunProcessOptions): Promise<Process
         resolve({ tag: "failed", reason: stderr.trim() || error.message });
       },
     );
+    if (child.stdin !== null) {
+      // A cancelled or early-exiting CLI can close the pipe before the write finishes.
+      child.stdin.on("error", () => {}); // Use execFile's exit result and any CLI error envelope.
+      child.stdin.end(options.stdin);
+    }
   });
 }
 

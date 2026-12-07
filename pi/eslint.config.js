@@ -2,7 +2,7 @@
 import js from "@eslint/js";
 import tseslint from "typescript-eslint";
 
-const noTopLevelMutableState = [
+const restrictedSyntax = [
   {
     selector: ':matches(Program, Program > ExportNamedDeclaration) > VariableDeclaration[kind="let"]',
     message: "Do not use top-level mutable `let` bindings; keep state on an instance.",
@@ -12,10 +12,15 @@ const noTopLevelMutableState = [
       ':matches(Program, Program > ExportNamedDeclaration) > VariableDeclaration > VariableDeclarator > NewExpression:matches([callee.name="Map"], [callee.name="Set"])',
     message: "Do not use top-level mutable Map/Set registries; keep state on an instance.",
   },
+  {
+    selector:
+      "IfStatement > :not(BlockStatement, ReturnStatement, ThrowStatement, BreakStatement, ContinueStatement):matches(.consequent, .alternate:not(IfStatement))",
+    message: "Use braces around conditional bodies except for single-statement guards.",
+  },
 ];
 
 const coreRestrictedSyntax = [
-  ...noTopLevelMutableState,
+  ...restrictedSyntax,
   {
     selector: "ImportExpression",
     message: "Use static imports so Claude Code's loader can load shared core.",
@@ -54,7 +59,7 @@ export default tseslint.config(
       ],
       "@typescript-eslint/require-await": "off",
       "no-empty": ["error", { allowEmptyCatch: false }],
-      "no-restricted-syntax": ["error", ...noTopLevelMutableState],
+      "no-restricted-syntax": ["error", ...restrictedSyntax],
     },
   },
   {

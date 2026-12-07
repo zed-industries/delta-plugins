@@ -55,6 +55,7 @@ export class DeltaPiSession {
 
   async close(ctx: ExtensionContext): Promise<void> {
     if (this.#closed) return;
+
     this.#closed = true;
 
     for (const cancel of this.#handles.values()) {
@@ -70,24 +71,27 @@ export class DeltaPiSession {
     const state = this.#session.state;
     const json = state.tag === "unbound" ? null : `${JSON.stringify(state)}\n`;
     this.#pendingSave = { json, ctx };
+
     if (this.#saving !== null) return;
 
     this.#saving = (async () => {
-      while (this.#pendingSave !== null) {
-        const next = this.#pendingSave;
-        this.#pendingSave = null;
+      try {
+        while (this.#pendingSave !== null) {
+          const next = this.#pendingSave;
+          this.#pendingSave = null;
 
-        try {
-          await writeSessionState(this.#statePath, next.json);
-        } catch (error: unknown) {
-          if (!this.#closed) {
-            notifyError(`Delta: could not save session state (${errorMessage(error)})`, next.ctx);
+          try {
+            await writeSessionState(this.#statePath, next.json);
+          } catch (error: unknown) {
+            if (!this.#closed) {
+              notifyError(`Delta: could not save session state (${errorMessage(error)})`, next.ctx);
+            }
           }
         }
+      } finally {
+        this.#saving = null;
       }
-    })().finally(() => {
-      this.#saving = null;
-    });
+    })();
   }
 
   #runEffects(effects: Effect[], ctx: ExtensionContext): void {
@@ -101,7 +105,18 @@ export class DeltaPiSession {
             this.#handles.delete(effect.opId);
             if (this.#closed) return;
 
-            this.dispatch({ tag: "thread_create_result", opId: effect.opId, result }, ctx);
+            this.dispatch({ tag: "create_thread_result", opId: effect.opId, result }, ctx);
+          });
+          break;
+        }
+
+        case "record_messages": {
+          const controller = new AbortController();
+          this.#handles.set(effect.opId, () => controller.abort());
+
+          void this.#recordMessages(effect, ctx, controller.signal).then(({ cursor, result }) => {
+            this.#handles.delete(effect.opId);
+            this.dispatch({ tag: "record_messages_result", opId: effect.opId, cursor, result }, ctx);
           });
           break;
         }
@@ -130,6 +145,69 @@ export class DeltaPiSession {
           break;
         }
       }
+    }
+  }
+
+  async #recordMessages(
+    effect: Extract<Effect, { tag: "record_messages" }>,
+    ctx: ExtensionContext,
+    signal: AbortSignal,
+  ): Promise<Omit<Extract<SessionEvent, { tag: "record_messages_result" }>, "tag" | "opId">> {
+    let cursor = effect.cursor;
+
+    try {
+      // Unlike the active branch, append order doesn't change when Pi switches branches.
+      const entries = ctx.sessionManager.getEntries();
+      const { entryId } = cursor;
+      const index = entryId === null ? -1 : entries.findLastIndex((entry) => entry.id === entryId);
+
+      if (entryId !== null && index === -1) {
+        return {
+          cursor,
+          result: { ok: false, error: { retryable: false, reason: "saved message is missing from Pi history" } },
+        };
+      }
+
+      for (let i = index + 1; i < entries.length; i++) {
+        signal.throwIfAborted();
+
+        const entry = entries[i]!;
+        if (entry.type !== "message") continue;
+
+        const { role } = entry.message;
+        if (role !== "user" && role !== "assistant") continue;
+
+        const { content } = entry.message;
+        const text =
+          typeof content === "string"
+            ? content
+            : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+
+        if (text.length === 0) continue;
+
+        if (!ctx.sessionManager.getSessionFile()) {
+          return {
+            cursor,
+            result: { ok: false, error: { retryable: false, reason: "Pi session history is not saved" } },
+          };
+        }
+
+        const result = await this.#cli.appendMessage(
+          effect.threadId,
+          effect.producerId,
+          cursor.sequence,
+          { id: entry.id, role, text },
+          signal,
+        );
+
+        if (!result.ok) return { cursor, result };
+
+        cursor = { entryId: entry.id, sequence: cursor.sequence + 1 };
+      }
+
+      return { cursor, result: { ok: true, value: undefined } };
+    } catch (error: unknown) {
+      return { cursor, result: { ok: false, error: { retryable: true, reason: errorMessage(error) } } };
     }
   }
 }
@@ -169,6 +247,9 @@ function formatNotice(notice: Notice): string {
   switch (notice.tag) {
     case "thread_create_failed":
       return `Delta: could not create thread (${notice.reason})`;
+
+    case "record_messages_failed":
+      return `Delta: could not record messages (${notice.reason})`;
   }
 }
 
@@ -227,6 +308,7 @@ async function writeSessionState(path: string, json: string | null): Promise<voi
 
 function isEnoent(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
+
   const record = error as unknown as Record<string, unknown>;
   return record.code === "ENOENT";
 }

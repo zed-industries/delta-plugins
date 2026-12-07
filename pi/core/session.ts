@@ -9,15 +9,23 @@ export type Clock = {
 
 export type Visibility = "private" | "org";
 
-export type CreateThreadError = {
+export type CommandError = {
   retryable: boolean;
   reason: string;
 };
 
+type Cursor = { readonly entryId: string | null; readonly sequence: number };
+
+type Recording =
+  | { tag: "idle" }
+  | { tag: "recording"; opId: OpId; attempt: number; dirty: boolean }
+  | { tag: "backoff"; opId: OpId; attempt: number }
+  | { tag: "blocked" };
+
 export type ThreadState =
   | { tag: "creating"; opId: OpId; attempt: number }
   | { tag: "create_backoff"; opId: OpId; attempt: number; retryAt: number; reason: string }
-  | { tag: "ready"; id: ThreadId };
+  | { tag: "ready"; id: ThreadId; recording: Recording };
 
 export type SessionState =
   | { tag: "unbound" }
@@ -26,27 +34,33 @@ export type SessionState =
       producerId: ProducerId;
       visibility: Visibility;
       thread: ThreadState;
+      cursor: Cursor;
     }
   | {
       tag: "paused";
       producerId: ProducerId;
       visibility: Visibility;
       threadId: ThreadId | null;
+      cursor: Cursor;
     };
 
 export type SessionEvent =
   | { tag: "share"; producerId: ProducerId; visibility: Visibility }
-  | { tag: "thread_create_result"; opId: OpId; result: Result<ThreadId, CreateThreadError> }
+  | { tag: "create_thread_result"; opId: OpId; result: Result<ThreadId, CommandError> }
   | { tag: "retry_create_thread"; opId: OpId }
+  | { tag: "check_messages" }
+  | { tag: "record_messages_result"; opId: OpId; cursor: Cursor; result: Result<void, CommandError> }
+  | { tag: "retry_record_messages"; opId: OpId }
   | { tag: "pause" }
   | { tag: "resume" };
 
 export type Effect =
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; visibility: Visibility }
+  | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: Cursor }
   | { tag: "schedule_timer"; opId: OpId; at: number; event: SessionEvent }
   | { tag: "cancel"; opId: OpId };
 
-export type Notice = { tag: "thread_create_failed"; reason: string };
+export type Notice = { tag: "thread_create_failed" | "record_messages_failed"; reason: string };
 
 export type StepResult = {
   effects: Effect[];
@@ -80,11 +94,18 @@ export class Session {
           producerId: parsed.value.producerId,
           visibility: parsed.value.visibility,
           threadId: parsed.value.threadId,
+          cursor: parsed.value.cursor,
         };
         break;
 
       case "active":
-        session.#activate(parsed.value.producerId, parsed.value.visibility, threadIdOf(parsed.value.thread), effects);
+        session.#activate(
+          parsed.value.producerId,
+          parsed.value.visibility,
+          threadIdOf(parsed.value.thread),
+          parsed.value.cursor,
+          effects,
+        );
         break;
     }
 
@@ -103,30 +124,58 @@ export class Session {
       case "share": {
         switch (this.#state.tag) {
           case "unbound":
-            this.#activate(event.producerId, event.visibility, null, effects);
+            this.#activate(event.producerId, event.visibility, null, { entryId: null, sequence: 1 }, effects);
             break;
 
           case "paused":
-            this.#activate(this.#state.producerId, event.visibility, this.#state.threadId, effects);
+            this.#activate(this.#state.producerId, event.visibility, this.#state.threadId, this.#state.cursor, effects);
             break;
 
-          case "active":
+          case "active": {
             this.#state.visibility = event.visibility;
-            if (this.#state.thread.tag === "create_backoff") {
-              effects.push({ tag: "cancel", opId: this.#state.thread.opId });
-              this.#retryCreateThread(1, effects);
+
+            const { thread } = this.#state;
+            switch (thread.tag) {
+              case "creating":
+                break;
+
+              case "create_backoff":
+                effects.push({ tag: "cancel", opId: thread.opId });
+                this.#retryCreateThread(1, effects);
+                break;
+
+              case "ready": {
+                const { recording } = thread;
+                switch (recording.tag) {
+                  case "recording":
+                    break;
+
+                  case "backoff":
+                    effects.push({ tag: "cancel", opId: recording.opId });
+                    this.#startRecordingPass(1, effects);
+                    break;
+
+                  case "idle":
+                  case "blocked":
+                    this.#startRecordingPass(1, effects);
+                    break;
+                }
+                break;
+              }
             }
             break;
+          }
         }
         break;
       }
 
-      case "thread_create_result": {
+      case "create_thread_result": {
         if (this.#state.tag !== "active") break;
         if (this.#state.thread.tag !== "creating" || this.#state.thread.opId !== event.opId) break;
 
         if (event.result.ok) {
-          this.#state.thread = { tag: "ready", id: event.result.value };
+          this.#state.thread = { tag: "ready", id: event.result.value, recording: { tag: "idle" } };
+          this.#startRecordingPass(1, effects);
         } else if (event.result.error.retryable) {
           const timerOpId = this.#allocOp();
           const attempt = this.#state.thread.attempt;
@@ -161,6 +210,59 @@ export class Session {
         break;
       }
 
+      case "check_messages": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+
+        const { recording } = this.#state.thread;
+        if (recording.tag === "idle") {
+          this.#startRecordingPass(1, effects);
+        } else if (recording.tag === "recording") {
+          recording.dirty = true;
+        }
+        break;
+      }
+
+      case "record_messages_result": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+
+        const recording = this.#state.thread.recording;
+        if (recording.tag !== "recording" || recording.opId !== event.opId) break;
+
+        this.#state.cursor = event.cursor;
+
+        if (event.result.ok) {
+          this.#state.thread.recording = { tag: "idle" };
+
+          if (recording.dirty) {
+            this.#startRecordingPass(1, effects);
+          }
+        } else if (event.result.error.retryable) {
+          const opId = this.#allocOp();
+          this.#state.thread.recording = { tag: "backoff", opId, attempt: recording.attempt };
+
+          effects.push({
+            tag: "schedule_timer",
+            opId,
+            at: this.#clock.now() + backoffDelayMs(recording.attempt),
+            event: { tag: "retry_record_messages", opId },
+          });
+        } else {
+          this.#state.thread.recording = { tag: "blocked" };
+          notices.push({ tag: "record_messages_failed", reason: event.result.error.reason });
+        }
+        break;
+      }
+
+      case "retry_record_messages": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+
+        const { recording } = this.#state.thread;
+        if (recording.tag === "backoff" && recording.opId === event.opId) {
+          this.#startRecordingPass(recording.attempt + 1, effects);
+        }
+        break;
+      }
+
       case "pause": {
         if (this.#state.tag !== "active") break;
 
@@ -168,11 +270,19 @@ export class Session {
           effects.push({ tag: "cancel", opId: this.#state.thread.opId });
         }
 
+        if (this.#state.thread.tag === "ready") {
+          const { recording } = this.#state.thread;
+          if (recording.tag === "recording" || recording.tag === "backoff") {
+            effects.push({ tag: "cancel", opId: recording.opId });
+          }
+        }
+
         this.#state = {
           tag: "paused",
           producerId: this.#state.producerId,
           visibility: this.#state.visibility,
           threadId: threadIdOf(this.#state.thread),
+          cursor: this.#state.cursor,
         };
         break;
       }
@@ -180,7 +290,13 @@ export class Session {
       case "resume": {
         if (this.#state.tag !== "paused") break;
 
-        this.#activate(this.#state.producerId, this.#state.visibility, this.#state.threadId, effects);
+        this.#activate(
+          this.#state.producerId,
+          this.#state.visibility,
+          this.#state.threadId,
+          this.#state.cursor,
+          effects,
+        );
         break;
       }
     }
@@ -188,14 +304,23 @@ export class Session {
     return { effects, notices };
   }
 
-  #activate(producerId: ProducerId, visibility: Visibility, threadId: ThreadId | null, effects: Effect[]): void {
+  #activate(
+    producerId: ProducerId,
+    visibility: Visibility,
+    threadId: ThreadId | null,
+    cursor: Cursor,
+    effects: Effect[],
+  ): void {
     if (threadId !== null) {
       this.#state = {
         tag: "active",
         producerId,
         visibility,
-        thread: { tag: "ready", id: threadId },
+        thread: { tag: "ready", id: threadId, recording: { tag: "idle" } },
+        cursor,
       };
+
+      this.#startRecordingPass(1, effects);
       return;
     }
 
@@ -206,6 +331,7 @@ export class Session {
       producerId,
       visibility,
       thread: { tag: "creating", opId: id, attempt: 1 },
+      cursor,
     };
 
     effects.push({ tag: "create_thread", opId: id, producerId, visibility });
@@ -222,6 +348,20 @@ export class Session {
       opId: id,
       producerId: this.#state.producerId,
       visibility: this.#state.visibility,
+    });
+  }
+
+  #startRecordingPass(attempt: number, effects: Effect[]): void {
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
+
+    const opId = this.#allocOp();
+    this.#state.thread.recording = { tag: "recording", opId, attempt, dirty: false };
+    effects.push({
+      tag: "record_messages",
+      opId,
+      threadId: this.#state.thread.id,
+      producerId: this.#state.producerId,
+      cursor: this.#state.cursor,
     });
   }
 
@@ -254,11 +394,15 @@ function parseSessionState(value: unknown): Result<SessionState, string> {
       if (!isVisibility(value.visibility)) return err("invalid paused.visibility");
       if (value.threadId !== null && !isNonEmptyString(value.threadId)) return err("invalid paused.threadId");
 
+      const cursor = parseCursor(value.cursor);
+      if (!cursor.ok) return cursor;
+
       return ok({
         tag: "paused",
         producerId: producerId(value.producerId),
         visibility: value.visibility,
         threadId: value.threadId === null ? null : threadId(value.threadId),
+        cursor: cursor.value,
       });
     }
 
@@ -269,11 +413,15 @@ function parseSessionState(value: unknown): Result<SessionState, string> {
       const thread = parseThreadState(value.thread);
       if (!thread.ok) return err(`invalid active.thread: ${thread.error}`);
 
+      const cursor = parseCursor(value.cursor);
+      if (!cursor.ok) return cursor;
+
       return ok({
         tag: "active",
         producerId: producerId(value.producerId),
         visibility: value.visibility,
         thread: thread.value,
+        cursor: cursor.value,
       });
     }
 
@@ -314,12 +462,22 @@ function parseThreadState(value: unknown): Result<ThreadState, string> {
     case "ready": {
       if (!isNonEmptyString(value.id)) return err("invalid ready.id");
 
-      return ok({ tag: "ready", id: threadId(value.id) });
+      return ok({ tag: "ready", id: threadId(value.id), recording: { tag: "idle" } });
     }
 
     default:
       return err(`unknown tag "${value.tag}"`);
   }
+}
+
+function parseCursor(value: unknown): Result<Cursor, string> {
+  // Existing session files predate recording.
+  if (value === undefined) return ok({ entryId: null, sequence: 1 });
+  if (!isRecord(value) || !isPositiveSafeInt(value.sequence)) return err("invalid cursor.sequence");
+  if (value.sequence === 1 && value.entryId === null) return ok({ entryId: null, sequence: 1 });
+  if (value.sequence <= 1 || !isNonEmptyString(value.entryId)) return err("invalid cursor.entryId");
+
+  return ok({ entryId: value.entryId, sequence: value.sequence });
 }
 
 function ok<T>(value: T): Result<T, never> {

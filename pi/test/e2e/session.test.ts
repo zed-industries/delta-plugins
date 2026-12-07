@@ -24,7 +24,7 @@ describe("Pi + Delta E2E", () => {
     }
   });
 
-  it("creates a real Delta thread on /delta-share and keeps Pi turns working", async () => {
+  it("backfills Pi history on share and records new turns", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);
 
@@ -34,6 +34,7 @@ describe("Pi + Delta E2E", () => {
       const { sessionId } = await pi.client.getState();
       expect(pi.status()).toBeUndefined();
 
+      await pi.client.promptAndWait("before sharing");
       await pi.client.prompt("/delta-share");
       await pi.waitForStatus("Delta: org");
 
@@ -52,26 +53,38 @@ describe("Pi + Delta E2E", () => {
 
       await pi.client.promptAndWait("hello");
       expect(await pi.client.getLastAssistantText()).toBe("Echo: hello");
+      const expected = ["before sharing", "Echo: before sharing", "hello", "Echo: hello"];
+      await waitUntil(
+        () => transcript(delta, threadId).length >= expected.length,
+        "backfilled and live messages in Delta",
+      );
+      expect(transcript(delta, threadId)).toEqual(expected);
     } finally {
       await pi.stop();
     }
   });
 
-  it("pauses and resumes an active shared session", async () => {
+  it("does not record while paused and reconciles paused messages on resume", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);
 
     const pi = await startPi({ dir, env: delta.env });
 
     try {
+      const { sessionId } = await pi.client.getState();
       await pi.client.prompt("/delta-share");
       await pi.waitForStatus("Delta: org");
+      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
 
       await pi.client.prompt("/delta-pause");
       await pi.waitForStatus("Delta: paused");
+      await pi.client.promptAndWait("while paused");
+      expect(transcript(delta, threadId)).toEqual([]);
 
       await pi.client.prompt("/delta-resume");
       await pi.waitForStatus("Delta: org");
+      await waitUntil(() => transcript(delta, threadId).length >= 2, "paused messages in Delta");
+      expect(transcript(delta, threadId)).toEqual(["while paused", "Echo: while paused"]);
     } finally {
       await pi.stop();
     }
@@ -192,6 +205,11 @@ describe("Pi + Delta E2E", () => {
     }
   });
 });
+
+function transcript(delta: DeltaHandle, threadId: string): string[] {
+  const threads = delta.runJson(["thread", "show", "--format", "prose", threadId]) as { prose: { text: string }[] }[];
+  return threads[0]!.prose.map(({ text }) => text);
+}
 
 function writeStallOnceWrapper(dir: string, pidFile: string, realDelta: string): string {
   const wrapperPath = join(dir, "delta-wrapper.sh");

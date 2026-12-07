@@ -3,7 +3,7 @@ export type { Brand, OpId, ProducerId, ThreadId } from "./ids.ts";
 export { Session } from "./session.ts";
 export type {
   Clock,
-  CreateThreadError,
+  CommandError,
   Effect,
   Notice,
   Result,

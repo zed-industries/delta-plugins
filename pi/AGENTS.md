@@ -7,7 +7,7 @@
 - **Never block the user's session:** Sync failures, Delta restarts, slow CLI calls, unhealthy checkouts, or active shares must never drop prompts. Harness hooks fail open.
 - **Unconditional pause:** Pausing must succeed from every active state, cancel in-flight ops cleanly, and leave mounted folders intact on disk.
 - **Eventual automatic recovery:** Transient and self-healable failures (network drops, Delta restarts/updates, stopped mounts) recover on their own without waiting for a prompt or manual command.
-- **Strict sequence integrity:** Producer sequences are strictly monotonic, written atomically (Maildir spool + `delta thread ingest`), never reset, and never lost or duplicated across crashes or concurrent processes.
+- **Strict sequence integrity:** Producer sequences are strictly monotonic, reconciled deterministically from the harness's durable session history, never reset, and never lost or duplicated across crashes or concurrent processes.
 - **Single org-policy gate:** Every checkout attachment path enforces `.delta/settings.json` organization matching through one chokepoint.
 - **Low state cardinality:** Model phases with hierarchical discriminated unions instead of flat optional flags or parallel booleans so illegal combinations are unrepresentable.
 

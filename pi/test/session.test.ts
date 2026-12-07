@@ -23,6 +23,15 @@ const actionArb = fc.oneof(
     arbitrary: fc.record({ tag: fc.constant("complete_create"), pickIndex: fc.nat(10), outcome: outcomeArb }),
   },
   { weight: 1, arbitrary: fc.record({ tag: fc.constant("fire_stale_timer"), pickIndex: fc.nat(10) }) },
+  { weight: 3, arbitrary: fc.record({ tag: fc.constant("message") }) },
+  {
+    weight: 4,
+    arbitrary: fc.record({
+      tag: fc.constant("complete_recording"),
+      pickIndex: fc.nat(10),
+      failsAfter: fc.option(fc.nat(5)),
+    }),
+  },
 );
 
 function stateThreadId(state: SessionState): ThreadId | null {
@@ -37,7 +46,7 @@ function stateThreadId(state: SessionState): ThreadId | null {
 }
 
 describe("Session lifecycle", () => {
-  test("holds lifecycle, opId cancellation, backoff recovery, persistence, and restart invariants", () => {
+  test("preserves lifecycle and recording order across pauses, lost receipts, and restarts", () => {
     fc.assert(
       fc.property(fc.array(actionArb, { maxLength: 60 }), (actions) => {
         const id = threadId("thread-1");
@@ -46,14 +55,19 @@ describe("Session lifecycle", () => {
         let now = 1_000;
         const clock = { now: () => now };
 
+        type RecordingPass = { effect: Extract<Effect, { tag: "record_messages" }>; end: number };
         const createRuntime = (session: Session) => ({
           session,
           emittedCreates: [] as OpId[],
           pendingCreates: new Set<OpId>(),
           emittedTimers: [] as { opId: OpId; event: SessionEvent }[],
           pendingTimers: new Map<OpId, { at: number; event: SessionEvent }>(),
+          emittedRecordings: [] as RecordingPass[],
+          pendingRecordings: new Map<OpId, RecordingPass>(),
         });
 
+        const history: string[] = [];
+        const recorded: string[] = [];
         let runtime = createRuntime(new Session(clock));
         let diskJson = JSON.stringify(runtime.session.state);
 
@@ -75,9 +89,18 @@ describe("Session lifecycle", () => {
                 runtime.pendingTimers.set(effect.opId, { at: effect.at, event: effect.event });
                 break;
 
+              case "record_messages": {
+                const pass = { effect, end: history.length };
+                expect(effect.cursor.entryId).toBe(history[effect.cursor.sequence - 2] ?? null);
+                runtime.emittedRecordings.push(pass);
+                runtime.pendingRecordings.set(effect.opId, pass);
+                break;
+              }
+
               case "cancel":
                 runtime.pendingCreates.delete(effect.opId);
                 runtime.pendingTimers.delete(effect.opId);
+                runtime.pendingRecordings.delete(effect.opId);
                 break;
             }
           }
@@ -104,13 +127,26 @@ describe("Session lifecycle", () => {
           }
 
           // Invariant 3: stale opId completions and stale timers are silently ignored.
-          if (event.tag === "thread_create_result") {
+          if (event.tag === "create_thread_result") {
             const wasExpected =
               before.tag === "active" && before.thread.tag === "creating" && before.thread.opId === event.opId;
             if (!wasExpected) {
               expect(after).toEqual(before);
               expect(result.effects).toEqual([]);
               expect(result.notices).toEqual([]);
+            }
+          }
+
+          if (event.tag === "record_messages_result") {
+            const recording = before.tag === "active" && before.thread.tag === "ready" ? before.thread.recording : null;
+            if (recording?.tag !== "recording" || recording.opId !== event.opId) {
+              expect(after).toEqual(before);
+              expect(result).toEqual({ effects: [], notices: [] });
+            } else {
+              expect(after.tag === "active" && after.cursor).toEqual(event.cursor);
+              if (event.result.ok) {
+                expect(result.effects.map(({ tag }) => tag)).toEqual(recording.dirty ? ["record_messages"] : []);
+              }
             }
           }
 
@@ -126,10 +162,41 @@ describe("Session lifecycle", () => {
 
           // Invariant 4: live runtime handles stay in 1-to-1 sync with Session state (no leaked ops/timers).
           const expectedCreates = after.tag === "active" && after.thread.tag === "creating" ? [after.thread.opId] : [];
+          const recording = after.tag === "active" && after.thread.tag === "ready" ? after.thread.recording : null;
           const expectedTimers =
-            after.tag === "active" && after.thread.tag === "create_backoff" ? [after.thread.opId] : [];
+            recording?.tag === "backoff"
+              ? [recording.opId]
+              : after.tag === "active" && after.thread.tag === "create_backoff"
+                ? [after.thread.opId]
+                : [];
           expect([...runtime.pendingCreates]).toEqual(expectedCreates);
           expect([...runtime.pendingTimers.keys()]).toEqual(expectedTimers);
+          expect([...runtime.pendingRecordings.keys()]).toEqual(recording?.tag === "recording" ? [recording.opId] : []);
+        };
+
+        const finishRecording = ({ effect, end }: RecordingPass, failsAfter: number | null): SessionEvent => {
+          const start = effect.cursor.sequence - 1;
+          const acknowledged = Math.min(end, failsAfter === null ? end : start + failsAfter);
+          const failed = acknowledged < end;
+          if (runtime.pendingRecordings.delete(effect.opId)) {
+            // Delta may commit the first record whose receipt did not reach Pi.
+            for (let index = start; index < acknowledged + Number(failed); index++) {
+              expect(index).toBeLessThanOrEqual(recorded.length);
+              if (index === recorded.length) {
+                recorded.push(history[index]!);
+              }
+              expect(recorded[index]).toBe(history[index]);
+            }
+          }
+
+          return {
+            tag: "record_messages_result",
+            opId: effect.opId,
+            cursor: { entryId: history[acknowledged - 1] ?? null, sequence: acknowledged + 1 },
+            result: failed
+              ? { ok: false, error: { retryable: true, reason: "lost acknowledgment" } }
+              : { ok: true, value: undefined },
+          };
         };
 
         const fireDueTimers = () => {
@@ -167,6 +234,11 @@ describe("Session lifecycle", () => {
               break;
 
             case "restart": {
+              // The process can exit after Delta commits but before Session sees the result.
+              for (const pass of runtime.pendingRecordings.values()) {
+                finishRecording(pass, 1);
+              }
+
               const saved = JSON.parse(diskJson) as SessionState;
               const restored = Session.restore(saved, clock);
               expect(restored.ok).toBe(true);
@@ -200,7 +272,20 @@ describe("Session lifecycle", () => {
                     ? ({ ok: false, error: { retryable: true, reason: "network" } } as const)
                     : ({ ok: false, error: { retryable: false, reason: "auth_required" } } as const);
 
-              dispatch({ tag: "thread_create_result", opId, result });
+              dispatch({ tag: "create_thread_result", opId, result });
+              break;
+            }
+
+            case "message":
+              history.push(`entry-${history.length}`);
+              dispatch({ tag: "check_messages" });
+              break;
+
+            case "complete_recording": {
+              const passes = runtime.emittedRecordings;
+              if (passes.length > 0) {
+                dispatch(finishRecording(passes[action.pickIndex % passes.length]!, action.failsAfter));
+              }
               break;
             }
 
@@ -215,11 +300,15 @@ describe("Session lifecycle", () => {
           }
         }
 
-        // Quiescence: heal transient faults, advance clock past pending timers, and resolve all creates.
+        // Heal transient faults and finish outstanding operations.
         let steps = 0;
-        while (runtime.pendingTimers.size > 0 || runtime.pendingCreates.size > 0) {
+        while (
+          runtime.pendingTimers.size > 0 ||
+          runtime.pendingCreates.size > 0 ||
+          runtime.pendingRecordings.size > 0
+        ) {
           steps += 1;
-          expect(steps).toBeLessThan(20);
+          expect(steps).toBeLessThan(history.length + 10);
 
           if (runtime.pendingTimers.size > 0) {
             const nextAt = Math.min(...[...runtime.pendingTimers.values()].map((t) => t.at));
@@ -229,13 +318,17 @@ describe("Session lifecycle", () => {
 
           for (const opId of [...runtime.pendingCreates]) {
             runtime.pendingCreates.delete(opId);
-            dispatch({ tag: "thread_create_result", opId, result: { ok: true, value: id } });
+            dispatch({ tag: "create_thread_result", opId, result: { ok: true, value: id } });
+          }
+          for (const pass of [...runtime.pendingRecordings.values()]) {
+            dispatch(finishRecording(pass, null));
           }
         }
 
         const finalState = runtime.session.state;
         if (finalState.tag === "active") {
-          expect(finalState.thread).toEqual({ tag: "ready", id });
+          expect(finalState.thread).toEqual({ tag: "ready", id, recording: { tag: "idle" } });
+          expect(recorded).toEqual(history);
         }
       }),
       { numRuns: 500 },
