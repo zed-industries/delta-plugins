@@ -25,14 +25,14 @@
     "access": "public"
   },
   "files": [
-    "index.ts",
-    "src",
+    "core",
+    "pi",
     "README.md",
     "LICENSE"
   ],
   "pi": {
     "extensions": [
-      "./index.ts"
+      "./pi/index.ts"
     ]
   },
   "scripts": {

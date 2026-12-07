@@ -28,5 +28,6 @@ If investigating a class of bug surfaces a new non-negotiable, suggest adding it
 
 - **Test through public seams.** Never add production APIs or defensive cloning solely for tests; let tests clone (`structuredClone(session.state)`) when capturing `before` snapshots.
 - **Prefer `fast-check` invariants over overlapping examples.** Assert per-step invariants and quiescence recovery after transient faults heal. Infer action union types directly from arbitraries (`fc.record({ tag: fc.constant(...) })`), and fuzz realistic failure/time regimes (stale async results, transient vs permanent errors, crash/restart from JSON, and same-ms to multi-hour sleep clock jumps).
+- **Skip mock-fixture CLI unit tests.** Unless parsing logic is genuinely non-trivial, verify CLI commands end-to-end against the real `delta` binary rather than hand-written fixtures that can drift from it.
 - **Environment & checks:** Requires Node `>=22.19.0` (`nix develop -c <command>` when Nix is available, otherwise `npm ci`). Run `npm run format` before committing; run `npm run verify` (or targeted `check`, `lint`, `test`) when changes could affect types, lint, or behavior — not mechanically after unrelated edits.
 
