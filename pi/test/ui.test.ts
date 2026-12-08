@@ -179,7 +179,7 @@ describe("Delta Pi status bar and failure copy", () => {
           threadId: threadId("t1"),
           recording: { tag: "idle" },
           url: null,
-          watch: { tag: "live", count: 0, running: false, opId: opId(1) },
+          watch: { tag: "live", count: 0, running: false, opId: opId(1), publication: null, worktrees: null },
           upload: null,
         },
         cursor: { entryId: null, sequence: 1 },

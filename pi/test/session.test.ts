@@ -49,6 +49,14 @@ const actionArb = fc.oneof(
     weight: 3,
     arbitrary: fc.record({ tag: fc.constant("watch_url"), pickIndex: fc.nat(10), published: fc.boolean() }),
   },
+  {
+    weight: 7,
+    arbitrary: fc.record({
+      tag: fc.constant("watch_checkout_metadata"),
+      pickIndex: fc.nat(10),
+      update: fc.constantFrom("matching_publication", "mismatched_publication", "unknown_publication", "worktrees"),
+    }),
+  },
   { weight: 3, arbitrary: fc.record({ tag: fc.constant("attach_checkout"), directory: directoryArb }) },
   {
     weight: 5,
@@ -158,13 +166,34 @@ describe("Session lifecycle", () => {
     expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "attach_connecting" }] });
     expect(session.step(share)).toEqual({ effects: [], notices: [{ tag: "share_destination_set" }] });
 
-    session.step({ tag: "create_thread_result", opId: create.opId, result: { ok: true, value: threadId("thread") } });
+    const { effects } = session.step({
+      tag: "create_thread_result",
+      opId: create.opId,
+      result: { ok: true, value: threadId("thread") },
+    });
+    const watch = effects.find((effect) => effect.tag === "watch_thread");
+    if (watch === undefined) throw new Error("expected a watch to start on create");
     expect(session.step({ ...share, explicitDestination: false })).toEqual({
       effects: [],
       notices: [{ tag: "already_syncing" }],
     });
-    expect(session.step(attach).effects).toEqual([expect.objectContaining({ tag: "connect_checkout" })]);
+    expect(session.step(attach).effects).toEqual([]);
     expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "checkout_already_opening" }] });
+    session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "live" } });
+    expect(
+      session.step({
+        tag: "thread_watch_update",
+        opId: watch.opId,
+        update: { tag: "worktrees", worktrees: [] },
+      }).effects,
+    ).toEqual([]);
+    expect(
+      session.step({
+        tag: "thread_watch_update",
+        opId: watch.opId,
+        update: { tag: "publication", publication },
+      }).effects,
+    ).toEqual([expect.objectContaining({ tag: "connect_checkout", worktrees: [] })]);
     session.step({ tag: "pause" });
     expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "attach_paused" }] });
   });
@@ -238,10 +267,16 @@ describe("Session lifecycle", () => {
 
               case "connect_checkout": {
                 const state = runtime.session.state;
-                expect(state.tag).toBe("active");
-                if (state.tag === "active") {
-                  expect(effect.publication).toEqual(state.publication);
+                if (state.tag !== "active" || state.thread.tag !== "ready" || state.thread.watch.tag !== "live") {
+                  throw new Error("checkout started without a live watch");
                 }
+                const { watch } = state.thread;
+                expect(effect.publication).toEqual(state.publication);
+                expect(watch.publication).toMatchObject({
+                  organizationId: effect.publication.organizationId,
+                  visibility: effect.publication.visibility,
+                });
+                expect(watch.worktrees).toEqual(effect.worktrees);
                 expect(effect.threadId).toBe(id);
                 runtime.emittedCheckouts.push(effect);
                 runtime.checkouts.set(effect.opId, "opening");
@@ -400,6 +435,17 @@ describe("Session lifecycle", () => {
             }
           }
           const checkouts = after.tag === "active" ? Object.values(after.checkouts) : [];
+          if (after.tag === "active" && checkouts.some((checkout) => checkout.tag === "opening")) {
+            const { thread } = after;
+            if (thread.tag !== "ready" || thread.watch.tag !== "live") {
+              throw new Error("opening checkout lost its live watch");
+            }
+            expect(thread.watch.publication).toMatchObject({
+              organizationId: after.publication.organizationId,
+              visibility: after.publication.visibility,
+            });
+            expect(thread.watch.worktrees).not.toBeNull();
+          }
           for (const checkout of checkouts) {
             if (checkout.tag === "backoff") {
               expectedTimers.push(checkout.opId);
@@ -564,6 +610,38 @@ describe("Session lifecycle", () => {
               break;
             }
 
+            case "watch_checkout_metadata": {
+              const watches = runtime.emittedWatches;
+              const opId = watches[action.pickIndex % watches.length];
+              const state = runtime.session.state;
+              if (opId === undefined || state.tag !== "active") break;
+
+              dispatch({ tag: "thread_watch_update", opId, update: { tag: "live" } });
+              dispatch({
+                tag: "thread_watch_update",
+                opId,
+                update:
+                  action.update === "worktrees"
+                    ? { tag: "worktrees", worktrees: [worktreeRef("other-worktree")] }
+                    : {
+                        tag: "publication",
+                        publication:
+                          action.update === "unknown_publication"
+                            ? null
+                            : {
+                                organizationId: state.publication.organizationId,
+                                visibility:
+                                  action.update === "matching_publication"
+                                    ? state.publication.visibility
+                                    : state.publication.visibility === "private"
+                                      ? "organization"
+                                      : "private",
+                              },
+                      },
+              });
+              break;
+            }
+
             case "attach_checkout":
               dispatch({ tag: "attach_checkout", directory: action.directory });
               break;
@@ -637,12 +715,7 @@ describe("Session lifecycle", () => {
 
         // Heal transient faults and finish outstanding operations.
         let steps = 0;
-        while (
-          runtime.pendingTimers.size > 0 ||
-          runtime.pendingCreates.size > 0 ||
-          runtime.pendingRecordings.size > 0 ||
-          [...runtime.checkouts.values()].some((tag) => tag !== "mounted")
-        ) {
+        do {
           steps += 1;
           expect(steps).toBeLessThan(history.length + 10);
 
@@ -656,6 +729,23 @@ describe("Session lifecycle", () => {
             runtime.pendingCreates.delete(opId);
             dispatch({ tag: "create_thread_result", opId, result: { ok: true, value: id } });
           }
+          const state = runtime.session.state;
+          if (state.tag === "active" && state.thread.tag === "ready") {
+            if (state.thread.watch.tag === "unavailable") {
+              dispatch({ tag: "resume" });
+            }
+            const { watch } = state.thread;
+            if (watch.tag === "connecting" || watch.tag === "live") {
+              const { opId } = watch;
+              dispatch({ tag: "thread_watch_update", opId, update: { tag: "live" } });
+              dispatch({
+                tag: "thread_watch_update",
+                opId,
+                update: { tag: "publication", publication: state.publication },
+              });
+              dispatch({ tag: "thread_watch_update", opId, update: { tag: "worktrees", worktrees: [] } });
+            }
+          }
           for (const pass of [...runtime.pendingRecordings.values()]) {
             dispatch(finishRecording(pass, null));
           }
@@ -664,7 +754,12 @@ describe("Session lifecycle", () => {
               finishCheckout(effect, "ok");
             }
           }
-        }
+        } while (
+          runtime.pendingTimers.size > 0 ||
+          runtime.pendingCreates.size > 0 ||
+          runtime.pendingRecordings.size > 0 ||
+          [...runtime.checkouts.values()].some((tag) => tag !== "mounted")
+        );
 
         const finalState = runtime.session.state;
         if (finalState.tag === "active") {

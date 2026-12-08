@@ -3,7 +3,7 @@ import type { ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
 import type { CommandError, PreparedCheckout, Publication, RemoteMessage, Result, WatchUpdate } from "../session.ts";
 
-// TODO: Check delta thread contract version and add unified thread mount, thread capture, share/unshare, invite, and CLI install/update methods.
+// TODO: Check delta thread contract version and add thread capture, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
   #source: ProducerSource;
   #producerName: string;
@@ -53,80 +53,17 @@ export class DeltaCli {
     );
   }
 
-  async listThreadWorktrees(
-    thread: ThreadId,
-    producer: ProducerId,
-    publication: Publication,
-    signal: AbortSignal,
-  ): Promise<Result<ReadonlySet<WorktreeRef>, CommandError>> {
-    const status = await this.#threadStatus(thread, producer, signal);
-    if (!status.ok) return status;
-
-    if (!matchesPublication(status.value, publication)) {
-      return {
-        ok: false,
-        error: {
-          code: "checkout_audience",
-          retryable: false,
-          reason: "The thread's organization or visibility in Delta doesn't match the saved destination.",
-        },
-      };
-    }
-
-    const { worktrees } = status.value;
-    if (isRecord(worktrees) && worktrees.status === "unavailable" && isRecord(worktrees.error)) {
-      return { ok: false, error: parseErrorEnvelope(worktrees.error) };
-    }
-    if (!isRecord(worktrees) || worktrees.status !== "available" || !Array.isArray(worktrees.items)) {
-      return {
-        ok: false,
-        error: { code: "invalid_invocation", reason: "Delta didn't return the worktree inventory.", retryable: false },
-      };
-    }
-    const references = new Set<WorktreeRef>();
-    for (const item of worktrees.items as unknown[]) {
-      if (!isRecord(item) || !isNonEmptyString(item.reference)) {
-        return {
-          ok: false,
-          error: {
-            code: "invalid_invocation",
-            reason: "Delta returned an invalid worktree inventory.",
-            retryable: false,
-          },
-        };
-      }
-      references.add(worktreeRef(item.reference));
-    }
-    return { ok: true, value: references };
-  }
-
-  async listWorktreesForDirectory(
-    directory: string,
-    signal: AbortSignal,
-  ): Promise<Result<WorktreeRef[], CommandError>> {
-    return parseOutput(await this.#run(["worktree", "list"], signal), (value) => {
-      if (value.operation !== "listed" || !Array.isArray(value.worktrees)) return null;
-
-      const references: WorktreeRef[] = [];
-      for (const worktree of value.worktrees as unknown[]) {
-        if (!isRecord(worktree) || !Array.isArray(worktree.directories)) return null;
-        if ((worktree.directories as unknown[]).some((entry) => isRecord(entry) && entry.directory === directory)) {
-          if (!isNonEmptyString(worktree.reference)) return null;
-          references.push(worktreeRef(worktree.reference));
-        }
-      }
-      return { ok: true, value: references };
-    });
-  }
-
-  async createWorktree(
+  async findOrCreateCheckoutWorktree(
     directory: string,
     organizationId: string,
     signal: AbortSignal,
   ): Promise<Result<WorktreeRef, CommandError>> {
-    const output = await this.#run(["worktree", "create", directory, "--organization", organizationId], signal);
+    const output = await this.#run(
+      ["worktree", "create", directory, "--reuse-checkout", "--organization", organizationId],
+      signal,
+    );
     return parseOutput(output, (value) =>
-      value.operation === "created" && isNonEmptyString(value.reference)
+      (value.operation === "created" || value.operation === "reused") && isNonEmptyString(value.reference)
         ? { ok: true, value: worktreeRef(value.reference) }
         : null,
     );
@@ -275,18 +212,6 @@ export class DeltaCli {
     }
 
     return { acknowledged, error: null };
-  }
-
-  async #threadStatus(
-    thread: ThreadId,
-    producer: ProducerId,
-    signal: AbortSignal,
-  ): Promise<Result<Record<string, unknown>, CommandError>> {
-    const output = await this.#run(
-      ["thread", "status", thread, "--source", this.#source, "--external-id", producer],
-      signal,
-    );
-    return parseOutput(output, (value) => (value.thread_id === thread ? { ok: true, value } : null));
   }
 
   #run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
@@ -595,6 +520,33 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       }
     }
 
+    case "publication": {
+      const { publication } = value;
+      if (
+        isRecord(publication) &&
+        (publication.state === "pending" || publication.state === "published") &&
+        isNonEmptyString(publication.organization_id) &&
+        (publication.visibility === "private" || publication.visibility === "organization")
+      ) {
+        return {
+          tag: "publication",
+          publication: { organizationId: publication.organization_id, visibility: publication.visibility },
+        };
+      }
+      return { tag: "publication", publication: null };
+    }
+
+    case "worktrees": {
+      if (!Array.isArray(value.worktrees)) return null;
+
+      const worktrees: WorktreeRef[] = [];
+      for (const item of value.worktrees as unknown[]) {
+        if (!isRecord(item) || !isNonEmptyString(item.reference)) return null;
+        worktrees.push(worktreeRef(item.reference));
+      }
+      return { tag: "worktrees", worktrees };
+    }
+
     case "item": {
       const { item } = value;
       if (
@@ -659,15 +611,6 @@ function watchAuthor(author: unknown): RemoteMessage["author"] {
     name: isNonEmptyString(person?.name) ? person.name : null,
     userId: isNonEmptyString(person?.user_id) ? person.user_id : null,
   };
-}
-
-function matchesPublication(status: Record<string, unknown>, publication: Publication): boolean {
-  const { upload, url, visibility } = status;
-  return (
-    isRecord(upload) &&
-    upload.organization_id === publication.organizationId &&
-    (typeof url !== "string" || visibility === publication.visibility)
-  );
 }
 
 function mountExitError(output: ProcessOutput): CommandError {

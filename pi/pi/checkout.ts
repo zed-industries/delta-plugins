@@ -1,5 +1,4 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesWorktreeRef } from "../core/ids.ts";
 import type { WorktreeRef } from "../core/ids.ts";
 import { isRecord } from "../core/json.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
@@ -15,18 +14,14 @@ export async function findOrCreateWorktreeRef(
   ctx: ExtensionContext,
   signal: AbortSignal,
 ): Promise<Result<WorktreeRef, CommandError>> {
-  const inspected = await inspectCheckout(cli, effect, ctx, signal);
-  if (!inspected.ok) return inspected;
+  const {
+    checkout: { directory },
+    publication: { organizationId },
+  } = effect;
+  const approved = await checkCheckoutPolicy(directory, organizationId, ctx, signal);
+  if (!approved.ok) return approved;
 
-  const { attached, bindings } = inspected.value;
-  const [bound] = bindings;
-  if (bound !== undefined) {
-    if (bindings.length !== 1 || !attached.has(bound)) {
-      return refused("This copy of the repository already has a Delta worktree outside this thread.");
-    }
-    return { ok: true, value: bound };
-  }
-  return cli.createWorktree(effect.checkout.directory, effect.publication.organizationId, signal);
+  return cli.findOrCreateCheckoutWorktree(directory, organizationId, signal);
 }
 
 export async function mountWorktree(
@@ -36,19 +31,14 @@ export async function mountWorktree(
   ctx: ExtensionContext,
   signal: AbortSignal,
 ): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> }, CommandError>> {
-  const inspected = await inspectCheckout(cli, effect, ctx, signal);
-  if (!inspected.ok) return inspected;
-
-  const { attached, bindings } = inspected.value;
-  if (bindings.some((bound) => !matchesWorktreeRef(reference, bound))) {
-    return refused("This copy of the repository is bound to another Delta worktree. Pi won't replace it.");
-  }
-
   const {
     threadId,
     checkout: { directory },
     publication: { organizationId },
   } = effect;
+  const approved = await checkCheckoutPolicy(directory, organizationId, ctx, signal);
+  if (!approved.ok) return approved;
+
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), 60_000);
   timer.unref();
@@ -64,11 +54,10 @@ export async function mountWorktree(
   if (!mounted.ok) return mounted;
 
   const { reference: exact } = mounted.value;
-  if (!attached.has(exact)) {
+  if (!effect.worktrees.includes(exact)) {
     // The initial scan may take a while. Recheck policy before making the worktree visible.
-    const beforeAttach = await approvedCheckout(directory, organizationId, ctx, signal);
+    const beforeAttach = await checkCheckoutPolicy(directory, organizationId, ctx, signal);
     if (!beforeAttach.ok) return beforeAttach;
-    if (beforeAttach.value !== directory) return refused("The saved repository is no longer at the same path.");
 
     const result = await cli.attachWorktree(threadId, exact, signal);
     if (!result.ok) return result;
@@ -76,36 +65,18 @@ export async function mountWorktree(
   return mounted;
 }
 
-async function inspectCheckout(
-  cli: DeltaCli,
-  { checkout: { directory }, publication, threadId, producerId }: CheckoutEffect,
-  ctx: ExtensionContext,
-  signal: AbortSignal,
-): Promise<Result<{ attached: ReadonlySet<WorktreeRef>; bindings: readonly WorktreeRef[] }, CommandError>> {
-  const approved = await approvedCheckout(directory, publication.organizationId, ctx, signal);
-  if (!approved.ok) return approved;
-  if (directory !== approved.value) {
-    return refused("The repository is no longer at the path Pi selected.");
-  }
-
-  const attached = await cli.listThreadWorktrees(threadId, producerId, publication, signal);
-  if (!attached.ok) return attached;
-
-  const bindings = await cli.listWorktreesForDirectory(directory, signal);
-  return bindings.ok ? { ok: true, value: { attached: attached.value, bindings: bindings.value } } : bindings;
-}
-
-async function approvedCheckout(
-  cwd: string,
+async function checkCheckoutPolicy(
+  directory: string,
   organizationId: string,
   ctx: ExtensionContext,
   signal: AbortSignal,
-): Promise<Result<string, CommandError>> {
+): Promise<Result<void, CommandError>> {
   if (!ctx.isProjectTrusted()) return refused("Pi hasn't trusted this project.");
 
   try {
-    const repo = await readRepositorySettings(cwd, signal);
+    const repo = await readRepositorySettings(directory, signal);
     if (repo === null) return refused("Pi isn't in a Git repository.");
+    if (repo.root !== directory) return refused("The repository is no longer at the path Pi selected.");
 
     const { threads } = repo.settings;
     if (threads !== undefined) {
@@ -121,7 +92,7 @@ async function approvedCheckout(
     }
 
     signal.throwIfAborted();
-    return { ok: true, value: repo.root };
+    return { ok: true, value: undefined };
   } catch (error: unknown) {
     return refused(error instanceof Error ? error.message : String(error));
   }

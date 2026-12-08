@@ -705,10 +705,14 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     mkdirSync(join(additional, "subdir"));
     const mountPid = join(dir, "repo.pid");
     const additionalPid = join(dir, "additional repo.pid");
+    const inventoryCalled = join(dir, "inventory-called");
     const wrapper = join(dir, "delta-wrapper.sh");
     writeFileSync(
       wrapper,
       `#!/bin/sh
+case "$2:$3" in
+  thread:status|worktree:list) touch ${shellQuote(inventoryCalled)}; exit 1 ;;
+esac
 if [ "$2:$3" = "worktree:mount" ]; then
   printf '%s\\n' "$$" > ${shellQuote(dir)}/"$(basename "$5")".pid
 fi
@@ -814,8 +818,42 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       expect(threadStatus(delta, threadId, sessionId).worktrees.items?.map((item) => item.reference)).toEqual(
         references,
       );
+      expect(existsSync(inventoryCalled)).toBe(false);
     } finally {
       await resumed.stop();
+    }
+  });
+
+  it("reuses the same checkout worktree when sharing a second session", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-checkout-reuse-")));
+    tempDirs.push(dir);
+    const repo = makeCheckout(dir);
+    const syncing = [withUploadProgress("● Delta · Organization · Syncing")];
+
+    const first = await startPi({ dir: repo, env: delta.env });
+    try {
+      const { sessionId } = await first.client.getState();
+      await first.client.prompt(share);
+      await first.waitForWidget(syncing);
+      const firstThread = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      const worktrees = threadStatus(delta, firstThread, sessionId).worktrees.items;
+      expect(worktrees).toHaveLength(1);
+
+      const second = await startPi({ dir: repo, env: delta.env });
+      try {
+        const { sessionId: secondSession } = await second.client.getState();
+        await second.client.prompt(share);
+        await second.waitForWidget(syncing);
+        const secondThread = delta.listThreads().find((thread) => thread.external_id === secondSession)!.id;
+        expect(secondThread).not.toBe(firstThread);
+        expect(
+          threadStatus(delta, secondThread, secondSession).worktrees.items?.map(({ reference }) => reference),
+        ).toEqual(worktrees?.map(({ reference }) => reference));
+      } finally {
+        await second.stop();
+      }
+    } finally {
+      await first.stop();
     }
   });
 

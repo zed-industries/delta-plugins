@@ -135,14 +135,17 @@ export function renderStatusBar(
     case "active": {
       const audience = audienceLabel(state.publication);
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
-      const syncing = ({ upload, url }: Extract<ThreadState, { tag: "ready" }>): string[] => {
+      const syncing = ({ upload, url, watch }: Extract<ThreadState, { tag: "ready" }>): string[] => {
         const checkouts = Object.values(state.checkouts);
-        const phase = (["blocked", "backoff", "opening"] as const).find((tag) =>
+        const phase = (["blocked", "backoff", "opening", "waiting"] as const).find((tag) =>
           checkouts.some((checkout) => checkout.tag === tag),
         );
         const hasMountedRepository = checkouts.some((checkout) => checkout.tag === "mounted");
         const status = theme.fg("success", hasMountedRepository ? "Syncing" : "Syncing (conversation only)");
-        const checkoutStatus = phase === undefined ? undefined : CHECKOUT_STATUS[phase];
+        const checkoutStatus =
+          phase === undefined
+            ? undefined
+            : CHECKOUT_STATUS[phase === "waiting" && watch.tag === "unavailable" ? "blocked" : phase];
         const detail =
           checkoutStatus === undefined ? "" : `${sep}${theme.fg(checkoutStatus.color, checkoutStatus.text)}`;
         let publicationStatus = "";
@@ -193,6 +196,7 @@ export function renderStatusBar(
 }
 
 const CHECKOUT_STATUS = {
+  waiting: { color: "muted", text: "Waiting for repository sync" },
   opening: { color: "muted", text: "Connecting repository" },
   backoff: { color: "warning", text: "Repository reconnecting" },
   blocked: { color: "warning", text: "Repository not syncing" },

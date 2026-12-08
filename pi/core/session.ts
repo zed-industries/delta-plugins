@@ -23,7 +23,6 @@ export type SessionState =
       checkouts: Record<string, CheckoutBinding>;
     };
 
-// TODO: Use a unified thread mount when the CLI can adopt an existing checkout through it.
 // TODO: Observe subagents and thread metadata on the watch.
 export type ThreadState =
   | { tag: "creating"; opId: OpId; attempt: number; binding: ThreadBinding; lastError: Failure | null }
@@ -48,6 +47,8 @@ export type WatchUpdate =
   | { tag: "turn"; running: boolean }
   | { tag: "url"; url: string | null }
   | { tag: "upload"; upload: UploadState }
+  | { tag: "publication"; publication: WatchedPublication | null }
+  | { tag: "worktrees"; worktrees: readonly WorktreeRef[] }
   | { tag: "remote_message"; message: RemoteMessage };
 
 export type RemoteMessage = {
@@ -60,7 +61,14 @@ export type RemoteMessage = {
 type WatchState =
   | { tag: "unavailable" }
   | { tag: "connecting" | "backoff"; opId: OpId; attempt: number }
-  | { tag: "live"; opId: OpId; count: number; running: boolean };
+  | {
+      tag: "live";
+      opId: OpId;
+      count: number;
+      running: boolean;
+      publication: WatchedPublication | null;
+      worktrees: readonly WorktreeRef[] | null;
+    };
 
 type CheckoutBinding = { reference: WorktreeRef | null };
 type CheckoutTarget = CheckoutBinding & { directory: string };
@@ -69,6 +77,7 @@ export type PreparedCheckout = CheckoutTarget & { reference: WorktreeRef };
 type CheckoutState = CheckoutBinding &
   (
     | { tag: "idle" | "blocked" }
+    | { tag: "waiting"; attempt: number }
     | { tag: "opening" | "backoff"; opId: OpId; attempt: number }
     | { tag: "mounted"; opId: OpId; reference: WorktreeRef }
   );
@@ -88,6 +97,7 @@ type RecordingSession = Pick<Extract<SessionState, { tag: "active" }>, "producer
 
 export type Publication = { organizationId: string; organizationName: string | null; visibility: Visibility };
 export type Visibility = "private" | "organization";
+type WatchedPublication = Pick<Publication, "organizationId" | "visibility">;
 
 type SharePlan = { tag: "new" } | { tag: "existing"; publication: Publication | null };
 type ShareRefusal = { tag: "share_destination_set" | "already_syncing" };
@@ -125,8 +135,8 @@ export type Effect =
       tag: "connect_checkout";
       opId: OpId;
       threadId: ThreadId;
-      producerId: ProducerId;
       publication: Publication;
+      worktrees: readonly WorktreeRef[];
       checkout: CheckoutTarget;
     }
   | { tag: "schedule_timer"; opId: OpId; at: number; event: SessionEvent }
@@ -439,7 +449,14 @@ export class Session {
         switch (update.tag) {
           case "live":
             if (watch.tag === "connecting") {
-              thread.watch = { tag: "live", opId: watch.opId, count: 0, running: false };
+              thread.watch = {
+                tag: "live",
+                opId: watch.opId,
+                count: 0,
+                running: false,
+                publication: null,
+                worktrees: null,
+              };
             }
             break;
 
@@ -468,6 +485,23 @@ export class Session {
             thread.upload = update.upload;
             break;
 
+          case "publication":
+            if (watch.tag === "live") {
+              watch.publication = update.publication;
+              if (!matchesPublication(watch.publication, this.#state.publication)) {
+                this.#deferOpeningCheckouts(effects);
+              }
+              this.#connectWaitingCheckouts(effects, notices);
+            }
+            break;
+
+          case "worktrees":
+            if (watch.tag === "live") {
+              watch.worktrees = update.worktrees;
+              this.#connectWaitingCheckouts(effects, notices);
+            }
+            break;
+
           case "remote_message":
             effects.push({ tag: "deliver_remote_message", message: update.message });
             break;
@@ -482,6 +516,7 @@ export class Session {
         const { watch } = thread;
         if ((watch.tag !== "connecting" && watch.tag !== "live") || watch.opId !== event.opId) break;
 
+        this.#deferOpeningCheckouts(effects);
         thread.upload = null;
         if (!event.error.retryable) {
           thread.watch = { tag: "unavailable" };
@@ -527,7 +562,7 @@ export class Session {
 
         const { directory } = event;
         const checkout = state.checkouts[directory];
-        if (checkout?.tag === "opening" || checkout?.tag === "mounted") {
+        if (checkout?.tag === "opening" || checkout?.tag === "waiting" || checkout?.tag === "mounted") {
           notices.push({ tag: checkout.tag === "mounted" ? "checkout_already_mounted" : "checkout_already_opening" });
           break;
         }
@@ -535,7 +570,7 @@ export class Session {
         if (checkout?.tag === "backoff") {
           effects.push({ tag: "cancel", opId: checkout.opId });
         }
-        this.#startCheckoutConnection({ directory, reference: checkout?.reference ?? null }, 1, effects);
+        this.#startCheckoutConnection({ directory, reference: checkout?.reference ?? null }, 1, effects, notices);
         break;
       }
 
@@ -556,7 +591,12 @@ export class Session {
           );
         } else if (checkout.reference === null) {
           // Record the prepared reference before letting the mount bind it to a directory.
-          this.#startCheckoutConnection({ directory, reference: event.result.value }, checkout.attempt, effects);
+          this.#startCheckoutConnection(
+            { directory, reference: event.result.value },
+            checkout.attempt,
+            effects,
+            notices,
+          );
         } else {
           this.#state.checkouts[directory] = { tag: "mounted", reference: event.result.value, opId };
         }
@@ -580,7 +620,12 @@ export class Session {
         const { directory, opId } = event;
         const checkout = this.#state.checkouts[directory];
         if (checkout?.tag === "backoff" && checkout.opId === opId) {
-          this.#startCheckoutConnection({ directory, reference: checkout.reference }, checkout.attempt + 1, effects);
+          this.#startCheckoutConnection(
+            { directory, reference: checkout.reference },
+            checkout.attempt + 1,
+            effects,
+            notices,
+          );
         }
         break;
       }
@@ -685,14 +730,16 @@ export class Session {
         upload: null,
       },
       cursor,
-      checkouts: idleCheckouts(checkouts),
+      checkouts: Object.fromEntries(
+        Object.entries(checkouts).map(([directory, { reference }]) => [
+          directory,
+          { tag: "waiting", reference, attempt: 1 },
+        ]),
+      ),
     };
 
     this.#startRecordingPass(1, null, effects);
     this.#startWatch(1, effects);
-    for (const [directory, { reference }] of Object.entries(checkouts)) {
-      this.#startCheckoutConnection({ directory, reference }, 1, effects);
-    }
   }
 
   #pause(state: Extract<SessionState, { tag: "active" }>, error: Failure | null): void {
@@ -744,17 +791,69 @@ export class Session {
     });
   }
 
-  #startCheckoutConnection({ directory, reference }: CheckoutTarget, attempt: number, effects: Effect[]): void {
+  #connectWaitingCheckouts(effects: Effect[], notices: Notice[]): void {
     if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
+    const { watch } = this.#state.thread;
+    if (watch.tag !== "live" || watch.publication === null || watch.worktrees === null) return;
+
+    for (const [directory, checkout] of Object.entries(this.#state.checkouts)) {
+      if (checkout.tag === "waiting") {
+        this.#startCheckoutConnection({ directory, reference: checkout.reference }, checkout.attempt, effects, notices);
+      }
+    }
+  }
+
+  #deferOpeningCheckouts(effects: Effect[]): void {
+    if (this.#state.tag !== "active") return;
+
+    for (const [directory, checkout] of Object.entries(this.#state.checkouts)) {
+      if (checkout.tag === "opening") {
+        this.#state.checkouts[directory] = { tag: "waiting", reference: checkout.reference, attempt: checkout.attempt };
+        effects.push({ tag: "cancel", opId: checkout.opId });
+      }
+    }
+  }
+
+  #startCheckoutConnection(
+    { directory, reference }: CheckoutTarget,
+    attempt: number,
+    effects: Effect[],
+    notices: Notice[],
+  ): void {
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
+
+    const {
+      publication,
+      thread: { threadId, watch },
+    } = this.#state;
+    if (watch.tag !== "live" || watch.publication === null || watch.worktrees === null) {
+      this.#state.checkouts[directory] = { tag: "waiting", reference, attempt };
+      return;
+    }
+
+    if (!matchesPublication(watch.publication, publication)) {
+      this.#checkoutFailed(
+        { directory, reference },
+        attempt,
+        {
+          code: "checkout_audience",
+          reason: "The thread's organization or visibility in Delta doesn't match the saved destination.",
+          retryable: false,
+        },
+        effects,
+        notices,
+      );
+      return;
+    }
 
     const opId = this.#allocOp();
     this.#state.checkouts[directory] = { tag: "opening", reference, opId, attempt };
     effects.push({
       tag: "connect_checkout",
       opId,
-      threadId: this.#state.thread.threadId,
-      producerId: this.#state.producerId,
-      publication: this.#state.publication,
+      threadId,
+      publication,
+      worktrees: watch.worktrees,
       checkout: { directory, reference },
     });
   }
@@ -799,6 +898,10 @@ export class Session {
   #allocOp(): OpId {
     return opId(this.#nextOpId++);
   }
+}
+
+function matchesPublication(watched: WatchedPublication | null, requested: Publication): boolean {
+  return watched?.organizationId === requested.organizationId && watched.visibility === requested.visibility;
 }
 
 export function threadUrlOf(state: Readonly<SessionState>): string | null {
