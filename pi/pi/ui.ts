@@ -381,7 +381,7 @@ export function formatFailure(error: Failure, retry: RetryCommand): string {
       return "Your Delta account doesn't have access to that organization. Check your account in Delta or run /delta-share to pick another.";
 
     case "organization_mismatch":
-    case "audience_conflict":
+    case "visibility_mismatch":
       // TODO: Allow switching a session's organization or visibility once Delta supports it.
       return "This session is already linked to a different organization or visibility in Delta. Start a new Pi session to use a different destination.";
 

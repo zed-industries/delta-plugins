@@ -7,7 +7,7 @@ import type { OpId } from "../core/ids.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
 import { Session } from "../core/session.ts";
 import type { CommandError, Effect, SessionEvent } from "../core/session.ts";
-import { openCheckout } from "./checkout.ts";
+import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
 import { advanceCursor, sequenceEntries, translateEntries } from "./transcript.ts";
@@ -173,17 +173,12 @@ export class DeltaPiSession {
           const controller = new AbortController();
           this.#handles.set(effect.opId, () => controller.abort());
 
-          void this.#cli
-            .createThread(effect.producerId, effect.publication, {
-              signal: controller.signal,
-              checkAudience: effect.binding.tag === "pending",
-            })
-            .then((result) => {
-              this.#handles.delete(effect.opId);
-              if (this.#closed) return;
+          void this.#cli.createThread(effect.producerId, effect.publication, controller.signal).then((result) => {
+            this.#handles.delete(effect.opId);
+            if (this.#closed) return;
 
-              this.dispatch({ tag: "create_thread_result", opId: effect.opId, result }, ctx);
-            });
+            this.dispatch({ tag: "create_thread_result", opId: effect.opId, result }, ctx);
+          });
           break;
         }
 
@@ -198,8 +193,8 @@ export class DeltaPiSession {
           break;
         }
 
-        case "open_checkout":
-          void this.#runCheckout(effect, ctx);
+        case "connect_checkout":
+          void this.#connectCheckout(effect, ctx);
           break;
 
         case "watch_thread": {
@@ -260,35 +255,35 @@ export class DeltaPiSession {
     }
   }
 
-  async #runCheckout(effect: Extract<Effect, { tag: "open_checkout" }>, ctx: ExtensionContext): Promise<void> {
+  async #connectCheckout(effect: Extract<Effect, { tag: "connect_checkout" }>, ctx: ExtensionContext): Promise<void> {
     const {
       opId,
-      checkout: { directory },
+      checkout: { directory, reference },
     } = effect;
     const controller = new AbortController();
     const { signal } = controller;
     this.#handles.set(opId, () => controller.abort());
     try {
-      // Keep the new reference on disk before a mount can bind the checkout to it.
-      if (effect.checkout.reference !== null) {
-        await this.#saving;
+      if (reference === null) {
+        const result = await findOrCreateWorktreeRef(this.#cli, effect, ctx, signal).catch(checkoutProcessFailure);
+        this.dispatch({ tag: "connect_checkout_result", directory, opId, result }, ctx);
+        return;
       }
-      if (signal.aborted) return;
 
-      const result = await openCheckout(this.#cli, effect, ctx, signal).catch((error: unknown) => ({
-        ok: false as const,
-        error: processFailure(error),
-      }));
+      // Keep the new reference on disk before a mount can bind the checkout to it.
+      await this.#saving;
+      if (signal.aborted) return;
+      const result = await mountWorktree(this.#cli, effect, reference, ctx, signal).catch(checkoutProcessFailure);
       this.dispatch(
         {
-          tag: "open_checkout_result",
+          tag: "connect_checkout_result",
           directory,
           opId,
           result: result.ok ? { ok: true, value: result.value.reference } : result,
         },
         ctx,
       );
-      if (result.ok && result.value.ended !== null) {
+      if (result.ok) {
         this.dispatch({ tag: "checkout_mount_ended", directory, opId, error: await result.value.ended }, ctx);
       }
     } finally {
@@ -421,4 +416,8 @@ function errorMessage(error: unknown): string {
 
 function processFailure(error: unknown): CommandError {
   return { code: null, reason: errorMessage(error), retryable: true };
+}
+
+function checkoutProcessFailure(error: unknown) {
+  return { ok: false as const, error: processFailure(error) };
 }

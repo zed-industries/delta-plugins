@@ -305,7 +305,7 @@ describe("Delta Pi status bar and failure copy", () => {
       "organization_required",
       "organization_not_member",
       "organization_mismatch",
-      "audience_conflict",
+      "visibility_mismatch",
       "not_visible",
       "not_shared",
       "incompatible_app",

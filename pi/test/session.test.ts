@@ -163,7 +163,7 @@ describe("Session lifecycle", () => {
       effects: [],
       notices: [{ tag: "already_syncing" }],
     });
-    expect(session.step(attach).effects).toEqual([expect.objectContaining({ tag: "open_checkout" })]);
+    expect(session.step(attach).effects).toEqual([expect.objectContaining({ tag: "connect_checkout" })]);
     expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "checkout_already_opening" }] });
     session.step({ tag: "pause" });
     expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "attach_paused" }] });
@@ -180,7 +180,7 @@ describe("Session lifecycle", () => {
         const clock = { now: () => now };
 
         type RecordingPass = { effect: Extract<Effect, { tag: "record_messages" }>; end: number };
-        type CheckoutEffect = Extract<Effect, { tag: "open_checkout" }>;
+        type CheckoutEffect = Extract<Effect, { tag: "connect_checkout" }>;
         const createRuntime = (session: Session) => ({
           session,
           emittedCreates: [] as OpId[],
@@ -236,7 +236,7 @@ describe("Session lifecycle", () => {
               case "deliver_remote_message":
                 break;
 
-              case "open_checkout": {
+              case "connect_checkout": {
                 const state = runtime.session.state;
                 expect(state.tag).toBe("active");
                 if (state.tag === "active") {
@@ -459,7 +459,7 @@ describe("Session lifecycle", () => {
             }
           }
           dispatch({
-            tag: "open_checkout_result",
+            tag: "connect_checkout_result",
             directory,
             opId,
             result:

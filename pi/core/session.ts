@@ -110,9 +110,9 @@ export type SessionEvent =
   | { tag: "thread_watch_ended"; opId: OpId; error: CommandError }
   | { tag: "retry_thread_watch"; opId: OpId }
   | { tag: "attach_checkout"; directory: string }
-  | { tag: "open_checkout_result"; directory: string; opId: OpId; result: Result<WorktreeRef, CommandError> }
+  | { tag: "connect_checkout_result"; directory: string; opId: OpId; result: Result<WorktreeRef, CommandError> }
   | { tag: "checkout_mount_ended"; directory: string; opId: OpId; error: CommandError }
-  | { tag: "retry_open_checkout"; directory: string; opId: OpId }
+  | { tag: "retry_connect_checkout"; directory: string; opId: OpId }
   | { tag: "pause" }
   | { tag: "resume" };
 
@@ -122,7 +122,7 @@ export type Effect =
   | { tag: "watch_thread"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
   | { tag: "deliver_remote_message"; message: RemoteMessage }
   | {
-      tag: "open_checkout";
+      tag: "connect_checkout";
       opId: OpId;
       threadId: ThreadId;
       producerId: ProducerId;
@@ -535,11 +535,11 @@ export class Session {
         if (checkout?.tag === "backoff") {
           effects.push({ tag: "cancel", opId: checkout.opId });
         }
-        this.#startCheckout({ directory, reference: checkout?.reference ?? null }, 1, effects);
+        this.#startCheckoutConnection({ directory, reference: checkout?.reference ?? null }, 1, effects);
         break;
       }
 
-      case "open_checkout_result": {
+      case "connect_checkout_result": {
         if (this.#state.tag !== "active") break;
 
         const { directory, opId } = event;
@@ -556,7 +556,7 @@ export class Session {
           );
         } else if (checkout.reference === null) {
           // Record the prepared reference before letting the mount bind it to a directory.
-          this.#startCheckout({ directory, reference: event.result.value }, checkout.attempt, effects);
+          this.#startCheckoutConnection({ directory, reference: event.result.value }, checkout.attempt, effects);
         } else {
           this.#state.checkouts[directory] = { tag: "mounted", reference: event.result.value, opId };
         }
@@ -574,13 +574,13 @@ export class Session {
         break;
       }
 
-      case "retry_open_checkout": {
+      case "retry_connect_checkout": {
         if (this.#state.tag !== "active") break;
 
         const { directory, opId } = event;
         const checkout = this.#state.checkouts[directory];
         if (checkout?.tag === "backoff" && checkout.opId === opId) {
-          this.#startCheckout({ directory, reference: checkout.reference }, checkout.attempt + 1, effects);
+          this.#startCheckoutConnection({ directory, reference: checkout.reference }, checkout.attempt + 1, effects);
         }
         break;
       }
@@ -691,7 +691,7 @@ export class Session {
     this.#startRecordingPass(1, null, effects);
     this.#startWatch(1, effects);
     for (const [directory, { reference }] of Object.entries(checkouts)) {
-      this.#startCheckout({ directory, reference }, 1, effects);
+      this.#startCheckoutConnection({ directory, reference }, 1, effects);
     }
   }
 
@@ -744,13 +744,13 @@ export class Session {
     });
   }
 
-  #startCheckout({ directory, reference }: CheckoutTarget, attempt: number, effects: Effect[]): void {
+  #startCheckoutConnection({ directory, reference }: CheckoutTarget, attempt: number, effects: Effect[]): void {
     if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
     const opId = this.#allocOp();
     this.#state.checkouts[directory] = { tag: "opening", reference, opId, attempt };
     effects.push({
-      tag: "open_checkout",
+      tag: "connect_checkout",
       opId,
       threadId: this.#state.thread.threadId,
       producerId: this.#state.producerId,
@@ -775,7 +775,7 @@ export class Session {
         tag: "schedule_timer",
         opId,
         at: this.#clock.now() + backoffDelayMs(attempt),
-        event: { tag: "retry_open_checkout", directory, opId },
+        event: { tag: "retry_connect_checkout", directory, opId },
       });
     } else {
       this.#state.checkouts[directory] = { tag: "blocked", reference };

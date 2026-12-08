@@ -36,6 +36,46 @@ function acknowledgeInput(lines: string[]): ProcessOutput {
   return { tag: "exited", exitCode: 0, stdout: `${receipts.join("\n")}\n`, stderr: "" };
 }
 
+test("trusts Delta to validate the audience when reusing a thread", async () => {
+  const calls: string[][] = [];
+  const cli = new DeltaCli({
+    source: "pi",
+    producerName: "Pi",
+    runProcess: async (argv) => {
+      calls.push(argv);
+      return {
+        tag: "exited",
+        exitCode: 0,
+        stdout: JSON.stringify({ operation: "created", thread_id: THREAD, created: false }),
+        stderr: "",
+      };
+    },
+  });
+
+  const result = await cli.createThread(
+    PRODUCER,
+    { organizationId: "org_example", organizationName: null, visibility: "private" },
+    new AbortController().signal,
+  );
+  expect(result).toEqual({ ok: true, value: THREAD });
+  expect(calls).toEqual([
+    [
+      "delta",
+      "--json",
+      "thread",
+      "create",
+      "--source",
+      "pi",
+      "--external-id",
+      PRODUCER,
+      "--organization",
+      "org_example",
+      "--visibility",
+      "private",
+    ],
+  ]);
+});
+
 describe("DeltaCli.watchThread", () => {
   test("watches as a producer without participating and preserves terminal errors", async () => {
     const cli = new DeltaCli({

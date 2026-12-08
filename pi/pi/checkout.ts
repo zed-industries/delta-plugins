@@ -7,44 +7,48 @@ import type { CommandError, Effect, Result } from "../core/session.ts";
 import { readRepositorySettings } from "./sharing.ts";
 import { startCliStream } from "./cli-stream.ts";
 
-export async function openCheckout(
+type CheckoutEffect = Extract<Effect, { tag: "connect_checkout" }>;
+
+export async function findOrCreateWorktreeRef(
   cli: DeltaCli,
-  effect: Extract<Effect, { tag: "open_checkout" }>,
+  effect: CheckoutEffect,
   ctx: ExtensionContext,
   signal: AbortSignal,
-): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> | null }, CommandError>> {
-  const { checkout, publication, threadId, producerId } = effect;
-  const { organizationId } = publication;
-  const approved = await approvedCheckout(checkout.directory, organizationId, ctx, signal);
-  if (!approved.ok) return approved;
+): Promise<Result<WorktreeRef, CommandError>> {
+  const inspected = await inspectCheckout(cli, effect, ctx, signal);
+  if (!inspected.ok) return inspected;
 
-  const { reference } = checkout;
-  const directory = approved.value;
-  if (directory !== checkout.directory) {
-    return refused("The repository is no longer at the path Pi selected.");
-  }
-
-  const thread = await cli.checkoutThread(threadId, producerId, publication, signal);
-  if (!thread.ok) return thread;
-
-  const bindings = await cli.boundWorktrees(directory, signal);
-  if (!bindings.ok) return bindings;
-
-  if (reference === null) {
-    const [bound] = bindings.value;
-    if (bound !== undefined) {
-      if (bindings.value.length !== 1 || !thread.value.has(bound)) {
-        return refused("This copy of the repository already has a Delta worktree outside this thread.");
-      }
-      return { ok: true, value: { reference: bound, ended: null } };
+  const { attached, bindings } = inspected.value;
+  const [bound] = bindings;
+  if (bound !== undefined) {
+    if (bindings.length !== 1 || !attached.has(bound)) {
+      return refused("This copy of the repository already has a Delta worktree outside this thread.");
     }
-    const created = await cli.createWorktree(directory, organizationId, signal);
-    return created.ok ? { ok: true, value: { reference: created.value, ended: null } } : created;
+    return { ok: true, value: bound };
   }
-  if (bindings.value.some((bound) => !matchesWorktreeRef(reference, bound))) {
+  return cli.createWorktree(effect.checkout.directory, effect.publication.organizationId, signal);
+}
+
+export async function mountWorktree(
+  cli: DeltaCli,
+  effect: CheckoutEffect,
+  reference: WorktreeRef,
+  ctx: ExtensionContext,
+  signal: AbortSignal,
+): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> }, CommandError>> {
+  const inspected = await inspectCheckout(cli, effect, ctx, signal);
+  if (!inspected.ok) return inspected;
+
+  const { attached, bindings } = inspected.value;
+  if (bindings.some((bound) => !matchesWorktreeRef(reference, bound))) {
     return refused("This copy of the repository is bound to another Delta worktree. Pi won't replace it.");
   }
 
+  const {
+    threadId,
+    checkout: { directory },
+    publication: { organizationId },
+  } = effect;
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), 60_000);
   timer.unref();
@@ -60,16 +64,35 @@ export async function openCheckout(
   if (!mounted.ok) return mounted;
 
   const { reference: exact } = mounted.value;
-  if (!thread.value.has(exact)) {
+  if (!attached.has(exact)) {
     // The initial scan may take a while. Recheck policy before making the worktree visible.
     const beforeAttach = await approvedCheckout(directory, organizationId, ctx, signal);
     if (!beforeAttach.ok) return beforeAttach;
     if (beforeAttach.value !== directory) return refused("The saved repository is no longer at the same path.");
 
-    const attached = await cli.attachWorktree(threadId, exact, signal);
-    if (!attached.ok) return attached;
+    const result = await cli.attachWorktree(threadId, exact, signal);
+    if (!result.ok) return result;
   }
   return mounted;
+}
+
+async function inspectCheckout(
+  cli: DeltaCli,
+  { checkout: { directory }, publication, threadId, producerId }: CheckoutEffect,
+  ctx: ExtensionContext,
+  signal: AbortSignal,
+): Promise<Result<{ attached: ReadonlySet<WorktreeRef>; bindings: readonly WorktreeRef[] }, CommandError>> {
+  const approved = await approvedCheckout(directory, publication.organizationId, ctx, signal);
+  if (!approved.ok) return approved;
+  if (directory !== approved.value) {
+    return refused("The repository is no longer at the path Pi selected.");
+  }
+
+  const attached = await cli.listThreadWorktrees(threadId, producerId, publication, signal);
+  if (!attached.ok) return attached;
+
+  const bindings = await cli.listWorktreesForDirectory(directory, signal);
+  return bindings.ok ? { ok: true, value: { attached: attached.value, bindings: bindings.value } } : bindings;
 }
 
 async function approvedCheckout(

@@ -28,7 +28,7 @@ export class DeltaCli {
   async createThread(
     producer: ProducerId,
     publication: Publication,
-    { signal, checkAudience }: { signal: AbortSignal; checkAudience: boolean },
+    signal: AbortSignal,
   ): Promise<Result<ThreadId, CommandError>> {
     const output = await this.#run(
       [
@@ -46,35 +46,14 @@ export class DeltaCli {
       signal,
     );
 
-    const created = parseOutput(output, (value) =>
+    return parseOutput(output, (value) =>
       value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
-        ? { ok: true, value: { id: threadId(value.thread_id), created: value.created } }
+        ? { ok: true, value: threadId(value.thread_id) }
         : null,
     );
-    if (!created.ok) return created;
-
-    const { id } = created.value;
-    if (checkAudience && !created.value.created) {
-      // Create does not change the audience of an already published thread.
-      const status = await this.#threadStatus(id, producer, signal);
-      if (!status.ok) return status;
-
-      if (!matchesPublication(status.value, publication)) {
-        return {
-          ok: false,
-          error: {
-            code: "audience_conflict",
-            retryable: false,
-            reason: "the existing Delta thread has a different destination or audience",
-          },
-        };
-      }
-    }
-
-    return { ok: true, value: id };
   }
 
-  async checkoutThread(
+  async listThreadWorktrees(
     thread: ThreadId,
     producer: ProducerId,
     publication: Publication,
@@ -121,7 +100,10 @@ export class DeltaCli {
     return { ok: true, value: references };
   }
 
-  async boundWorktrees(directory: string, signal: AbortSignal): Promise<Result<WorktreeRef[], CommandError>> {
+  async listWorktreesForDirectory(
+    directory: string,
+    signal: AbortSignal,
+  ): Promise<Result<WorktreeRef[], CommandError>> {
     return parseOutput(await this.#run(["worktree", "list"], signal), (value) => {
       if (value.operation !== "listed" || !Array.isArray(value.worktrees)) return null;
 
