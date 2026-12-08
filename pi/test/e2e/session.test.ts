@@ -1,5 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -385,7 +394,140 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await pi.stop();
     }
   });
+
+  it("records thinking, tool calls, edit diffs, images, and session title in Delta", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, "pixel.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+
+    const pi = await startPi({ dir, env: delta.env });
+    try {
+      const { sessionId } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await pi.waitForWidget(["● Delta · Organization · Syncing"]);
+      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+
+      await pi.client.promptAndWait("run tool workflow");
+      expect(await pi.client.getLastAssistantText()).toBe("Workflow complete.");
+      expect(readFileSync(join(dir, "note.txt"), "utf8")).toBe("after\n");
+
+      await pi.client.setSessionName("Tool workflow session");
+
+      await waitUntil(() => {
+        const shown = fullThread(delta, threadId);
+        return shown.name === "Tool workflow session" && shown.buffer.includes("Workflow complete.");
+      }, "full tool workflow transcript and title in Delta");
+
+      const shown = fullThread(delta, threadId);
+      expect(normalizeFullThread(shown, dir, threadId)).toEqual(TOOL_WORKFLOW_TRANSCRIPT);
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("recovers a mid-batch append interrupted by Pi exiting and resumes cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, "pixel.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+
+    const markerFile = join(dir, "partial-append.done");
+    const wrapper = writePartialAppendWrapper(dir, markerFile, 3, delta.env.DELTA_CLI!);
+
+    const first = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper } });
+    let sessionId: string;
+    let sessionFile: string;
+    let threadId: string;
+
+    try {
+      const state = await first.client.getState();
+      sessionId = state.sessionId;
+      sessionFile = state.sessionFile!;
+
+      await first.client.promptAndWait("run tool workflow");
+      await first.client.prompt(share);
+      await waitUntil(() => existsSync(markerFile), "partial batch to persist in Delta before Pi exits");
+
+      threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+    } finally {
+      await first.stop();
+    }
+
+    // Real Delta persisted only the first 3 records (mid-entry) and Pi exited without saving receipts.
+    expect(threadStatus(delta, threadId, sessionId).producer?.next_sequence).toBe(4);
+    expect(fullThread(delta, threadId).buffer).not.toContain("Workflow complete.");
+
+    const second = await startPi({ dir, env: delta.env, sessionFile });
+    try {
+      expect((await second.client.getState()).sessionId).toBe(sessionId);
+      await second.waitForWidget(["● Delta · Organization · Syncing"]);
+      await waitUntil(
+        () => threadStatus(delta, threadId, sessionId).producer?.next_sequence === 13,
+        "resumed Pi session to finish replaying and syncing interrupted batch",
+      );
+
+      await second.client.setSessionName("Tool workflow session");
+      await waitUntil(
+        () => fullThread(delta, threadId).name === "Tool workflow session",
+        "session title after recovery",
+      );
+
+      expect(normalizeFullThread(fullThread(delta, threadId), dir, threadId)).toEqual(TOOL_WORKFLOW_TRANSCRIPT);
+
+      await second.client.promptAndWait("after recovery");
+      await waitUntil(() => transcript(delta, threadId).includes("Echo: after recovery"), "post-recovery turn");
+    } finally {
+      await second.stop();
+    }
+  });
 });
+
+const TOOL_WORKFLOW_TRANSCRIPT: unknown = JSON.parse(
+  readFileSync(new URL("./fixtures/tool-workflow.json", import.meta.url), "utf8"),
+);
+
+// 1x1 transparent PNG.
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+type ByteRange = { start_byte: number; end_byte: number };
+
+type FullThreadOutput = {
+  id: string;
+  name: string;
+  buffer: string;
+  messages: ByteRange[];
+  transcript_sections: ByteRange[];
+};
+
+function fullThread(delta: DeltaHandle, threadId: string): FullThreadOutput {
+  const threads = delta.runJson(["thread", "show", "--format", "full", threadId]) as FullThreadOutput[];
+  return threads[0]!;
+}
+
+function normalizeFullThread(shown: FullThreadOutput, dir: string, threadId: string): FullThreadOutput {
+  const realDir = realpathSync(dir);
+  const paths = realDir === dir ? [dir] : [realDir, dir];
+  const replaceDir = (text: string): string => paths.reduce((acc, path) => acc.replaceAll(path, "<dir>"), text);
+
+  const rawBuffer = Buffer.from(shown.buffer, "utf8");
+  const adjustOffset = (byteOffset: number): number => {
+    const prefix = rawBuffer.subarray(0, byteOffset).toString("utf8");
+    return Buffer.byteLength(replaceDir(prefix), "utf8");
+  };
+  const adjustRange = (range: ByteRange): ByteRange => ({
+    ...range,
+    start_byte: adjustOffset(range.start_byte),
+    end_byte: adjustOffset(range.end_byte),
+  });
+
+  return {
+    ...shown,
+    id: shown.id === threadId ? "<threadId>" : shown.id,
+    buffer: replaceDir(shown.buffer),
+    messages: shown.messages.map(adjustRange),
+    transcript_sections: shown.transcript_sections.map(adjustRange),
+  };
+}
 
 async function expectPublication(
   delta: DeltaHandle,
@@ -404,7 +546,7 @@ async function expectPublication(
 function threadStatus(delta: DeltaHandle, threadId: string, sessionId: string) {
   return delta.runJson(["thread", "status", threadId, "--source", "pi", "--external-id", sessionId]) as {
     thread_id: string;
-    producer: { source: string; external_id: string } | null;
+    producer: { source: string; external_id: string; next_sequence: number } | null;
     upload: { organization_id: string; state: string } | null;
     visibility: string | null;
     url: string | null;
@@ -414,6 +556,20 @@ function threadStatus(delta: DeltaHandle, threadId: string, sessionId: string) {
 function transcript(delta: DeltaHandle, threadId: string): string[] {
   const threads = delta.runJson(["thread", "show", "--format", "prose", threadId]) as { prose: { text: string }[] }[];
   return threads[0]!.prose.map(({ text }) => text.replace(/\n$/, ""));
+}
+
+function writePartialAppendWrapper(dir: string, markerFile: string, keepLines: number, realDelta: string): string {
+  const wrapperPath = join(dir, "delta-partial-append.sh");
+  const script = `#!/bin/sh
+if [ "$2" = "thread" ] && [ "$3" = "append" ] && [ ! -f ${shellQuote(markerFile)} ]; then
+  awk 'NR <= ${keepLines}' | ${shellQuote(realDelta)} "$@" >/dev/null || exit $?
+  : > ${shellQuote(markerFile)}
+  exec sleep 30
+fi
+exec ${shellQuote(realDelta)} "$@"
+`;
+  writeFileSync(wrapperPath, script, { mode: 0o755 });
+  return wrapperPath;
 }
 
 function writeStallOnceWrapper(dir: string, pidFile: string, realDelta: string): string {

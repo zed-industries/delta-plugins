@@ -3,14 +3,16 @@ import type { ProducerId, ThreadId } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
 import type { CommandError, Publication, Result } from "../session.ts";
 
-// TODO: Check delta thread contract version and add thread watch, unified thread mount, worktree attach, share/unshare, invite, and CLI install/update methods.
+// TODO: Check delta thread contract version and add thread watch, unified thread mount, worktree attach, thread capture, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
   #source: ProducerSource;
+  #producerName: string;
   #runProcess: RunProcess;
   #executable: string;
 
   constructor(options: DeltaCliOptions) {
     this.#source = options.source;
+    this.#producerName = options.producerName;
     this.#runProcess = options.runProcess;
     this.#executable = options.executable ?? "delta";
   }
@@ -94,15 +96,15 @@ export class DeltaCli {
     );
   }
 
-  // TODO: Batch multiple records per delta thread append call.
-  // TODO: Support tool calls, tool results, thinking, attachments, turn signals, and compactions in delta thread append.
-  async appendMessage(
+  // TODO: Support turn signals (state_update with turnSequence and _meta.delta telemetry), turn/thread search summary envelopes, and compactions in delta thread append.
+  async appendRecords(
     thread: ThreadId,
     producer: ProducerId,
-    sequence: number,
-    message: RecordedMessage,
+    records: readonly AppendRecord[],
     signal: AbortSignal,
-  ): Promise<Result<void, CommandError>> {
+  ): Promise<AppendBatchResult> {
+    if (records.length === 0) return { acknowledged: 0, error: null };
+
     const argv = [
       "thread",
       "append",
@@ -111,32 +113,29 @@ export class DeltaCli {
       this.#source,
       "--external-id",
       producer,
+      "--producer-name",
+      this.#producerName,
       "--acknowledge",
       "local",
     ];
-    const stdin =
-      JSON.stringify({
-        schemaVersion: 1,
-        sequence,
-        update: {
-          sessionUpdate: message.role === "user" ? "user_message" : "agent_message",
-          messageId: message.id,
-          content: [{ type: "text", text: message.text }],
-        },
-      }) + "\n";
 
-    const output = await this.#run(argv, signal, stdin);
+    let acknowledged = 0;
 
-    return parseOutput(output, (value) =>
-      value.operation === "appended" &&
-      value.thread_id === thread &&
-      value.sequence === sequence &&
-      isPositiveSafeInt(value.next_sequence) &&
-      value.next_sequence > sequence &&
-      (value.disposition === "recorded" || value.disposition === "duplicate")
-        ? { ok: true, value: undefined }
-        : null,
-    );
+    for (const batch of batchRecords(records)) {
+      if (signal.aborted) {
+        return { acknowledged, error: processError({ tag: "aborted" }) };
+      }
+
+      const output = await this.#run(argv, signal, batch.stdin);
+      const result = parseAppendOutput(output, thread, batch.records);
+      acknowledged += result.acknowledged;
+
+      if (result.error !== null) {
+        return { acknowledged, error: result.error };
+      }
+    }
+
+    return { acknowledged, error: null };
   }
 
   #run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
@@ -151,6 +150,7 @@ export class DeltaCli {
 
 export type DeltaCliOptions = {
   source: ProducerSource;
+  producerName: string;
   runProcess: RunProcess;
   executable?: string;
 };
@@ -171,49 +171,270 @@ export type ProcessOutput =
   | { tag: "aborted" }
   | { tag: "failed"; reason: string };
 
-export type RecordedMessage = { id: string; role: "user" | "assistant"; text: string };
+export type ContentBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+
+export type ToolKind = "read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch" | "other";
+
+export type ToolLocation = {
+  path: string;
+  line?: number;
+};
+
+export type ToolCallContent =
+  | { type: "content"; content: ContentBlock }
+  | {
+      type: "diff";
+      changes: { operation: "add" | "modify" | "delete"; path: string }[];
+      patch?: { format: "git_patch"; text: string };
+    };
+
+export type RecordingUpdate =
+  | { sessionUpdate: "user_message" | "agent_message" | "agent_thought"; messageId: string; content: ContentBlock[] }
+  | {
+      sessionUpdate: "tool_call_update";
+      toolCallId: string;
+      name?: string;
+      title?: string;
+      kind?: ToolKind;
+      status: "in_progress" | "completed" | "failed";
+      rawInput?: unknown;
+      rawOutput?: unknown;
+      content?: ToolCallContent[];
+      locations?: ToolLocation[];
+    }
+  | { sessionUpdate: "session_info_update"; title: string };
+
+export type AppendRecord = {
+  readonly sequence: number;
+  readonly update: RecordingUpdate;
+};
+
+type AppendBatchResult = {
+  readonly acknowledged: number;
+  readonly error: CommandError | null;
+};
+
 export type Organization = { id: string; name: string; current: boolean };
 
 const COMMAND_TIMEOUT_MS = 30_000;
+const MAX_BATCH_RECORDS = 128;
+const MAX_BATCH_BYTES = 2_000_000;
+// Keep serialized JSONL lines comfortably below Delta's 16 MiB per-record hard limit.
+const MAX_RECORD_BYTES = 15 * 1024 * 1024;
+const OVERSIZED_TRUNCATION_NOTICE = "\n[Truncated: exceeds Delta's size limit]";
+const OVERSIZED_IMAGE_NOTICE = "[Image omitted: exceeds Delta's size limit]";
+
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).length;
+}
+
+function* batchRecords(records: readonly AppendRecord[]): Generator<{ records: AppendRecord[]; stdin: string }> {
+  let current: AppendRecord[] = [];
+  let stdin = "";
+  let bytes = 0;
+
+  for (const record of records) {
+    const line = serializeRecord(record);
+    const lineBytes = utf8ByteLength(line);
+
+    if (current.length > 0 && (current.length >= MAX_BATCH_RECORDS || bytes + lineBytes > MAX_BATCH_BYTES)) {
+      yield { records: current, stdin };
+      current = [];
+      stdin = "";
+      bytes = 0;
+    }
+
+    current.push(record);
+    stdin += line;
+    bytes += lineBytes;
+  }
+
+  if (current.length > 0) {
+    yield { records: current, stdin };
+  }
+}
+
+function serializeRecord(record: AppendRecord): string {
+  const line = formatRecordLine(record.sequence, record.update);
+  if (utf8ByteLength(line) <= MAX_RECORD_BYTES) return line;
+
+  return formatRecordLine(record.sequence, shrinkUpdate(record.sequence, record.update));
+}
+
+function formatRecordLine(sequence: number, update: RecordingUpdate): string {
+  return `${JSON.stringify({ schemaVersion: 1, sequence, update })}\n`;
+}
+
+function fitsRecord(sequence: number, update: RecordingUpdate): boolean {
+  return utf8ByteLength(formatRecordLine(sequence, update)) <= MAX_RECORD_BYTES;
+}
+
+function withoutImage(block: ContentBlock): Extract<ContentBlock, { type: "text" }> {
+  return block.type === "image" ? { type: "text", text: OVERSIZED_IMAGE_NOTICE } : block;
+}
+
+function shrinkUpdate(sequence: number, update: RecordingUpdate): RecordingUpdate {
+  switch (update.sessionUpdate) {
+    case "session_info_update":
+      return fitText(sequence, update.title, (title) => ({ sessionUpdate: "session_info_update", title }));
+
+    case "user_message":
+    case "agent_message":
+    case "agent_thought": {
+      const content = update.content.map(withoutImage);
+      if (fitsRecord(sequence, { ...update, content })) return { ...update, content };
+
+      const combined = content.map((block) => block.text).join("\n\n");
+      return fitText(sequence, combined, (text) => ({
+        sessionUpdate: update.sessionUpdate,
+        messageId: update.messageId,
+        content: [{ type: "text", text }],
+      }));
+    }
+
+    case "tool_call_update": {
+      const stripped = { ...update, rawInput: undefined, rawOutput: undefined };
+      if (fitsRecord(sequence, stripped)) return stripped;
+
+      const content = stripped.content?.map((item): ToolCallContent =>
+        item.type === "content"
+          ? { type: "content", content: withoutImage(item.content) }
+          : { type: "diff", changes: item.changes },
+      );
+      if (fitsRecord(sequence, { ...stripped, content })) return { ...stripped, content };
+
+      const base: RecordingUpdate = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: update.toolCallId,
+        status: update.status,
+        ...(update.name !== undefined ? { name: update.name } : {}),
+        ...(update.kind !== undefined ? { kind: update.kind } : {}),
+        ...(update.title !== undefined ? { title: truncateText(update.title, 4_096) } : {}),
+      };
+      const combined = (content ?? [])
+        .flatMap((item) => (item.type === "content" && item.content.type === "text" ? [item.content.text] : []))
+        .join("\n\n");
+      if (combined.length === 0) return base;
+
+      return fitText(sequence, combined, (text) => ({
+        ...base,
+        content: [{ type: "content", content: { type: "text", text } }],
+      }));
+    }
+  }
+}
+
+function fitText(sequence: number, text: string, build: (value: string) => RecordingUpdate): RecordingUpdate {
+  let low = 0;
+  let high = text.length;
+  let best = build(truncateText(text, 0));
+
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = build(truncateText(text, mid));
+    if (fitsRecord(sequence, candidate)) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  return best;
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  // Avoid splitting a UTF-16 surrogate pair.
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
+    end -= 1;
+  }
+  return `${text.slice(0, end)}${OVERSIZED_TRUNCATION_NOTICE}`;
+}
+
+function parseAppendOutput(
+  output: ProcessOutput,
+  thread: ThreadId,
+  records: readonly AppendRecord[],
+): AppendBatchResult {
+  if (output.tag !== "exited") return { acknowledged: 0, error: processError(output) };
+
+  let acknowledged = 0;
+  for (const line of output.stdout.split("\n")) {
+    if (!line.trim()) continue;
+
+    const parsed = tryParseJson(line);
+    if (isRecord(parsed) && isRecord(parsed.error)) return { acknowledged, error: parseErrorEnvelope(parsed.error) };
+
+    const expected = records[acknowledged];
+    if (!isRecord(parsed) || expected === undefined || !isAppendReceipt(parsed, thread, expected.sequence)) {
+      return { acknowledged, error: missingReceipt(output) };
+    }
+    acknowledged += 1;
+  }
+
+  const complete = output.exitCode === 0 && acknowledged === records.length;
+  return { acknowledged, error: complete ? null : missingReceipt(output) };
+}
+
+function isAppendReceipt(value: Record<string, unknown>, thread: ThreadId, sequence: number): boolean {
+  return (
+    value.operation === "appended" &&
+    value.thread_id === thread &&
+    value.sequence === sequence &&
+    isPositiveSafeInt(value.next_sequence) &&
+    value.next_sequence > sequence &&
+    (value.disposition === "recorded" || value.disposition === "duplicate")
+  );
+}
+
+function parseErrorEnvelope(error: Record<string, unknown>): CommandError {
+  const retryable = error.retryable === true;
+  const message = typeof error.message === "string" ? error.message : "Delta CLI error";
+  const code = typeof error.code === "string" ? error.code : null;
+  return { code, retryable, reason: message };
+}
 
 function parseOutput<T>(
   output: ProcessOutput,
   receipt: (value: Record<string, unknown>) => Result<T, never> | null,
 ): Result<T, CommandError> {
+  if (output.tag !== "exited") return { ok: false, error: processError(output) };
+
+  const parsed = tryParseJson(output.stdout.trim());
+  if (isRecord(parsed) && isRecord(parsed.error)) return { ok: false, error: parseErrorEnvelope(parsed.error) };
+
+  if (output.exitCode === 0 && isRecord(parsed)) {
+    const result = receipt(parsed);
+    if (result !== null) return result;
+  }
+
+  return { ok: false, error: missingReceipt(output) };
+}
+
+function processError(output: Exclude<ProcessOutput, { tag: "exited" }>): CommandError {
   switch (output.tag) {
     case "not_found":
-      return { ok: false, error: { code: "cli_not_found", retryable: false, reason: "Delta CLI not found on PATH" } };
+      return { code: "cli_not_found", retryable: false, reason: "Delta CLI not found on PATH" };
 
     case "aborted":
-      return { ok: false, error: { code: "aborted", retryable: true, reason: "cancelled" } };
+      return { code: "aborted", retryable: true, reason: "cancelled" };
 
     case "failed":
-      return { ok: false, error: { code: null, retryable: true, reason: output.reason } };
-
-    case "exited": {
-      const parsed = tryParseJson(output.stdout.trim());
-
-      if (isRecord(parsed) && isRecord(parsed.error)) {
-        const retryable = parsed.error.retryable === true;
-        const message = typeof parsed.error.message === "string" ? parsed.error.message : "Delta CLI error";
-        const code = typeof parsed.error.code === "string" ? parsed.error.code : null;
-
-        return { ok: false, error: { code, retryable, reason: message } };
-      }
-
-      if (output.exitCode === 0 && isRecord(parsed)) {
-        const result = receipt(parsed);
-        if (result !== null) return result;
-      }
-
-      const detail =
-        output.stderr.trim() ||
-        (output.exitCode === 0
-          ? "invalid Delta CLI acknowledgment"
-          : `delta exited with code ${output.exitCode ?? "unknown"}`);
-      return { ok: false, error: { code: null, retryable: true, reason: detail } };
-    }
+      return { code: null, retryable: true, reason: output.reason };
   }
+}
+
+function missingReceipt(output: Extract<ProcessOutput, { tag: "exited" }>): CommandError {
+  const reason =
+    output.stderr.trim() ||
+    (output.exitCode === 0
+      ? "invalid Delta CLI acknowledgment"
+      : `delta exited with code ${output.exitCode ?? "unknown"}`);
+  return { code: null, retryable: true, reason };
 }
 
 function tryParseJson(text: string): unknown {

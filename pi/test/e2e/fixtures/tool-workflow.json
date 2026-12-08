@@ -1,0 +1,14 @@
+{
+  "buffer": "run tool workflow\n\n\n\nThinking\nPlanning file edit and check.\nRunning tools.\n\n\nWrite note.txt\n\nSuccessfully wrote to note.txt\n\n\nprintf 'bash-ok'\n\nbash-ok\n\n\n\nEdit note.txt\n\nModified <dir>/note.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n\n\nRead pixel.png\n\nRead image file [image/png]\n\n![Image](delta-img://recorded-3f0b681d2087a35d54a6fd25d75c5d5cd0c15f5e4c4aefec93ad06c18c7fd883)\nWorkflow complete.\n\n\n",
+  "comments": [],
+  "generated_title": null,
+  "id": "<threadId>",
+  "messages": [
+    { "created_at_utc": null, "end_byte": 19, "number": 1, "role": "user", "start_byte": 0 },
+    { "created_at_utc": null, "end_byte": 389, "number": 2, "role": "assistant", "start_byte": 19 }
+  ],
+  "name": "Tool workflow session",
+  "participant_names": [],
+  "summary": null,
+  "transcript_sections": [{ "end_byte": 389, "label": "Turn 1 \u2014 User: \"run tool workflow\"", "start_byte": 0 }]
+}

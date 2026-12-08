@@ -44,7 +44,7 @@ type RecordingState =
   | { tag: "backoff"; opId: OpId; attempt: number; error: Failure }
   | { tag: "blocked"; error: Failure };
 
-type RecordingCursor = { readonly entryId: string | null; readonly sequence: number };
+export type RecordingCursor = { readonly entryId: string | null; readonly sequence: number };
 
 type RecordingSession = Pick<Extract<SessionState, { tag: "active" }>, "producerId" | "publication" | "cursor">;
 

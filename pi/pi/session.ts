@@ -7,6 +7,7 @@ import type { OpId } from "../core/ids.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
 import { Session } from "../core/session.ts";
 import type { Effect, SessionEvent, SessionState } from "../core/session.ts";
+import { advanceCursor, sequenceEntries, translateEntries } from "./transcript.ts";
 import { createStatusBarComponent, formatNotice, notify, renderStatusBar } from "./ui.ts";
 import type { RetryCommand, StatusBarComponent } from "./ui.ts";
 
@@ -226,7 +227,6 @@ export class DeltaPiSession {
     }
   }
 
-  // TODO: Translate tool calls, tool results, thinking blocks, images/attachments, and compaction entries instead of only user/assistant text.
   // TODO: Handle Pi /tree branch switches cleanly and record subagent sessions.
   async #recordMessages(
     effect: Extract<Effect, { tag: "record_messages" }>,
@@ -251,44 +251,27 @@ export class DeltaPiSession {
         };
       }
 
-      for (let i = index + 1; i < entries.length; i++) {
-        signal.throwIfAborted();
+      const translated = translateEntries(entries, index + 1, ctx.cwd);
+      if (translated.length === 0) {
+        return { cursor, result: { ok: true, value: undefined } };
+      }
 
-        const entry = entries[i]!;
-        if (entry.type !== "message") continue;
+      if (!ctx.sessionManager.getSessionFile()) {
+        return {
+          cursor,
+          result: {
+            ok: false,
+            error: { code: "session_not_saved", retryable: false, reason: "Pi session history is not saved" },
+          },
+        };
+      }
 
-        const { role } = entry.message;
-        if (role !== "user" && role !== "assistant") continue;
+      const records = sequenceEntries(translated, cursor.sequence);
+      const outcome = await this.#cli.appendRecords(effect.threadId, effect.producerId, records, signal);
+      cursor = advanceCursor(cursor, records, outcome.acknowledged);
 
-        const { content } = entry.message;
-        const text =
-          typeof content === "string"
-            ? content
-            : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
-
-        if (text.length === 0) continue;
-
-        if (!ctx.sessionManager.getSessionFile()) {
-          return {
-            cursor,
-            result: {
-              ok: false,
-              error: { code: "session_not_saved", retryable: false, reason: "Pi session history is not saved" },
-            },
-          };
-        }
-
-        const result = await this.#cli.appendMessage(
-          effect.threadId,
-          effect.producerId,
-          cursor.sequence,
-          { id: entry.id, role, text },
-          signal,
-        );
-
-        if (!result.ok) return { cursor, result };
-
-        cursor = { entryId: entry.id, sequence: cursor.sequence + 1 };
+      if (outcome.error !== null) {
+        return { cursor, result: { ok: false, error: outcome.error } };
       }
 
       return { cursor, result: { ok: true, value: undefined } };

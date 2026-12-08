@@ -1,9 +1,13 @@
-import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { createFauxCore, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export default function fauxModel(pi: ExtensionAPI): void {
-  const core = createFauxCore({ api: "faux-e2e", provider: "faux", models: [{ id: "faux-1" }] });
+  const core = createFauxCore({
+    api: "faux-e2e",
+    provider: "faux",
+    models: [{ id: "faux-1", reasoning: true, input: ["text", "image"] }],
+  });
 
   pi.registerProvider("faux", {
     baseUrl: "http://faux.invalid",
@@ -13,8 +17,8 @@ export default function fauxModel(pi: ExtensionAPI): void {
       {
         id: "faux-1",
         name: "Faux",
-        reasoning: false,
-        input: ["text"],
+        reasoning: true,
+        input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: 128_000,
         maxTokens: 4_096,
@@ -28,8 +32,34 @@ export default function fauxModel(pi: ExtensionAPI): void {
 }
 
 const respond: FauxResponseFactory = (context) => {
-  const last = context.messages.at(-1) as { content?: unknown } | undefined;
-  const text = extractText(last?.content).trim();
+  const last = context.messages.at(-1);
+  if (last?.role === "toolResult") {
+    if (last.toolName === "bash") {
+      return fauxAssistantMessage(
+        [
+          fauxToolCall("edit", { path: "note.txt", edits: [{ oldText: "before", newText: "after" }] }),
+          fauxToolCall("read", { path: "pixel.png" }),
+        ],
+        { stopReason: "toolUse" },
+      );
+    }
+
+    return fauxAssistantMessage("Workflow complete.");
+  }
+
+  const text = extractText(last && "content" in last ? last.content : undefined).trim();
+  if (text === "run tool workflow") {
+    return fauxAssistantMessage(
+      [
+        fauxThinking("Planning file edit and check."),
+        fauxText("Running tools."),
+        fauxToolCall("write", { path: "note.txt", content: "before\n" }),
+        fauxToolCall("bash", { command: "printf 'bash-ok'" }),
+      ],
+      { stopReason: "toolUse" },
+    );
+  }
+
   return fauxAssistantMessage(`Echo: ${text}`);
 };
 
