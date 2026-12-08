@@ -55,7 +55,7 @@ export async function choosePublication(
 
   const organizationAccess = `Members of ${organization.name}`;
   const privateAccess = "Just me";
-  const answer = await ctx.ui.select("Who can open this session and its synced checkout in Delta?", [
+  const answer = await ctx.ui.select("Who can open this session and its synced repository in Delta?", [
     organizationAccess,
     privateAccess,
     "Cancel",

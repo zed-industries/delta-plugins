@@ -6,11 +6,14 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { producerId } from "../core/ids.ts";
 import { DeltaCli } from "../core/runtime/cli.ts";
 import type { ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
+import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 import { DeltaPiSession } from "./session.ts";
 import { choosePublication, repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
-import { notify } from "./ui.ts";
+import { notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
+  pi.registerMessageRenderer(REMOTE_MESSAGE_TYPE, renderRemoteMessage);
+
   const cli = new DeltaCli({
     source: "pi",
     producerName: "Pi",
@@ -24,12 +27,13 @@ export default function delta(pi: ExtensionAPI): void {
   pi.on("session_start", async (event, ctx) => {
     pendingAutomaticShare = null;
     await active?.close(ctx);
-    const session = await DeltaPiSession.start(cli, ctx);
+    const session = await DeltaPiSession.start(cli, pi.sendMessage.bind(pi), ctx);
     active = session;
 
     const { reason } = event;
     if (reason !== "new" && reason !== "startup") return;
-    if (session.state.tag !== "unbound") return;
+    const plan = session.planShare(false);
+    if (!plan.ok || plan.value.tag !== "new") return;
     if (!ctx.sessionManager.getSessionFile() || !ctx.isProjectTrusted()) return;
 
     if (reason === "startup") {
@@ -89,7 +93,7 @@ export default function delta(pi: ExtensionAPI): void {
 
   // TODO: Add /delta-join, /delta-unshare, /delta-invite, /delta-org, and /delta-update.
   pi.registerCommand("delta-share", {
-    description: "Sync this Pi session and its Git checkout to Delta",
+    description: "Sync this Pi session and its Git repository to Delta",
     handler: async (args, ctx) => {
       pendingAutomaticShare = null;
       const session = active;
@@ -104,18 +108,15 @@ export default function delta(pi: ExtensionAPI): void {
         return;
       }
 
-      const saved = session.state.tag === "unbound" ? null : session.state.publication;
-      if (saved !== null && args.trim()) {
-        notify("This session's organization and visibility are already set.", "warning", ctx);
-        return;
-      }
-
-      if (session.isSyncing) {
-        notify("This session is already syncing to Delta.", "info", ctx);
+      const explicitDestination = args.trim().length > 0;
+      const plan = session.planShare(explicitDestination);
+      if (!plan.ok) {
+        notifyNotice(plan.error, ctx);
         return;
       }
 
       try {
+        const saved = plan.value.tag === "existing" ? plan.value.publication : null;
         const choice = saved === null ? await choosePublication(args, cli, ctx) : { ok: true as const, value: saved };
         if (active !== session) return;
         if (!choice.ok) {
@@ -127,13 +128,13 @@ export default function delta(pi: ExtensionAPI): void {
         if (publication === null) return;
 
         let directory: string | null = null;
-        if (session.state.tag === "unbound") {
+        if (plan.value.tag === "new") {
           try {
             directory = await repositoryRoot(ctx.cwd);
           } catch (error: unknown) {
             if (active !== session) return;
             notify(
-              `Couldn't find the Git checkout: ${error instanceof Error ? error.message : String(error)}. Chat will still sync.`,
+              `Couldn't find the Git repository: ${error instanceof Error ? error.message : String(error)}. Chat will still sync.`,
               "warning",
               ctx,
             );
@@ -147,6 +148,7 @@ export default function delta(pi: ExtensionAPI): void {
             producerId: producerId(ctx.sessionManager.getSessionId()),
             publication,
             checkoutDirectories: directory === null ? [] : [directory],
+            explicitDestination,
           },
           ctx,
         );
@@ -182,55 +184,19 @@ export default function delta(pi: ExtensionAPI): void {
     description: "Pause syncing this Pi session to Delta",
     handler: async (_args, ctx) => {
       pendingAutomaticShare = null;
-      const session = active;
-      if (session === null) return;
-
-      if (session.state.tag === "unbound") {
-        notify("This session isn't syncing to Delta.", "info", ctx);
-        return;
-      }
-
-      if (session.state.tag === "paused") {
-        const message =
-          session.state.publication === null
-            ? "Syncing is already paused. Run /delta-share to choose a destination."
-            : "Syncing is already paused. Run /delta-resume to continue.";
-        notify(message, "info", ctx);
-        return;
-      }
-
-      session.dispatch({ tag: "pause" }, ctx);
-      notify("Syncing paused. Run /delta-resume when you want to continue.", "info", ctx);
+      active?.dispatch({ tag: "pause" }, ctx);
     },
   });
 
   pi.registerCommand("delta-resume", {
     description: "Resume syncing this Pi session to Delta",
     handler: async (_args, ctx) => {
-      const session = active;
-      if (session === null) return;
-
-      if (session.state.tag === "unbound") {
-        notify("This session isn't syncing to Delta yet. Run /delta-share to start.", "info", ctx);
-        return;
-      }
-
-      if (session.isSyncing) {
-        notify("This session is already syncing to Delta.", "info", ctx);
-        return;
-      }
-
-      if (session.state.tag === "paused" && session.state.publication === null) {
-        notify("No destination is set for this session. Run /delta-share to choose one.", "error", ctx);
-        return;
-      }
-
-      session.dispatch({ tag: "resume" }, ctx);
+      active?.dispatch({ tag: "resume" }, ctx);
     },
   });
 
   pi.registerCommand("delta-attach", {
-    description: "Sync another Git checkout to the Delta thread: /delta-attach <path>",
+    description: "Sync another Git repository to the Delta thread: /delta-attach <path>",
     handler: async (args, ctx) => {
       const path = args.trim();
       if (!path) {
@@ -241,43 +207,16 @@ export default function delta(pi: ExtensionAPI): void {
       const session = active;
       if (session === null) return;
 
-      const { state } = session;
-      if (state.tag === "unbound") {
-        notify("Run /delta-share before attaching this checkout.", "info", ctx);
-        return;
-      }
-      if (state.tag === "paused") {
-        notify("Resume Delta syncing before attaching this checkout.", "info", ctx);
-        return;
-      }
-      if (state.thread.tag !== "ready") {
-        notify("Wait for Delta to connect before attaching this checkout.", "info", ctx);
-        return;
-      }
-
       try {
         const directory = await repositoryRoot(
           path === "~" || /^~[\\/]/.test(path) ? resolve(homedir(), path.slice(2)) : resolve(ctx.cwd, path),
         );
         if (active !== session) return;
         if (directory === null) {
-          notify("That path isn't in a Git checkout.", "warning", ctx);
+          notify("That path isn't in a Git repository.", "warning", ctx);
           return;
         }
 
-        const current = session.state;
-        if (current.tag !== "active" || current.thread.tag !== "ready") return;
-        const checkout = current.checkouts[directory];
-        if (checkout?.tag === "mounted" || checkout?.tag === "opening") {
-          notify(
-            checkout.tag === "mounted"
-              ? "This checkout is already syncing to Delta."
-              : "Delta is already connecting this checkout.",
-            "info",
-            ctx,
-          );
-          return;
-        }
         session.dispatch({ tag: "attach_checkout", directory }, ctx);
       } catch (error: unknown) {
         if (active === session) {
@@ -293,21 +232,13 @@ export default function delta(pi: ExtensionAPI): void {
       const session = active;
       if (session === null) return;
 
-      if (session.state.tag === "unbound") {
-        notify("This session isn't syncing to Delta yet. Run /delta-share to start.", "info", ctx);
+      const link = session.threadLink();
+      if (!link.ok) {
+        notifyNotice(link.error, ctx);
         return;
       }
 
-      if (session.url === null) {
-        const message =
-          session.state.tag === "paused" && session.state.publication === null
-            ? "No destination is set for this session. Run /delta-share to choose one."
-            : "The link isn't ready yet. It will appear once Delta finishes uploading this session.";
-        notify(message, "info", ctx);
-        return;
-      }
-
-      const { url } = session;
+      const url = link.value;
       try {
         await copyToClipboard(url);
         notify(`Copied link: ${url}`, "info", ctx);

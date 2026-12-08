@@ -2,41 +2,57 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { OpId } from "../core/ids.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
 import { Session } from "../core/session.ts";
-import type { CommandError, Effect, SessionEvent, SessionState } from "../core/session.ts";
+import type { CommandError, Effect, SessionEvent } from "../core/session.ts";
 import { openCheckout } from "./checkout.ts";
+import { startCliStream } from "./cli-stream.ts";
+import { remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
 import { advanceCursor, sequenceEntries, translateEntries } from "./transcript.ts";
-import { createStatusBarComponent, formatNotice, notify, renderStatusBar } from "./ui.ts";
-import type { RetryCommand, StatusBarComponent } from "./ui.ts";
+import { createStatusBarComponent, notify, notifyNotice, renderStatusBar } from "./ui.ts";
+import type { StatusBarComponent } from "./ui.ts";
 
-// TODO: Persist a ledger of remote item IDs and project collaborator messages and comments into Pi's transcript and model context.
 export class DeltaPiSession {
   #session: Session;
   #cli: DeltaCli;
   #statePath: string;
+  #sendMessage: ExtensionAPI["sendMessage"];
+  #remoteKeys: Set<string>;
   #handles = new Map<OpId, () => void>();
   #statusBar: StatusBarComponent | null = null;
   #pendingSave: { json: string | null; ctx: ExtensionContext } | null = null;
   #saving: Promise<void> | null = null;
   #closed = false;
 
-  private constructor(session: Session, cli: DeltaCli, statePath: string) {
+  private constructor(
+    session: Session,
+    cli: DeltaCli,
+    statePath: string,
+    sendMessage: ExtensionAPI["sendMessage"],
+    remoteKeys: Set<string>,
+  ) {
     this.#session = session;
     this.#cli = cli;
     this.#statePath = statePath;
+    this.#sendMessage = sendMessage;
+    this.#remoteKeys = remoteKeys;
   }
 
-  static async start(cli: DeltaCli, ctx: ExtensionContext): Promise<DeltaPiSession> {
+  static async start(
+    cli: DeltaCli,
+    sendMessage: ExtensionAPI["sendMessage"],
+    ctx: ExtensionContext,
+  ): Promise<DeltaPiSession> {
     // TODO: Acquire an adapter-owned per-session lock so two Pi processes on the same session file can't write to Delta concurrently.
     // TODO: Detect Delta-managed checkouts on startup and offer to continue the session as a subthread.
     const clock = { now: () => Date.now() };
     const statePath = sessionStatePath(ctx.sessionManager.getSessionId());
     const restored = await restoreSession(statePath, clock, ctx);
 
-    const instance = new DeltaPiSession(restored?.session ?? new Session(clock), cli, statePath);
+    const keys = remoteMessageKeys(ctx.sessionManager.getEntries());
+    const instance = new DeltaPiSession(restored?.session ?? new Session(clock), cli, statePath, sendMessage, keys);
     instance.#updateStatusBar(ctx);
 
     if (restored !== null) {
@@ -46,16 +62,12 @@ export class DeltaPiSession {
     return instance;
   }
 
-  get state(): Readonly<SessionState> {
-    return this.#session.state;
+  planShare(explicitDestination: boolean): ReturnType<Session["planShare"]> {
+    return this.#session.planShare(explicitDestination);
   }
 
-  get isSyncing(): boolean {
-    return this.#session.isSyncing;
-  }
-
-  get url(): string | null {
-    return this.#session.url;
+  threadLink(): ReturnType<Session["threadLink"]> {
+    return this.#session.threadLink();
   }
 
   dispatch(event: SessionEvent, ctx: ExtensionContext): void {
@@ -63,16 +75,35 @@ export class DeltaPiSession {
 
     const { effects, notices } = this.#session.step(event);
 
-    this.#scheduleSave(ctx);
+    switch (event.tag) {
+      case "thread_watch_update":
+      case "thread_watch_ended":
+      case "retry_thread_watch":
+        // Watch state is not persisted.
+        break;
+
+      case "share":
+      case "create_thread_result":
+      case "retry_create_thread":
+      case "check_messages":
+      case "record_messages_result":
+      case "retry_record_messages":
+      case "fetch_thread_url_result":
+      case "retry_fetch_thread_url":
+      case "attach_checkout":
+      case "open_checkout_result":
+      case "checkout_mount_ended":
+      case "retry_open_checkout":
+      case "pause":
+      case "resume":
+        this.#scheduleSave(ctx);
+        break;
+    }
+
     this.#updateStatusBar(ctx);
 
-    const retry: RetryCommand =
-      this.#session.state.tag === "paused" && this.#session.state.publication === null
-        ? "/delta-share"
-        : "/delta-resume";
     for (const notice of notices) {
-      const level = notice.tag === "thread_url_ready" ? "info" : notice.tag === "checkout_failed" ? "warning" : "error";
-      notify(formatNotice(notice, retry), level, ctx);
+      notifyNotice(notice, ctx);
     }
 
     this.#runEffects(effects, ctx);
@@ -127,7 +158,11 @@ export class DeltaPiSession {
 
   #scheduleSave(ctx: ExtensionContext): void {
     const state = this.#session.state;
-    const json = state.tag === "unbound" ? null : `${JSON.stringify(state)}\n`;
+    const snapshot =
+      state.tag === "active" && state.thread.tag === "ready"
+        ? { ...state, thread: { ...state.thread, watch: undefined } }
+        : state;
+    const json = snapshot.tag === "unbound" ? null : `${JSON.stringify(snapshot)}\n`;
     this.#pendingSave = { json, ctx };
 
     if (this.#saving !== null) return;
@@ -205,6 +240,37 @@ export class DeltaPiSession {
           void this.#runCheckout(effect, ctx);
           break;
 
+        case "watch_thread": {
+          const controller = new AbortController();
+          this.#handles.set(effect.opId, () => controller.abort());
+          void this.#cli
+            .watchThread(effect.threadId, effect.producerId, startCliStream, controller.signal, (update) => {
+              this.dispatch({ tag: "thread_watch_update", opId: effect.opId, update }, ctx);
+            })
+            .catch(processFailure)
+            .then((error) => {
+              this.#handles.delete(effect.opId);
+              this.dispatch({ tag: "thread_watch_ended", opId: effect.opId, error }, ctx);
+            });
+          break;
+        }
+
+        case "deliver_remote_message": {
+          const entry = remoteMessageEntry(effect.message);
+          const { key } = entry.details;
+          if (this.#remoteKeys.has(key)) break;
+
+          // Pi can queue the message until a safe turn boundary. Keep its key
+          // in memory now and recover it from the message itself on restart.
+          try {
+            this.#sendMessage(entry, { triggerTurn: false });
+            this.#remoteKeys.add(key);
+          } catch (error: unknown) {
+            notify(`Couldn't deliver a message from Delta (${errorMessage(error)}).`, "warning", ctx);
+          }
+          break;
+        }
+
         case "schedule_timer": {
           const delayMs = Math.max(0, effect.at - Date.now());
           const timer = setTimeout(() => {
@@ -247,7 +313,10 @@ export class DeltaPiSession {
       }
       if (signal.aborted) return;
 
-      const result = await openCheckout(this.#cli, effect, ctx, signal).catch(checkoutProcessFailure);
+      const result = await openCheckout(this.#cli, effect, ctx, signal).catch((error: unknown) => ({
+        ok: false as const,
+        error: processFailure(error),
+      }));
       this.dispatch(
         {
           tag: "open_checkout_result",
@@ -388,6 +457,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function checkoutProcessFailure(error: unknown): { ok: false; error: CommandError } {
-  return { ok: false, error: { code: null, reason: errorMessage(error), retryable: true } };
+function processFailure(error: unknown): CommandError {
+  return { code: null, reason: errorMessage(error), retryable: true };
 }

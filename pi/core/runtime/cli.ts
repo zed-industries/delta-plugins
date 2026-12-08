@@ -1,9 +1,9 @@
 import { matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
 import type { ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
-import type { CommandError, PreparedCheckout, Publication, Result } from "../session.ts";
+import type { CommandError, PreparedCheckout, Publication, RemoteMessage, Result, WatchUpdate } from "../session.ts";
 
-// TODO: Check delta thread contract version and add thread watch, unified thread mount, thread capture, share/unshare, invite, and CLI install/update methods.
+// TODO: Check delta thread contract version and add unified thread mount, thread capture, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
   #source: ProducerSource;
   #producerName: string;
@@ -176,7 +176,7 @@ export class DeltaCli {
 
   async mountExistingCheckout(
     { reference, directory }: PreparedCheckout,
-    startProcess: StartMountProcess,
+    startProcess: StartCliStream,
     signal: AbortSignal,
   ): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> }, CommandError>> {
     const process = startProcess(
@@ -197,6 +197,71 @@ export class DeltaCli {
 
     // Failures before readiness can be pretty-printed JSON; parse the complete output.
     return { ok: false, error: mountExitError(await process.exited) };
+  }
+
+  async watchThread(
+    thread: ThreadId,
+    producer: ProducerId,
+    startProcess: StartCliStream,
+    signal: AbortSignal,
+    onUpdate: (update: WatchUpdate) => void,
+  ): Promise<CommandError> {
+    let ready = false;
+    let error: CommandError | null = null;
+    const stop = new AbortController();
+
+    // Hide this producer's own records without joining as a participant.
+    const argv = [
+      this.#executable,
+      "--json",
+      "thread",
+      "watch",
+      thread,
+      "--source",
+      this.#source,
+      "--external-id",
+      producer,
+    ];
+    const { exited } = startProcess(argv, {
+      env: { DELTA_CLI_INTEGRATION: this.#source },
+      signal: AbortSignal.any([signal, stop.signal]),
+      startupTimeoutMs: COMMAND_TIMEOUT_MS,
+      onLine: (line) => {
+        if (signal.aborted || stop.signal.aborted) return;
+
+        const parsed = tryParseJson(line);
+        const frame = isRecord(parsed) ? parsed : null;
+        if (isRecord(frame?.error)) {
+          error = parseErrorEnvelope(frame.error);
+          stop.abort();
+        } else if (!ready) {
+          ready = frame?.type === "ready" && frame.thread_id === thread;
+          if (!ready) {
+            error = {
+              code: "invalid_watch",
+              retryable: false,
+              reason: "Delta didn't open the requested activity stream.",
+            };
+            stop.abort();
+          }
+        } else if (frame !== null) {
+          const update = parseWatchUpdate(frame);
+          if (update !== null) {
+            onUpdate(update);
+          }
+        }
+      },
+    });
+
+    const output = await exited;
+    if (error !== null) return error;
+    if (output.tag !== "exited") return processError(output);
+
+    return {
+      code: "watch_disconnected",
+      retryable: true,
+      reason: output.stderr.trim() || "Delta stopped sending thread activity.",
+    };
   }
 
   // TODO: Support turn signals (state_update with turnSequence and _meta.delta telemetry), turn/thread search summary envelopes, and compactions in delta thread append.
@@ -273,9 +338,14 @@ export type DeltaCliOptions = {
 export type ProducerSource = "pi" | "claude-code";
 export type RunProcess = (argv: string[], options: RunProcessOptions) => Promise<ProcessOutput>;
 
-export type StartMountProcess = (
+export type StartCliStream = (
   argv: string[],
-  options: { env: Record<string, string>; signal: AbortSignal },
+  options: {
+    env: Record<string, string>;
+    signal: AbortSignal;
+    startupTimeoutMs?: number;
+    onLine?: (line: string) => void;
+  },
 ) => { firstLine: Promise<string>; exited: Promise<ProcessOutput> };
 
 export type RunProcessOptions = {
@@ -518,6 +588,85 @@ function parseErrorEnvelope(error: Record<string, unknown>): CommandError {
   return { code, retryable, reason: message };
 }
 
+function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
+  switch (value.type) {
+    case "live":
+      return { tag: "live" };
+
+    case "presence":
+      return Array.isArray(value.users) ? { tag: "presence", count: value.users.length } : null;
+
+    case "turn":
+      return value.state === "idle" || value.state === "running"
+        ? { tag: "turn", running: value.state === "running" }
+        : null;
+
+    case "item": {
+      const { item } = value;
+      if (
+        !isRecord(item) ||
+        (item.kind !== "user_message" && item.kind !== "agent_message") ||
+        item.open !== false ||
+        !isRecord(item.content)
+      ) {
+        return null;
+      }
+
+      const { id, author, content } = item;
+      const { text } = content;
+      if (!isNonEmptyString(id) || typeof text !== "string" || !text.trim() || typeof content.routed_to === "string") {
+        return null;
+      }
+
+      return {
+        tag: "remote_message",
+        message: { tag: "message", id, author: watchAuthor(author), agent: item.kind === "agent_message", text },
+      };
+    }
+
+    case "comment": {
+      const { comment } = value;
+      if (!isRecord(comment) || typeof comment.agent !== "boolean" || typeof comment.routed_to === "string")
+        return null;
+
+      const { id, author, text, target } = comment;
+      if (!isNonEmptyString(id) || typeof text !== "string" || !text.trim()) return null;
+
+      const file = isRecord(target) && target.kind === "file" ? target : null;
+      let quote = isRecord(target) && target.kind === "transcript" ? target.quote : file?.selected;
+      if (!isNonEmptyString(quote) && Array.isArray(file?.regions)) {
+        quote = file.regions
+          .flatMap((region) => (isRecord(region) && isNonEmptyString(region.text) ? [region.text] : []))
+          .join("\n");
+      }
+
+      return {
+        tag: "remote_message",
+        message: {
+          tag: "comment",
+          id,
+          author: watchAuthor(author),
+          agent: comment.agent,
+          text,
+          path: isNonEmptyString(file?.path) ? file.path : null,
+          quote: isNonEmptyString(quote) ? quote : null,
+        },
+      };
+    }
+
+    default:
+      return null;
+  }
+}
+
+function watchAuthor(author: unknown): RemoteMessage["author"] {
+  const person = isRecord(author) ? author : null;
+  return {
+    name: isNonEmptyString(person?.name) ? person.name : null,
+    userId: isNonEmptyString(person?.user_id) ? person.user_id : null,
+  };
+}
+
 function matchesPublication(status: Record<string, unknown>, publication: Publication): boolean {
   const { upload, url, visibility } = status;
   return (
@@ -536,7 +685,7 @@ function mountExitError(output: ProcessOutput): CommandError {
   return {
     code: "checkout_disconnected",
     retryable: true,
-    reason: output.stderr.trim() || "Delta stopped syncing the checkout.",
+    reason: output.stderr.trim() || "Delta stopped syncing the repository.",
   };
 }
 

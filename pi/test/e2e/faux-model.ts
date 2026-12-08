@@ -48,6 +48,14 @@ const respond: FauxResponseFactory = (context) => {
   }
 
   const text = extractText(last && "content" in last ? last.content : undefined).trim();
+  if (text === "read Delta context") {
+    const remote = context.messages
+      .filter((message) => message.role === "user")
+      .map((message) => extractText(message.content))
+      .filter((message) => message.startsWith("[Delta] "));
+    return fauxAssistantMessage(JSON.stringify(remote));
+  }
+
   if (text === "run tool workflow") {
     return fauxAssistantMessage(
       [

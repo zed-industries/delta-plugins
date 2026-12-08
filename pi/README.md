@@ -10,11 +10,13 @@ From the repo you want to work in, start a fresh Pi session with only the v2 ext
 pi -ne -e git:github.com/zed-industries/delta-pi@v2
 ```
 
-Run `/delta-share` to sync the conversation and the Git checkout Pi started in, including local changes. Choose whether they should be private or visible to the selected Delta organization. Without dialogs, pass the destination explicitly: `/delta-share <org-id> <private|organization>`.
+Run `/delta-share` to sync the conversation and the Git repository Pi started in, including local changes. Choose whether they should be private or visible to the selected Delta organization. Without dialogs, pass the destination explicitly: `/delta-share <org-id> <private|organization>`.
 
-Run `/delta-attach <path>` after sharing to add another Git checkout to the same thread. Relative paths resolve from Pi's working directory; this doesn't change that directory. Each repository needs a commit and a Git remote. If its `.delta/settings.json` names an organization, it must match the thread's destination. Pi reconnects interrupted mounts independently. Pausing or exiting releases Pi's mounts without deleting your files. Outside Git, or when a checkout can't sync, Pi still syncs the conversation.
+Run `/delta-attach <path>` after sharing to add another Git repository to the same thread. Relative paths resolve from Pi's working directory; this doesn't change that directory. Each repository needs a commit and a Git remote. If its `.delta/settings.json` names an organization, it must match the thread's destination. Pi reconnects interrupted mounts independently. Pausing or exiting releases Pi's mounts without deleting your files. Outside Git, or when a repository can't sync, Pi still syncs the conversation.
 
-Run `/delta-setup` in a Git checkout to choose the organization and whether future sessions record manually, privately, or to the organization. Pi saves the choice in `.delta/settings.json`. Setup does not publish the current session; use `/delta-share` for that.
+Run `/delta-setup` in a Git repository to choose the organization and whether future sessions record manually, privately, or to the organization. Pi saves the choice in `.delta/settings.json`. Setup does not publish the current session; use `/delta-share` for that.
+
+The status bar shows when people are in the thread in Delta or a Delta turn is running. Pi reconnects the activity stream in the background without interrupting chat or file sync. Collaborator messages, completed agent replies, and delivered comments appear in Pi's conversation and are available to the model on the next prompt. They don't start a turn or get sent back to Delta. Pi adds each message or comment once, even after reconnecting.
 
 Delta uploads the thread in the background. `Delta: recording` means the app accepted the destination and can record messages locally, not that the thread is already available on the server.
 

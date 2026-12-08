@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import { producerId, threadId } from "../core/ids.ts";
 import { DeltaCli } from "../core/runtime/cli.ts";
 import type { AppendRecord, ProcessOutput } from "../core/runtime/cli.ts";
+import type { WatchUpdate } from "../core/session.ts";
 
 const THREAD = threadId("thread_1");
 const PRODUCER = producerId("session_1");
@@ -34,6 +35,101 @@ function acknowledgeInput(lines: string[]): ProcessOutput {
   const receipts = lines.map((line) => receiptLine((JSON.parse(line) as { sequence: number }).sequence));
   return { tag: "exited", exitCode: 0, stdout: `${receipts.join("\n")}\n`, stderr: "" };
 }
+
+describe("DeltaCli.watchThread", () => {
+  test("watches as a producer without participating and preserves terminal errors", async () => {
+    const cli = new DeltaCli({
+      source: "pi",
+      producerName: "Pi",
+      runProcess: () => {
+        throw new Error("expected streaming CLI");
+      },
+    });
+    const updates: WatchUpdate[] = [];
+    const error = await cli.watchThread(
+      THREAD,
+      PRODUCER,
+      (argv, { onLine, signal }) => {
+        expect(argv).toEqual([
+          "delta",
+          "--json",
+          "thread",
+          "watch",
+          THREAD,
+          "--source",
+          "pi",
+          "--external-id",
+          PRODUCER,
+        ]);
+        const message = { id: "m", kind: "user_message", open: false, content: { text: "Hello" } };
+        const reply = { ...message, id: "a", kind: "agent_message", content: { text: "Hello to you too" } };
+        const comment = {
+          id: "c",
+          agent: false,
+          text: "Why?",
+          author: { name: "Ada", user_id: "user-ada" },
+          target: { kind: "transcript", quote: "Hello" },
+        };
+        const frames = [
+          { type: "ready", thread_id: THREAD },
+          { type: "item", item: { ...reply, open: true, content: { text: "Hello to" } } },
+          { type: "item.append", id: reply.id, text: " you too" },
+          { type: "item", item: { ...message, kind: "agent_thought" } },
+          { type: "item", item: { ...message, content: { ...message.content, routed_to: "child" } } },
+          { type: "item", item: message },
+          { type: "item", item: reply },
+          { type: "comment", comment: { ...comment, routed_to: "child" } },
+          { type: "comment", comment },
+          { type: "live" },
+          { type: "presence", users: [{ user_id: "user", name: null }] },
+          { type: "turn", state: "running" },
+          { type: "turn", state: "idle" },
+          { error: { code: "not_visible", message: "Access changed", retryable: false } },
+        ];
+        for (const frame of frames) {
+          onLine?.(JSON.stringify(frame));
+        }
+        expect(signal.aborted).toBe(true);
+        return { firstLine: Promise.resolve(""), exited: Promise.resolve({ tag: "aborted" }) };
+      },
+      new AbortController().signal,
+      (update) => updates.push(update),
+    );
+    expect(updates).toEqual([
+      {
+        tag: "remote_message",
+        message: { tag: "message", id: "m", author: { name: null, userId: null }, agent: false, text: "Hello" },
+      },
+      {
+        tag: "remote_message",
+        message: {
+          tag: "message",
+          id: "a",
+          author: { name: null, userId: null },
+          agent: true,
+          text: "Hello to you too",
+        },
+      },
+      {
+        tag: "remote_message",
+        message: {
+          tag: "comment",
+          id: "c",
+          author: { name: "Ada", userId: "user-ada" },
+          agent: false,
+          text: "Why?",
+          path: null,
+          quote: "Hello",
+        },
+      },
+      { tag: "live" },
+      { tag: "presence", count: 1 },
+      { tag: "turn", running: true },
+      { tag: "turn", running: false },
+    ]);
+    expect(error).toEqual({ code: "not_visible", reason: "Access changed", retryable: false });
+  });
+});
 
 describe("DeltaCli.appendRecords", () => {
   test("batches multiple records into one CLI call and forwards --producer-name", async () => {

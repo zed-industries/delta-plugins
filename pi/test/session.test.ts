@@ -56,6 +56,11 @@ const actionArb = fc.oneof(
     arbitrary: fc.record({ tag: fc.constant("complete_checkout"), pickIndex: fc.nat(10), outcome: outcomeArb }),
   },
   { weight: 2, arbitrary: fc.record({ tag: fc.constant("checkout_ended"), pickIndex: fc.nat(10) }) },
+  { weight: 3, arbitrary: fc.record({ tag: fc.constant("watch_update"), pickIndex: fc.nat(10), count: fc.nat(5) }) },
+  {
+    weight: 3,
+    arbitrary: fc.record({ tag: fc.constant("watch_ended"), pickIndex: fc.nat(10), retryable: fc.boolean() }),
+  },
 );
 
 function stateThreadId(state: SessionState): ThreadId | null {
@@ -108,7 +113,65 @@ describe("Session lifecycle", () => {
         tag: "fetch_thread_url",
         threadId: "old-thread",
       }),
+      expect.objectContaining({
+        tag: "watch_thread",
+        threadId: "old-thread",
+      }),
     ]);
+  });
+
+  test("can resume a stopped watch while chat is already syncing", () => {
+    const restored = Session.restore(
+      {
+        tag: "active",
+        producerId: "session",
+        publication: { organizationId: "org", organizationName: null, visibility: "private" },
+        thread: { tag: "ready", threadId: "thread", link: { tag: "ready", url: "https://delta.dev/join/thread" } },
+        cursor: { entryId: null, sequence: 1 },
+      },
+      { now: () => 0 },
+    );
+    if (!restored.ok) throw new Error(restored.error);
+
+    const { session, effects } = restored.value;
+    const watch = effects.find((effect) => effect.tag === "watch_thread");
+    if (watch === undefined) throw new Error("expected a watch to start on restore");
+    expect(session.step({ tag: "resume" })).toEqual({ effects: [], notices: [{ tag: "already_syncing" }] });
+
+    session.step({
+      tag: "thread_watch_ended",
+      opId: watch.opId,
+      error: { code: "not_visible", reason: "Access changed", retryable: false },
+    });
+    expect(session.isSyncing).toBe(true);
+    expect(session.step({ tag: "resume" })).toEqual({
+      effects: [expect.objectContaining({ tag: "watch_thread", threadId: "thread" })],
+      notices: [],
+    });
+  });
+
+  test("validates share and checkout commands against the current session", () => {
+    const session = new Session({ now: () => 0 });
+    const publication = { organizationId: "org", organizationName: null, visibility: "private" } as const;
+    const share = { tag: "share", producerId: producerId("session"), publication, explicitDestination: true } as const;
+    const attach = { tag: "attach_checkout", directory: "/repo" } as const;
+    expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "attach_unshared" }] });
+    expect(session.planShare(true)).toEqual({ ok: true, value: { tag: "new" } });
+
+    const [create] = session.step(share).effects;
+    if (create?.tag !== "create_thread") throw new Error("expected thread creation");
+    expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "attach_connecting" }] });
+    expect(session.step(share)).toEqual({ effects: [], notices: [{ tag: "share_destination_set" }] });
+
+    session.step({ tag: "create_thread_result", opId: create.opId, result: { ok: true, value: threadId("thread") } });
+    expect(session.step({ ...share, explicitDestination: false })).toEqual({
+      effects: [],
+      notices: [{ tag: "already_syncing" }],
+    });
+    expect(session.step(attach).effects).toEqual([expect.objectContaining({ tag: "open_checkout" })]);
+    expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "checkout_already_opening" }] });
+    session.step({ tag: "pause" });
+    expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "attach_paused" }] });
   });
 
   test("preserves lifecycle and recording order across pauses, lost receipts, and restarts", () => {
@@ -133,6 +196,8 @@ describe("Session lifecycle", () => {
           pendingRecordings: new Map<OpId, RecordingPass>(),
           emittedLinkFetches: [] as OpId[],
           pendingLinkFetches: new Set<OpId>(),
+          emittedWatches: [] as OpId[],
+          runningWatches: new Set<OpId>(),
           emittedCheckouts: [] as CheckoutEffect[],
           checkouts: new Map<OpId, "opening" | "mounted">(),
         });
@@ -174,6 +239,16 @@ describe("Session lifecycle", () => {
                 runtime.pendingLinkFetches.add(effect.opId);
                 break;
 
+              case "watch_thread":
+                expect(effect.threadId).toBe(id);
+                expect(effect.producerId).toBe(producer);
+                runtime.emittedWatches.push(effect.opId);
+                runtime.runningWatches.add(effect.opId);
+                break;
+
+              case "deliver_remote_message":
+                break;
+
               case "open_checkout": {
                 const state = runtime.session.state;
                 expect(state.tag).toBe("active");
@@ -191,6 +266,7 @@ describe("Session lifecycle", () => {
                 runtime.pendingTimers.delete(effect.opId);
                 runtime.pendingRecordings.delete(effect.opId);
                 runtime.pendingLinkFetches.delete(effect.opId);
+                runtime.runningWatches.delete(effect.opId);
                 runtime.checkouts.delete(effect.opId);
                 break;
             }
@@ -286,6 +362,7 @@ describe("Session lifecycle", () => {
           const expectedCreates = after.tag === "active" && after.thread.tag === "creating" ? [after.thread.opId] : [];
           const recording = after.tag === "active" && after.thread.tag === "ready" ? after.thread.recording : null;
           const link = after.tag === "active" && after.thread.tag === "ready" ? after.thread.link : null;
+          const watch = after.tag === "active" && after.thread.tag === "ready" ? after.thread.watch : null;
           const expectedTimers: OpId[] = [];
           if (after.tag === "active" && after.thread.tag === "backoff") {
             expectedTimers.push(after.thread.opId);
@@ -295,6 +372,43 @@ describe("Session lifecycle", () => {
           }
           if (link?.tag === "backoff") {
             expectedTimers.push(link.opId);
+          }
+          if (watch?.tag === "backoff") {
+            expectedTimers.push(watch.opId);
+          }
+          expect([...runtime.runningWatches]).toEqual(
+            watch?.tag === "connecting" || watch?.tag === "live" ? [watch.opId] : [],
+          );
+          if (event.tag === "thread_watch_update" && event.update.tag === "remote_message") {
+            const delivered = result.effects.filter((effect) => effect.tag === "deliver_remote_message");
+            expect(delivered).toEqual(
+              runtime.runningWatches.has(event.opId)
+                ? [{ tag: "deliver_remote_message", message: event.update.message }]
+                : [],
+            );
+          }
+          if (
+            event.tag === "thread_watch_update" ||
+            event.tag === "thread_watch_ended" ||
+            event.tag === "retry_thread_watch"
+          ) {
+            if (
+              before.tag === "active" &&
+              before.thread.tag === "ready" &&
+              after.tag === "active" &&
+              after.thread.tag === "ready"
+            ) {
+              const previous = before.thread.watch;
+              if (
+                !("opId" in previous) ||
+                previous.opId !== event.opId ||
+                (previous.tag === "backoff") !== (event.tag === "retry_thread_watch")
+              ) {
+                expect(after).toEqual(before);
+              }
+              expect(after.thread.recording).toEqual(before.thread.recording);
+              expect(after.cursor).toEqual(before.cursor);
+            }
           }
           const checkouts = after.tag === "active" ? Object.values(after.checkouts) : [];
           for (const checkout of checkouts) {
@@ -489,6 +603,40 @@ describe("Session lifecycle", () => {
                   directory: effect.checkout.directory,
                   opId: effect.opId,
                   error: { code: "session_ended", retryable: true, reason: "Delta restarted" },
+                });
+              }
+              break;
+            }
+
+            case "watch_update":
+            case "watch_ended": {
+              const watches = runtime.emittedWatches;
+              const opId = watches[action.pickIndex % watches.length];
+              if (opId === undefined) break;
+
+              if (action.tag === "watch_update") {
+                dispatch({
+                  tag: "thread_watch_update",
+                  opId,
+                  update: {
+                    tag: "remote_message",
+                    message: {
+                      tag: "message",
+                      id: "remote-id",
+                      author: { name: "Collab", userId: null },
+                      agent: false,
+                      text: "Hello",
+                    },
+                  },
+                });
+                dispatch({ tag: "thread_watch_update", opId, update: { tag: "live" } });
+                dispatch({ tag: "thread_watch_update", opId, update: { tag: "presence", count: action.count } });
+              } else {
+                runtime.runningWatches.delete(opId);
+                dispatch({
+                  tag: "thread_watch_ended",
+                  opId,
+                  error: { code: "session_ended", retryable: action.retryable, reason: "Watch disconnected" },
                 });
               }
               break;

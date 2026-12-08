@@ -12,6 +12,7 @@ import type {
   ToolLocation,
 } from "../core/runtime/cli.ts";
 import type { RecordingCursor } from "../core/session.ts";
+import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 
 export type EntryRecords = {
   readonly entryId: string;
@@ -79,7 +80,7 @@ function translateEntry(entry: SessionEntry, cwd: string): RecordingUpdate[] {
       return translateMessage(entry.id, entry.message, cwd);
 
     case "custom_message":
-      return entry.display ? userMessage(entry.id, entry.content) : [];
+      return entry.display && entry.customType !== REMOTE_MESSAGE_TYPE ? userMessage(entry.id, entry.content) : [];
 
     case "session_info": {
       const title = cleanTitle(entry.name);

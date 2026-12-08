@@ -24,11 +24,11 @@ export type SessionState =
     };
 
 // TODO: Use a unified thread mount when the CLI can adopt an existing checkout through it.
-// TODO: Add delta thread watch state (remote items, comments, presence, collaborator turns, subagents, thread.meta) with reconnect grace and recovery wakeups.
+// TODO: Observe subagents and thread metadata on the watch.
 export type ThreadState =
   | { tag: "creating"; opId: OpId; attempt: number; binding: ThreadBinding; lastError: Failure | null }
   | { tag: "backoff"; opId: OpId; attempt: number; binding: ThreadBinding; error: Failure }
-  | { tag: "ready"; threadId: ThreadId; recording: RecordingState; link: LinkState };
+  | { tag: "ready"; threadId: ThreadId; recording: RecordingState; link: LinkState; watch: WatchState };
 
 type ThreadBinding =
   { tag: "pending"; threadId: ThreadId | null } | { tag: "accepted"; threadId: ThreadId; url: string | null };
@@ -38,6 +38,24 @@ type LinkState =
   | { tag: "fetching"; opId: OpId; attempt: number }
   | { tag: "backoff"; opId: OpId; attempt: number }
   | { tag: "stopped" };
+
+export type WatchUpdate =
+  | { tag: "live" }
+  | { tag: "presence"; count: number }
+  | { tag: "turn"; running: boolean }
+  | { tag: "remote_message"; message: RemoteMessage };
+
+export type RemoteMessage = {
+  id: string;
+  author: { name: string | null; userId: string | null };
+  agent: boolean;
+  text: string;
+} & ({ tag: "message" } | { tag: "comment"; path: string | null; quote: string | null });
+
+type WatchState =
+  | { tag: "unavailable" }
+  | { tag: "connecting" | "backoff"; opId: OpId; attempt: number }
+  | { tag: "live"; opId: OpId; count: number; running: boolean };
 
 type CheckoutBinding = { reference: WorktreeRef | null };
 type CheckoutTarget = CheckoutBinding & { directory: string };
@@ -66,8 +84,18 @@ type RecordingSession = Pick<Extract<SessionState, { tag: "active" }>, "producer
 export type Publication = { organizationId: string; organizationName: string | null; visibility: Visibility };
 export type Visibility = "private" | "organization";
 
+type SharePlan = { tag: "new" } | { tag: "existing"; publication: Publication | null };
+type ShareRefusal = { tag: "share_destination_set" | "already_syncing" };
+type LinkUnavailable = { tag: "session_unshared" | "link_no_destination" | "link_pending" };
+
 export type SessionEvent =
-  | { tag: "share"; producerId: ProducerId; publication: Publication; checkoutDirectories?: readonly string[] }
+  | {
+      tag: "share";
+      producerId: ProducerId;
+      publication: Publication;
+      checkoutDirectories?: readonly string[];
+      explicitDestination?: boolean;
+    }
   | { tag: "create_thread_result"; opId: OpId; result: Result<ThreadId, CommandError> }
   | { tag: "retry_create_thread"; opId: OpId }
   | { tag: "check_messages" }
@@ -75,6 +103,9 @@ export type SessionEvent =
   | { tag: "retry_record_messages"; opId: OpId }
   | { tag: "fetch_thread_url_result"; opId: OpId; result: Result<string | null, CommandError> }
   | { tag: "retry_fetch_thread_url"; opId: OpId }
+  | { tag: "thread_watch_update"; opId: OpId; update: WatchUpdate }
+  | { tag: "thread_watch_ended"; opId: OpId; error: CommandError }
+  | { tag: "retry_thread_watch"; opId: OpId }
   | { tag: "attach_checkout"; directory: string }
   | { tag: "open_checkout_result"; directory: string; opId: OpId; result: Result<WorktreeRef, CommandError> }
   | { tag: "checkout_mount_ended"; directory: string; opId: OpId; error: CommandError }
@@ -86,6 +117,8 @@ export type Effect =
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; publication: Publication; binding: ThreadBinding }
   | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
   | { tag: "fetch_thread_url"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
+  | { tag: "watch_thread"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
+  | { tag: "deliver_remote_message"; message: RemoteMessage }
   | {
       tag: "open_checkout";
       opId: OpId;
@@ -98,8 +131,21 @@ export type Effect =
   | { tag: "cancel"; opId: OpId };
 
 export type Notice =
-  | { tag: "thread_create_failed" | "record_messages_failed"; error: Failure }
+  | { tag: "thread_create_failed"; error: Failure; retry: "share" | "resume" }
+  | { tag: "record_messages_failed"; error: Failure }
   | { tag: "checkout_failed"; directory: string; error: Failure }
+  | ShareRefusal
+  | LinkUnavailable
+  | { tag: "resume_no_destination" | "pause_unshared" | "sync_paused" }
+  | { tag: "already_paused"; retry: "share" | "resume" }
+  | {
+      tag:
+        | "attach_unshared"
+        | "attach_paused"
+        | "attach_connecting"
+        | "checkout_already_mounted"
+        | "checkout_already_opening";
+    }
   | { tag: "thread_url_ready"; url: string };
 
 export type StepResult = {
@@ -172,6 +218,22 @@ export class Session {
     return threadUrlOf(this.#state);
   }
 
+  planShare(explicitDestination: boolean): Result<SharePlan, ShareRefusal> {
+    const state = this.#state;
+    if (state.tag === "unbound") return ok({ tag: "new" });
+    if (explicitDestination && state.publication !== null) return err({ tag: "share_destination_set" });
+    if (this.isSyncing) return err({ tag: "already_syncing" });
+    return ok({ tag: "existing", publication: state.publication });
+  }
+
+  threadLink(): Result<string, LinkUnavailable> {
+    const state = this.#state;
+    if (state.tag === "unbound") return err({ tag: "session_unshared" });
+    if (state.tag === "paused" && state.publication === null) return err({ tag: "link_no_destination" });
+    const url = this.url;
+    return url === null ? err({ tag: "link_pending" }) : ok(url);
+  }
+
   // TODO: Support forked sessions via delta thread create --parent --fork-after (for Pi /fork and /tree branches).
   step(event: SessionEvent): StepResult {
     const effects: Effect[] = [];
@@ -179,6 +241,12 @@ export class Session {
 
     switch (event.tag) {
       case "share": {
+        const plan = this.planShare(event.explicitDestination === true);
+        if (!plan.ok) {
+          notices.push(plan.error);
+          break;
+        }
+
         switch (this.#state.tag) {
           case "unbound":
             this.#ensureThread(
@@ -220,15 +288,16 @@ export class Session {
                 const { recording, link } = thread;
                 switch (recording.tag) {
                   case "recording":
+                  case "idle":
                     break;
 
                   case "backoff":
-                  case "idle":
                   case "blocked":
                     if (recording.tag === "backoff") {
                       effects.push({ tag: "cancel", opId: recording.opId });
                     }
                     cancelLink(link, effects);
+                    cancelWatch(thread.watch, effects);
                     cancelCheckouts(this.#state.checkouts, effects);
                     this.#ensureThread(this.#state, bindingOf(thread), effects);
                     break;
@@ -280,7 +349,7 @@ export class Session {
         } else {
           const error = toFailure(result.error);
           this.#pause(this.#state, error);
-          notices.push({ tag: "thread_create_failed", error });
+          notices.push({ tag: "thread_create_failed", error, retry: binding.tag === "pending" ? "share" : "resume" });
         }
         break;
       }
@@ -394,12 +463,95 @@ export class Session {
         break;
       }
 
-      case "attach_checkout": {
+      case "thread_watch_update": {
         if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
 
+        const { thread } = this.#state;
+        const { watch } = thread;
+        if ((watch.tag !== "connecting" && watch.tag !== "live") || watch.opId !== event.opId) break;
+
+        const { update } = event;
+        switch (update.tag) {
+          case "live":
+            if (watch.tag === "connecting") {
+              thread.watch = { tag: "live", opId: watch.opId, count: 0, running: false };
+            }
+            break;
+
+          case "presence":
+            if (watch.tag === "live") {
+              watch.count = update.count;
+            }
+            break;
+
+          case "turn":
+            if (watch.tag === "live") {
+              watch.running = update.running;
+            }
+            break;
+
+          case "remote_message":
+            effects.push({ tag: "deliver_remote_message", message: update.message });
+            break;
+        }
+        break;
+      }
+
+      case "thread_watch_ended": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+
+        const { thread } = this.#state;
+        const { watch } = thread;
+        if ((watch.tag !== "connecting" && watch.tag !== "live") || watch.opId !== event.opId) break;
+
+        if (!event.error.retryable) {
+          thread.watch = { tag: "unavailable" };
+          break;
+        }
+
+        const attempt = watch.tag === "connecting" ? watch.attempt : 1;
+        const opId = this.#allocOp();
+        thread.watch = { tag: "backoff", opId, attempt };
+        effects.push({
+          tag: "schedule_timer",
+          opId,
+          at: this.#clock.now() + backoffDelayMs(attempt),
+          event: { tag: "retry_thread_watch", opId },
+        });
+        break;
+      }
+
+      case "retry_thread_watch": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+
+        const { watch } = this.#state.thread;
+        if (watch.tag === "backoff" && watch.opId === event.opId) {
+          this.#startWatch(watch.attempt + 1, effects);
+        }
+        break;
+      }
+
+      case "attach_checkout": {
+        const state = this.#state;
+        if (state.tag === "unbound") {
+          notices.push({ tag: "attach_unshared" });
+          break;
+        }
+        if (state.tag === "paused") {
+          notices.push({ tag: "attach_paused" });
+          break;
+        }
+        if (state.thread.tag !== "ready") {
+          notices.push({ tag: "attach_connecting" });
+          break;
+        }
+
         const { directory } = event;
-        const checkout = this.#state.checkouts[directory];
-        if (checkout?.tag === "opening" || checkout?.tag === "mounted") break;
+        const checkout = state.checkouts[directory];
+        if (checkout?.tag === "opening" || checkout?.tag === "mounted") {
+          notices.push({ tag: checkout.tag === "mounted" ? "checkout_already_mounted" : "checkout_already_opening" });
+          break;
+        }
 
         if (checkout?.tag === "backoff") {
           effects.push({ tag: "cancel", opId: checkout.opId });
@@ -455,7 +607,14 @@ export class Session {
       }
 
       case "pause": {
-        if (this.#state.tag !== "active") break;
+        if (this.#state.tag === "unbound") {
+          notices.push({ tag: "pause_unshared" });
+          break;
+        }
+        if (this.#state.tag === "paused") {
+          notices.push({ tag: "already_paused", retry: this.#state.publication === null ? "share" : "resume" });
+          break;
+        }
 
         if (this.#state.thread.tag === "creating" || this.#state.thread.tag === "backoff") {
           effects.push({ tag: "cancel", opId: this.#state.thread.opId });
@@ -467,20 +626,27 @@ export class Session {
             effects.push({ tag: "cancel", opId: recording.opId });
           }
           cancelLink(link, effects);
+          cancelWatch(this.#state.thread.watch, effects);
         }
 
         cancelCheckouts(this.#state.checkouts, effects);
         this.#pause(this.#state, null);
+        notices.push({ tag: "sync_paused" });
         break;
       }
 
       case "resume": {
         switch (this.#state.tag) {
           case "unbound":
+            notices.push({ tag: "session_unshared" });
             break;
 
           case "paused": {
-            if (this.#state.publication === null) break;
+            if (this.#state.publication === null) {
+              notices.push({ tag: "resume_no_destination" });
+              break;
+            }
+
             const { producerId, publication, binding, cursor, checkouts } = this.#state;
             this.#resume({ producerId, publication, cursor, checkouts }, binding, effects);
             break;
@@ -505,6 +671,13 @@ export class Session {
               } else if (thread.link.tag === "stopped") {
                 this.#startLinkFetch(1, effects);
               }
+              if (thread.watch.tag === "backoff" || thread.watch.tag === "unavailable") {
+                cancelWatch(thread.watch, effects);
+                this.#startWatch(1, effects);
+              }
+            }
+            if (effects.length === 0 && this.isSyncing) {
+              notices.push({ tag: "already_syncing" });
             }
             break;
           }
@@ -536,6 +709,7 @@ export class Session {
         threadId: id,
         recording: { tag: "idle" },
         link: url === null ? { tag: "stopped" } : { tag: "ready", url },
+        watch: { tag: "unavailable" },
       },
       cursor,
       checkouts: idleCheckouts(checkouts),
@@ -545,6 +719,7 @@ export class Session {
     if (url === null) {
       this.#startLinkFetch(1, effects);
     }
+    this.#startWatch(1, effects);
     for (const [directory, { reference }] of Object.entries(checkouts)) {
       this.#startCheckout({ directory, reference }, 1, effects);
     }
@@ -652,6 +827,19 @@ export class Session {
     });
   }
 
+  #startWatch(attempt: number, effects: Effect[]): void {
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
+
+    const opId = this.#allocOp();
+    this.#state.thread.watch = { tag: "connecting", opId, attempt };
+    effects.push({
+      tag: "watch_thread",
+      opId,
+      threadId: this.#state.thread.threadId,
+      producerId: this.#state.producerId,
+    });
+  }
+
   #allocOp(): OpId {
     return opId(this.#nextOpId++);
   }
@@ -689,6 +877,12 @@ function toFailure({ code, reason }: Failure): Failure {
 function cancelLink(link: LinkState, effects: Effect[]): void {
   if (link.tag === "fetching" || link.tag === "backoff") {
     effects.push({ tag: "cancel", opId: link.opId });
+  }
+}
+
+function cancelWatch(watch: WatchState, effects: Effect[]): void {
+  if ("opId" in watch) {
+    effects.push({ tag: "cancel", opId: watch.opId });
   }
 }
 
@@ -854,7 +1048,13 @@ function parseThreadState(value: unknown): Result<ThreadState, string> {
           ? { tag: "ready", url: value.link.url }
           : { tag: "stopped" };
 
-      return ok({ tag: "ready", threadId: threadId(id), recording: { tag: "idle" }, link });
+      return ok({
+        tag: "ready",
+        threadId: threadId(id),
+        recording: { tag: "idle" },
+        link,
+        watch: { tag: "unavailable" },
+      });
     }
 
     default:

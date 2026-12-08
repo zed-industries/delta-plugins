@@ -1,9 +1,18 @@
 import { stripVTControlCharacters } from "node:util";
+import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
 import { hyperlink, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "vitest";
-import { producerId, Session, threadId } from "../core/index.ts";
+import { opId, producerId, Session, threadId } from "../core/index.ts";
 import type { Failure, Publication } from "../core/index.ts";
-import { createStatusBarComponent, formatFailure, formatNotice, renderStatusBar } from "../pi/ui.ts";
+import { worktreeRef } from "../core/ids.ts";
+import { remoteMessageEntry } from "../pi/remote.ts";
+import {
+  createStatusBarComponent,
+  formatFailure,
+  formatNotice,
+  renderRemoteMessage,
+  renderStatusBar,
+} from "../pi/ui.ts";
 import type { RetryCommand, StatusBarTheme } from "../pi/ui.ts";
 
 const plainTheme: StatusBarTheme = {
@@ -14,6 +23,49 @@ const plainTheme: StatusBarTheme = {
 const privatePub: Publication = { organizationId: "org_1", organizationName: "Acme", visibility: "private" };
 const orgPub: Publication = { organizationId: "org_1", organizationName: "Acme", visibility: "organization" };
 const unnamedOrgPub: Publication = { organizationId: "org_1", organizationName: null, visibility: "organization" };
+
+test("Pi draws Delta messages under their author with a dim quote gutter for comments", () => {
+  initTheme("dark", false);
+  const author = { name: "Ada", userId: "user-ada" };
+  const message = remoteMessageEntry({ tag: "message", id: "m", author, agent: false, text: "No **thanks**" });
+  const reply = remoteMessageEntry({ tag: "message", id: "a", author, agent: true, text: "You're **welcome**" });
+  const comment = remoteMessageEntry({
+    tag: "comment",
+    id: "c",
+    author,
+    agent: false,
+    path: "note.txt",
+    quote: "The original passage is longer than the width below.",
+    text: "Could this be simpler?",
+  });
+  const render = (entry: Omit<typeof message, "details"> & { details: unknown }, width: number) => {
+    const component = new CustomMessageComponent(
+      { ...entry, role: "custom", timestamp: 0 },
+      renderRemoteMessage,
+      undefined,
+      2,
+    );
+    return component
+      .render(width)
+      .map(stripVTControlCharacters)
+      .map((line) => line.trimEnd())
+      .filter(Boolean);
+  };
+
+  expect(render(message, 80)).toEqual(["  Ada (person)", "  No thanks"]);
+  expect(render(reply, 80)).toEqual(["  Ada (agent)", "  You're welcome"]);
+  const fullComment = [
+    "  Ada commented on note.txt",
+    "  │ The original passage is longer than the width below.",
+    "  Could this be simpler?",
+  ];
+  expect(render(comment, 80)).toEqual(fullComment);
+  expect(render({ ...comment, details: { key: comment.details.key } }, 80)).toEqual(fullComment);
+
+  const narrow = render(comment, 32);
+  expect(narrow.filter((line) => line.includes("│"))).toEqual(["  │ The original passage is..."]);
+  expect(narrow.every((line) => visibleWidth(line) <= 32)).toBe(true);
+});
 
 describe("Delta Pi status bar and failure copy", () => {
   test("pins audience after Delta and avoids flicker across backoff and retry", () => {
@@ -42,7 +94,7 @@ describe("Delta Pi status bar and failure copy", () => {
       opId: create2.opId,
       result: { ok: true, value: threadId("t1") },
     }).effects;
-    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing"]);
+    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing (conversation only)"]);
     if (record1?.tag !== "record_messages") throw new Error("expected record_messages");
 
     const [recordTimer] = session.step({
@@ -65,7 +117,7 @@ describe("Delta Pi status bar and failure copy", () => {
       cursor: { entryId: null, sequence: 1 },
       result: { ok: true, value: undefined },
     });
-    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing"]);
+    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing (conversation only)"]);
 
     session.step({ tag: "pause" });
     expect(renderStatusBar(session.state, plainTheme)).toEqual(["○ Delta · Acme · Paused"]);
@@ -85,7 +137,7 @@ describe("Delta Pi status bar and failure copy", () => {
       "✕ Delta · Couldn't share",
       "You're not signed in to Delta. Run delta auth login (or sign in via the Delta app), then run /delta-share.",
     ]);
-    expect(formatNotice(shareFailed.notices[0]!, "/delta-share")).toBe(
+    expect(formatNotice(shareFailed.notices[0]!)).toBe(
       "Couldn't share this session. You're not signed in to Delta. Run delta auth login (or sign in via the Delta app), then run /delta-share.",
     );
 
@@ -111,7 +163,33 @@ describe("Delta Pi status bar and failure copy", () => {
 
     const resumed = session.step({ tag: "resume" });
     expect(resumed.effects.map(({ tag }) => tag)).toEqual(["record_messages"]);
-    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Organization · Syncing"]);
+    expect(renderStatusBar(session.state, plainTheme)).toEqual([
+      "● Delta · Organization · Syncing (conversation only)",
+    ]);
+  });
+
+  test("keeps the repository warning when another repository is syncing", () => {
+    const lines = renderStatusBar(
+      {
+        tag: "active",
+        producerId: producerId("p1"),
+        publication: orgPub,
+        thread: {
+          tag: "ready",
+          threadId: threadId("t1"),
+          recording: { tag: "idle" },
+          link: { tag: "stopped" },
+          watch: { tag: "live", count: 0, running: false, opId: opId(1) },
+        },
+        cursor: { entryId: null, sequence: 1 },
+        checkouts: {
+          "/blocked": { tag: "blocked", reference: null },
+          "/mounted": { tag: "mounted", reference: worktreeRef("w1"), opId: opId(2) },
+        },
+      },
+      plainTheme,
+    );
+    expect(lines).toEqual(["● Delta · Acme · Syncing · Repository not syncing"]);
   });
 
   test("renders right-aligned OSC 8 Open in Delta link in fullscreen and inline URL in regular non-hyperlink terminals", () => {
@@ -133,7 +211,7 @@ describe("Delta Pi status bar and failure copy", () => {
       opId: fetchLink.opId,
       result: { ok: true, value: url },
     });
-    expect(formatNotice(ready.notices[0]!, "/delta-resume")).toBe(`Syncing to ${url}`);
+    expect(formatNotice(ready.notices[0]!)).toBe(`Syncing to ${url}`);
 
     const fullscreen = createStatusBarComponent(
       session.state,
@@ -142,12 +220,14 @@ describe("Delta Pi status bar and failure copy", () => {
       false,
     );
 
-    const width = 60;
+    const width = 68;
     const [row] = fullscreen.render(width);
     expect(row).toBeDefined();
     expect(visibleWidth(row!)).toBe(width);
     expect(row).toContain(hyperlink("Open in Delta", url));
-    expect(stripVTControlCharacters(row!)).toMatch(/^ ● Delta · Acme · Syncing {2,}Open in Delta $/);
+    expect(stripVTControlCharacters(row!)).toMatch(
+      /^ ● Delta · Acme · Syncing \(conversation only\) {2,}Open in Delta $/,
+    );
 
     // Narrow widths wrap cleanly without overflowing.
     for (const line of fullscreen.render(24)) {
@@ -162,7 +242,7 @@ describe("Delta Pi status bar and failure copy", () => {
       true,
     );
     expect(stripVTControlCharacters(regularHyperlink.render(width)[0]!)).toMatch(
-      /^ ● Delta · Acme · Syncing {2,}Open in Delta $/,
+      /^ ● Delta · Acme · Syncing \(conversation only\) {2,}Open in Delta $/,
     );
 
     // Regular mode without OSC 8 support shows the raw URL inline.
@@ -172,7 +252,9 @@ describe("Delta Pi status bar and failure copy", () => {
       plainTheme,
       false,
     );
-    expect(regularPlain.render(100).map(stripVTControlCharacters)).toEqual([` ● Delta · Acme · Syncing · ${url}`]);
+    expect(regularPlain.render(100).map(stripVTControlCharacters)).toEqual([
+      ` ● Delta · Acme · Syncing (conversation only) · ${url}`,
+    ]);
   });
 
   test("formats known failure codes without raw codes", () => {

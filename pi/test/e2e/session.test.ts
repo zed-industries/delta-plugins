@@ -13,9 +13,12 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { RecordingUpdate } from "../../core/runtime/cli.ts";
 import { startDelta } from "./delta.ts";
 import type { DeltaHandle, DeltaOrganization } from "./delta.ts";
 import { startPi } from "./pi.ts";
+
+const CONVERSATION_ONLY = "Syncing (conversation only)";
 
 describe("Pi + Delta E2E", () => {
   let delta: DeltaHandle;
@@ -54,7 +57,7 @@ describe("Pi + Delta E2E", () => {
       expect(delta.listThreads().some((thread) => thread.external_id === sessionId)).toBe(false);
 
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, `Members of ${organization.name}`]);
-      await pi.waitForWidget([`● Delta · ${organization.name} · Syncing`]);
+      await pi.waitForWidget([`● Delta · ${organization.name} · ${CONVERSATION_ONLY}`]);
       expect(pi.widgetPlacement()).toBe("aboveEditor");
 
       const matching = delta.listThreads().filter((thread) => thread.external_id === sessionId);
@@ -91,7 +94,7 @@ describe("Pi + Delta E2E", () => {
     try {
       const { sessionId } = await pi.client.getState();
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, "Just me"]);
-      await pi.waitForWidget(["● Delta · Private · Syncing"]);
+      await pi.waitForWidget([`● Delta · Private · ${CONVERSATION_ONLY}`]);
 
       const thread = delta.listThreads().find((entry) => entry.external_id === sessionId)!;
       expect(threadStatus(delta, thread.id, sessionId).upload?.organization_id).toBe(organization.id);
@@ -114,17 +117,25 @@ describe("Pi + Delta E2E", () => {
     try {
       const { sessionId } = await pi.client.getState();
       await pi.client.prompt(share);
-      await pi.waitForWidget(["● Delta · Organization · Syncing"]);
+      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
 
       await pi.client.prompt("/delta-pause");
       await pi.waitForWidget(["○ Delta · Organization · Paused"]);
       expect(pi.notices()).toContain("Delta · Syncing paused. Run /delta-resume when you want to continue.");
+      await pi.client.prompt("/delta-pause");
+      await pi.client.prompt("/delta-attach .");
+      await waitUntil(
+        () =>
+          pi.notices().includes("Delta · Syncing is already paused. Run /delta-resume to continue.") &&
+          pi.notices().includes("Delta · That path isn't in a Git repository."),
+        "feedback for a repeated pause and an invalid checkout path",
+      );
       await pi.client.promptAndWait("while paused");
       expect(transcript(delta, threadId)).toEqual([]);
 
       await pi.client.prompt("/delta-resume");
-      await pi.waitForWidget(["● Delta · Organization · Syncing"]);
+      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
       await waitUntil(() => transcript(delta, threadId).length >= 2, "paused messages in Delta");
       expect(transcript(delta, threadId)).toEqual(["while paused", "Echo: while paused"]);
     } finally {
@@ -158,7 +169,7 @@ describe("Pi + Delta E2E", () => {
       await waitUntil(() => !isProcessAlive(stalledPid), "in-flight delta process to be aborted on pause");
 
       await pi.client.prompt("/delta-resume");
-      await pi.waitForWidget(["● Delta · Organization · Syncing"]);
+      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
@@ -182,7 +193,7 @@ describe("Pi + Delta E2E", () => {
 
       await first.client.promptAndWait("hi");
       await first.client.prompt(share);
-      await first.waitForWidget(["● Delta · Organization · Syncing"]);
+      await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
     } finally {
       await first.stop();
     }
@@ -201,7 +212,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForWidget(["● Delta · Organization · Syncing"]);
+      await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
 
@@ -217,7 +228,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await third.waitForWidget(["○ Delta · Organization · Paused"]);
 
       await third.client.prompt("/delta-resume");
-      await third.waitForWidget(["● Delta · Organization · Syncing"]);
+      await third.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
       await third.client.promptAndWait("after restart");
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
       await waitUntil(() => transcript(delta, threadId).length === 4, "messages in the original thread");
@@ -254,7 +265,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env: delta.env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForWidget(["● Delta · Organization · Syncing"]);
+      await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
@@ -301,11 +312,14 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         }
 
         const expectedAudience = mode === "private" ? "Private" : "Organization";
-        await pi.waitForWidget([`● Delta · ${expectedAudience} · Syncing chat and files`]);
+        await pi.waitForWidget([`● Delta · ${expectedAudience} · Syncing`]);
         const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+        await waitUntil(
+          () => threadStatus(delta, threadId, sessionId).worktrees.items?.length === 1,
+          "automatic repository attachment",
+        );
         const status = threadStatus(delta, threadId, sessionId);
         expect(status.upload?.organization_id).toBe(organization.id);
-        expect(status.worktrees.items).toHaveLength(1);
 
         await waitUntil(() => transcript(delta, threadId).length === 2, "automatic recording in Delta");
         await expectPublication(delta, threadId, sessionId, mode);
@@ -351,7 +365,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       );
 
       await first.client.prompt(share);
-      await first.waitForWidget([`● Delta · Organization · Syncing · ${publishedUrl}`]);
+      await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
       const linkNotice = `Delta · Syncing to ${publishedUrl}`;
       await waitUntil(() => first.notices().includes(linkNotice), "initial link notice");
       expect(first.notices().filter((notice) => notice === linkNotice)).toHaveLength(1);
@@ -371,8 +385,186 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForWidget([`● Delta · Organization · Syncing · ${publishedUrl}`]);
+      await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
       expect(second.notices()).not.toContain(`Delta · Syncing to ${publishedUrl}`);
+    } finally {
+      await second.stop();
+    }
+  });
+
+  it("reconnects the watch and catches up on collaborator and agent messages without echoing them", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-watch-"));
+    tempDirs.push(dir);
+    const pidFile = join(dir, "watch.pid");
+    const wrapper = join(dir, "delta-wrapper.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$2:$3" = "thread:watch" ]; then
+  echo $$ > ${shellQuote(pidFile)}
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper } });
+    const syncing = `● Delta · Organization · ${CONVERSATION_ONLY}`;
+    const working = [`${syncing} · Turn running in Delta`];
+    try {
+      const { sessionId, sessionFile } = await pi.client.getState();
+      await pi.client.promptAndWait("Pi before sharing");
+      await pi.client.prompt(share);
+      await pi.waitForWidget([syncing]);
+      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+
+      let sequence = 1;
+      const appendFromCollaborator = (
+        update: RecordingUpdate | { sessionUpdate: "state_update"; state: "running" | "idle" },
+      ) => {
+        execFileSync(
+          delta.env.DELTA_CLI!,
+          [
+            "--json",
+            "thread",
+            "append",
+            threadId,
+            "--source",
+            "claude-code",
+            "--external-id",
+            "watch-e2e",
+            "--acknowledge",
+            "local",
+          ],
+          {
+            env: { ...process.env, ...delta.env },
+            input: `${JSON.stringify({ schemaVersion: 1, sequence: sequence++, turnSequence: 1, update })}\n`,
+          },
+        );
+      };
+
+      appendFromCollaborator({ sessionUpdate: "state_update", state: "running" });
+      await pi.waitForWidget(working);
+      appendFromCollaborator({
+        sessionUpdate: "user_message",
+        messageId: "before-disconnect",
+        content: [{ type: "text", text: "Before disconnect" }],
+      });
+      await waitUntil(() => readFileSync(sessionFile!, "utf8").includes("Before disconnect"), "remote message in Pi");
+
+      const before = Number(readFileSync(pidFile, "utf8"));
+      process.kill(before, "SIGTERM");
+      await pi.waitForWidget([`${syncing} · Activity reconnecting`]);
+      appendFromCollaborator({
+        sessionUpdate: "user_message",
+        messageId: "during-disconnect",
+        content: [{ type: "text", text: "During disconnect" }],
+      });
+      await pi.waitForWidget(working);
+      const after = Number(readFileSync(pidFile, "utf8"));
+      expect(after).not.toBe(before);
+
+      appendFromCollaborator({
+        sessionUpdate: "agent_message",
+        messageId: "agent-reply",
+        content: [{ type: "text", text: "Reply from the Delta agent" }],
+      });
+      appendFromCollaborator({ sessionUpdate: "state_update", state: "idle" });
+      await pi.waitForWidget([syncing]);
+      await waitUntil(
+        () => readFileSync(sessionFile!, "utf8").includes("Reply from the Delta agent"),
+        "completed Delta agent reply in Pi",
+      );
+
+      expect(await pi.client.getLastAssistantText()).toBe("Echo: Pi before sharing");
+      await pi.client.promptAndWait("read Delta context");
+      const answer = (await pi.client.getLastAssistantText())!;
+      expect(JSON.parse(answer)).toEqual([
+        expect.stringMatching(/^\[Delta\] .+ wrote:\n\nBefore disconnect$/),
+        expect.stringMatching(/^\[Delta\] .+ wrote:\n\nDuring disconnect$/),
+        expect.stringMatching(/^\[Delta\] (?:Delta agent|.+ \(agent\)) wrote:\n\nReply from the Delta agent$/),
+      ]);
+      await waitUntil(() => transcript(delta, threadId).includes(answer), "Pi's next reply in Delta");
+      expect(
+        transcript(delta, threadId).filter((text) => /(?:Before disconnect|Reply from the Delta agent)$/.test(text)),
+      ).toEqual(["Before disconnect", "Reply from the Delta agent"]);
+
+      await pi.client.prompt("/delta-pause");
+      await pi.waitForWidget(["○ Delta · Organization · Paused"]);
+      await waitUntil(() => !isProcessAlive(after), "the watch process to stop on pause");
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("delivers a comment and agent reply once in Pi's model context across a restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-comment-"));
+    tempDirs.push(dir);
+    const wrapper = join(dir, "delta-wrapper.sh");
+    const frames = [
+      {
+        type: "comment",
+        comment: {
+          id: "comment-1",
+          agent: false,
+          routed_to: null,
+          author: { name: "Ada" },
+          text: "Could this be simpler?",
+          target: { kind: "file", path: "note.txt", regions: [{ first_line: 1, last_line: 1, text: "Before" }] },
+        },
+      },
+      {
+        type: "comment",
+        comment: {
+          id: "comment-reply-1",
+          chain: "comment-1",
+          agent: true,
+          routed_to: null,
+          author: { name: "Ada" },
+          text: "I'll simplify it.",
+          target: null,
+        },
+      },
+      { type: "live" },
+      { type: "turn", state: "running" },
+    ].map((frame) => shellQuote(JSON.stringify(frame)));
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$2:$3" = "thread:watch" ]; then
+  printf '{"type":"ready","thread_id":"%s"}\\n' "$4"
+  printf '%s\\n' ${frames.join(" ")}
+  exec sleep 60
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const env = { ...delta.env, DELTA_CLI: wrapper };
+    const working = [`● Delta · Organization · ${CONVERSATION_ONLY} · Turn running in Delta`];
+    const first = await startPi({ dir, env });
+    let sessionFile: string;
+    try {
+      await first.client.promptAndWait("Before sharing");
+      sessionFile = (await first.client.getState()).sessionFile!;
+      await first.client.prompt(share);
+      await first.waitForWidget(working);
+      expect(await first.client.getLastAssistantText()).toBe("Echo: Before sharing");
+      expect(readFileSync(sessionFile, "utf8")).toContain("Could this be simpler?");
+      expect(readFileSync(sessionFile, "utf8")).toContain("I'll simplify it.");
+    } finally {
+      await first.stop();
+    }
+
+    const second = await startPi({ dir, env, sessionFile });
+    try {
+      await second.waitForWidget(working);
+      await second.client.promptAndWait("read Delta context");
+      expect(JSON.parse((await second.client.getLastAssistantText())!)).toEqual([
+        "[Delta] Ada commented on note.txt:\n\n> Before\n\nCould this be simpler?",
+        "[Delta] Ada (agent) replied to a comment:\n\nI'll simplify it.",
+      ]);
     } finally {
       await second.stop();
     }
@@ -409,7 +601,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     try {
       const { sessionId } = await pi.client.getState();
       await pi.client.prompt(share);
-      await pi.waitForWidget(["● Delta · Organization · Syncing"]);
+      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
 
       await pi.client.promptAndWait("run tool workflow");
@@ -464,7 +656,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env: delta.env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForWidget(["● Delta · Organization · Syncing"]);
+      await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
       await waitUntil(
         () => threadStatus(delta, threadId, sessionId).producer?.next_sequence === 13,
         "resumed Pi session to finish replaying and syncing interrupted batch",
@@ -505,8 +697,9 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       { mode: 0o755 },
     );
 
-    const pi = await startPi({ dir: repo, env: { ...delta.env, DELTA_CLI: wrapper } });
-    const syncing = ["● Delta · Organization · Syncing chat and files"];
+    const env = { ...delta.env, DELTA_CLI: wrapper };
+    const pi = await startPi({ dir: repo, env });
+    const syncing = ["● Delta · Organization · Syncing"];
     let sessionFile: string;
     let reference: string;
     let references: string[];
@@ -519,9 +712,11 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await pi.client.prompt(share);
       await pi.waitForWidget(syncing);
       threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
-      const items = threadStatus(delta, threadId, sessionId).worktrees.items;
-      expect(items).toHaveLength(1);
-      reference = items![0]!.reference;
+      await waitUntil(
+        () => threadStatus(delta, threadId, sessionId).worktrees.items?.length === 1,
+        "the current repository to attach automatically",
+      );
+      reference = threadStatus(delta, threadId, sessionId).worktrees.items![0]!.reference;
 
       await pi.client.prompt("/delta-attach");
       await waitUntil(
@@ -540,7 +735,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
       await pi.client.prompt("/delta-attach ../additional repo/subdir");
       await waitUntil(
-        () => pi.notices().some((notice) => notice.includes("This checkout is already syncing")),
+        () => pi.notices().some((notice) => notice.includes("This repository is already syncing")),
         "a subdirectory to resolve to the already synced checkout",
       );
 
@@ -578,15 +773,23 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         () => !isProcessAlive(activePid) && !isProcessAlive(secondPid),
         "Pi to release both checkout mounts on pause",
       );
+      await pi.client.prompt("/delta-attach .");
+      await waitUntil(
+        () => pi.notices().includes("Delta · Resume Delta syncing before attaching this repository."),
+        "feedback for attaching a valid checkout while paused",
+      );
       expect(readFileSync(join(repo, "note.txt"), "utf8")).toBe("a live uncommitted edit\n");
     } finally {
       await pi.stop();
     }
 
-    const resumed = await startPi({ dir: repo, env: delta.env, sessionFile });
+    rmSync(mountPid);
+    rmSync(additionalPid);
+    const resumed = await startPi({ dir: repo, env, sessionFile });
     try {
       await resumed.waitForWidget(["○ Delta · Organization · Paused"]);
       await resumed.client.prompt("/delta-resume");
+      await waitUntil(() => existsSync(mountPid) && existsSync(additionalPid), "both repository mounts to restart");
       await resumed.waitForWidget(syncing);
       expect(threadStatus(delta, threadId, sessionId).worktrees.items?.map((item) => item.reference)).toEqual(
         references,
@@ -612,7 +815,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     try {
       const { sessionId } = await pi.client.getState();
       await pi.client.prompt(share);
-      await pi.waitForWidget(["● Delta · Organization · Syncing · Checkout not syncing"]);
+      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · Repository not syncing`]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
       expect(pi.notices().some((notice) => notice.includes("names a different Delta organization"))).toBe(true);
       expect(threadStatus(delta, threadId, sessionId).worktrees.items).toEqual([]);

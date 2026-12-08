@@ -1,6 +1,17 @@
-import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { getCapabilities, hyperlink, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
+import {
+  Box,
+  getCapabilities,
+  hyperlink,
+  Markdown,
+  styleTextWithAnsi,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
+import { isRecord } from "../core/json.ts";
 import { threadUrlOf } from "../core/session.ts";
 import type { Failure, Notice, Publication, SessionState } from "../core/session.ts";
 
@@ -81,6 +92,21 @@ export function renderStatusBar(
       parts.push(theme.fg("muted", audience));
     }
     parts.push(status);
+    if (state.tag === "active" && state.thread.tag === "ready") {
+      const { watch } = state.thread;
+      if (watch.tag === "live") {
+        if (watch.count > 0) {
+          parts.push(theme.fg("muted", `${watch.count} in Delta`));
+        }
+        if (watch.running) {
+          parts.push(theme.fg("muted", "Turn running in Delta"));
+        }
+      } else if (watch.tag === "unavailable") {
+        parts.push(theme.fg("warning", "Activity unavailable"));
+      } else if (watch.tag === "backoff" || watch.attempt > 1) {
+        parts.push(theme.fg("muted", "Activity reconnecting"));
+      }
+    }
     if (url !== null) {
       parts.push(theme.fg("accent", hyperlink(url, url)));
     }
@@ -111,12 +137,14 @@ export function renderStatusBar(
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
       const syncing = (): string[] => {
         const checkouts = Object.values(state.checkouts);
-        const phase = (["blocked", "backoff", "opening", "mounted"] as const).find((tag) =>
+        const phase = (["blocked", "backoff", "opening"] as const).find((tag) =>
           checkouts.some((checkout) => checkout.tag === tag),
         );
-        const status = theme.fg("success", phase === "mounted" ? "Syncing chat and files" : "Syncing");
-        const checkoutStatus = CHECKOUT_STATUS[phase ?? "idle"];
-        const detail = checkoutStatus === null ? "" : `${sep}${theme.fg(checkoutStatus.color, checkoutStatus.text)}`;
+        const hasMountedRepository = checkouts.some((checkout) => checkout.tag === "mounted");
+        const status = theme.fg("success", hasMountedRepository ? "Syncing" : "Syncing (conversation only)");
+        const checkoutStatus = phase === undefined ? undefined : CHECKOUT_STATUS[phase];
+        const detail =
+          checkoutStatus === undefined ? "" : `${sep}${theme.fg(checkoutStatus.color, checkoutStatus.text)}`;
         return [line(theme.fg("success", "●"), audience, `${status}${detail}`)];
       };
 
@@ -153,26 +181,171 @@ export function renderStatusBar(
 }
 
 const CHECKOUT_STATUS = {
-  idle: null,
-  opening: { color: "muted", text: "Connecting checkout" },
-  mounted: null,
-  backoff: { color: "warning", text: "Checkout reconnecting" },
-  blocked: { color: "warning", text: "Checkout not syncing" },
+  opening: { color: "muted", text: "Connecting repository" },
+  backoff: { color: "warning", text: "Repository reconnecting" },
+  blocked: { color: "warning", text: "Repository not syncing" },
 } as const;
 
-export function formatNotice(notice: Notice, retry: RetryCommand): string {
+export const renderRemoteMessage: MessageRenderer = (message, { outputPad }, theme) => {
+  const box = new Box(outputPad, 0);
+  const display =
+    readRemoteDisplay(message.details) ??
+    (typeof message.content === "string" ? readRemoteDisplayFromText(message.content) : null);
+
+  if (display === null) {
+    if (typeof message.content !== "string") return undefined;
+    box.addChild(new Markdown(message.content, 0, 0, getMarkdownTheme()));
+    return box;
+  }
+
+  const author = styleTextWithAnsi(display.author, personColor(display.person), undefined, { bold: true });
+  box.addChild(singleLine(`${author} ${theme.fg("dim", display.action)}`));
+  if (display.quote !== null) {
+    for (const line of display.quote.split("\n")) {
+      box.addChild(singleLine(theme.fg("dim", `│ ${line}`)));
+    }
+  }
+  box.addChild(new Markdown(display.text, 0, 0, getMarkdownTheme()));
+  return box;
+};
+
+type RemoteDisplay = { author: string; person: string; action: string; quote: string | null; text: string };
+
+function readRemoteDisplay(details: unknown): RemoteDisplay | null {
+  if (!isRecord(details) || !isRecord(details.display)) return null;
+
+  const { author, person, action, quote, text } = details.display;
+  if (
+    typeof author !== "string" ||
+    typeof person !== "string" ||
+    typeof action !== "string" ||
+    (quote !== null && typeof quote !== "string") ||
+    typeof text !== "string"
+  ) {
+    return null;
+  }
+  return { author, person, action, quote, text };
+}
+
+// Entries saved before the renderer only have the model-facing text.
+function readRemoteDisplayFromText(content: string): RemoteDisplay | null {
+  const heading = /^\[Delta\] ([^\n]+?) (wrote|commented)(?: on ([^\n]+))?:\n\n(.*)$/s.exec(content);
+  if (heading === null) return null;
+
+  const [, author, verb, path, body] = heading;
+  const quoted = verb === "commented" ? /^((?:> [^\n]*\n)+)\n(.*)$/s.exec(body!) : null;
+  return {
+    author: author!,
+    person: `name:${author!}`,
+    action: verb === "wrote" ? "(person)" : path ? `commented on ${path}` : quoted ? "commented on" : "commented",
+    quote: quoted
+      ? quoted[1]!
+          .slice(0, -1)
+          .split("\n")
+          .map((line) => line.slice(2))
+          .join("\n")
+      : null,
+    text: quoted ? quoted[2]! : body!,
+  };
+}
+
+function singleLine(text: string): Component {
+  return {
+    render: (width) => [truncateToWidth(text, width)],
+    invalidate() {},
+  };
+}
+
+// Use the same terminal palette and author hash as main.
+function personColor(key: string): string {
+  const colors = [35, 36, 34, 95, 96, 94] as const;
+  let hash = 0;
+  for (const char of key) {
+    hash = (hash * 31 + char.codePointAt(0)!) >>> 0;
+  }
+  return `\x1b[${colors[hash % colors.length]!}m`;
+}
+
+export function notifyNotice(notice: Notice, ctx: ExtensionContext): void {
+  notify(formatNotice(notice), NOTICE_LEVEL[notice.tag], ctx);
+}
+
+const NOTICE_LEVEL = {
+  thread_create_failed: "error",
+  record_messages_failed: "error",
+  checkout_failed: "warning",
+  session_unshared: "info",
+  resume_no_destination: "error",
+  already_syncing: "info",
+  share_destination_set: "warning",
+  pause_unshared: "info",
+  already_paused: "info",
+  sync_paused: "info",
+  attach_unshared: "info",
+  attach_paused: "info",
+  attach_connecting: "info",
+  checkout_already_mounted: "info",
+  checkout_already_opening: "info",
+  link_no_destination: "info",
+  link_pending: "info",
+  thread_url_ready: "info",
+} as const;
+
+export function formatNotice(notice: Notice): string {
   switch (notice.tag) {
     case "thread_create_failed":
-      return `Couldn't share this session. ${formatFailure(notice.error, retry)}`;
+      return `Couldn't share this session. ${formatFailure(notice.error, notice.retry === "share" ? "/delta-share" : "/delta-resume")}`;
 
     case "record_messages_failed":
-      return `Sync stopped. ${formatFailure(notice.error, retry)}`;
+      return `Sync stopped. ${formatFailure(notice.error, "/delta-resume")}`;
 
     case "thread_url_ready":
       return `Syncing to ${notice.url}`;
 
     case "checkout_failed":
-      return `Checkout isn't syncing (${notice.directory}). ${formatFailure(notice.error, "/delta-attach")} Chat sync is unaffected.`;
+      return `Repository isn't syncing (${notice.directory}). ${formatFailure(notice.error, "/delta-attach")} Chat sync is unaffected.`;
+
+    case "session_unshared":
+      return "This session isn't syncing to Delta yet. Run /delta-share to start.";
+
+    case "resume_no_destination":
+    case "link_no_destination":
+      return "No destination is set for this session. Run /delta-share to choose one.";
+
+    case "already_syncing":
+      return "This session is already syncing to Delta.";
+
+    case "share_destination_set":
+      return "This session's organization and visibility are already set.";
+
+    case "pause_unshared":
+      return "This session isn't syncing to Delta.";
+
+    case "already_paused":
+      return notice.retry === "resume"
+        ? "Syncing is already paused. Run /delta-resume to continue."
+        : "Syncing is already paused. Run /delta-share to choose a destination.";
+
+    case "sync_paused":
+      return "Syncing paused. Run /delta-resume when you want to continue.";
+
+    case "attach_unshared":
+      return "Run /delta-share before attaching this repository.";
+
+    case "attach_paused":
+      return "Resume Delta syncing before attaching this repository.";
+
+    case "attach_connecting":
+      return "Wait for Delta to connect before attaching this repository.";
+
+    case "checkout_already_mounted":
+      return "This repository is already syncing to Delta.";
+
+    case "checkout_already_opening":
+      return "Delta is already connecting this repository.";
+
+    case "link_pending":
+      return "The link isn't ready yet. It will appear once Delta finishes uploading this session.";
   }
 }
 
