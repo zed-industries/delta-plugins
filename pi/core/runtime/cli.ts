@@ -74,17 +74,6 @@ export class DeltaCli {
     return { ok: true, value: id };
   }
 
-  async getThreadUrl(
-    thread: ThreadId,
-    producer: ProducerId,
-    signal: AbortSignal,
-  ): Promise<Result<string | null, CommandError>> {
-    const status = await this.#threadStatus(thread, producer, signal);
-    if (!status.ok) return status;
-
-    return { ok: true, value: isNonEmptyString(status.value.url) ? status.value.url : null };
-  }
-
   async checkoutThread(
     thread: ThreadId,
     producer: ProducerId,
@@ -600,6 +589,29 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       return value.state === "idle" || value.state === "running"
         ? { tag: "turn", running: value.state === "running" }
         : null;
+
+    case "url":
+      return value.url === null || isNonEmptyString(value.url) ? { tag: "url", url: value.url } : null;
+
+    case "upload": {
+      const { upload } = value;
+      if (upload === null) return { tag: "upload", upload: null };
+      if (!isRecord(upload)) return null;
+
+      switch (upload.state) {
+        case "queued":
+        case "uploading":
+        case "uploaded":
+          return { tag: "upload", upload: { tag: upload.state } };
+        case "failed":
+          return {
+            tag: "upload",
+            upload: { tag: "failed", error: isRecord(upload.error) ? parseErrorEnvelope(upload.error) : null },
+          };
+        default:
+          return null;
+      }
+    }
 
     case "item": {
       const { item } = value;

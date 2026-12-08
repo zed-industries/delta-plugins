@@ -11,7 +11,7 @@ export type PiHandle = {
   widget(key?: string): string[] | undefined;
   widgetPlacement(key?: string): "aboveEditor" | "belowEditor" | undefined;
   notices(): string[];
-  waitForWidget(expected: readonly string[] | undefined, timeoutMs?: number): Promise<void>;
+  waitForWidget(expected: readonly (string | RegExp)[] | undefined, timeoutMs?: number): Promise<void>;
   stop(): Promise<void>;
 };
 
@@ -79,7 +79,7 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
       while (!linesEqual(widgets.get("delta")?.lines, expected)) {
         if (Date.now() >= deadline) {
           throw new Error(
-            `Timed out waiting for widget ${JSON.stringify(expected)} (got ${JSON.stringify(widgets.get("delta")?.lines)}, notices: ${JSON.stringify(notices)}, stderr: ${client.getStderr()})`,
+            `Timed out waiting for widget ${JSON.stringify(expected?.map(String))} (got ${JSON.stringify(widgets.get("delta")?.lines)}, notices: ${JSON.stringify(notices)}, stderr: ${client.getStderr()})`,
           );
         }
 
@@ -152,7 +152,13 @@ function asExtensionUiRequest(event: unknown): RpcExtensionUIRequest | null {
   return event as RpcExtensionUIRequest;
 }
 
-function linesEqual(actual: readonly string[] | undefined, expected: readonly string[] | undefined): boolean {
+function linesEqual(
+  actual: readonly string[] | undefined,
+  expected: readonly (string | RegExp)[] | undefined,
+): boolean {
   if (actual === undefined || expected === undefined) return actual === expected;
-  return actual.length === expected.length && actual.every((line, index) => line === expected[index]);
+  return (
+    actual.length === expected.length &&
+    expected.every((line, index) => (typeof line === "string" ? line === actual[index] : line.test(actual[index]!)))
+  );
 }

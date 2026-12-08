@@ -28,21 +28,26 @@ export type SessionState =
 export type ThreadState =
   | { tag: "creating"; opId: OpId; attempt: number; binding: ThreadBinding; lastError: Failure | null }
   | { tag: "backoff"; opId: OpId; attempt: number; binding: ThreadBinding; error: Failure }
-  | { tag: "ready"; threadId: ThreadId; recording: RecordingState; link: LinkState; watch: WatchState };
+  | {
+      tag: "ready";
+      threadId: ThreadId;
+      recording: RecordingState;
+      url: string | null;
+      watch: WatchState;
+      upload: UploadState;
+    };
 
 type ThreadBinding =
   { tag: "pending"; threadId: ThreadId | null } | { tag: "accepted"; threadId: ThreadId; url: string | null };
 
-type LinkState =
-  | { tag: "ready"; url: string }
-  | { tag: "fetching"; opId: OpId; attempt: number }
-  | { tag: "backoff"; opId: OpId; attempt: number }
-  | { tag: "stopped" };
+type UploadState = { tag: "queued" | "uploading" | "uploaded" } | { tag: "failed"; error: Failure | null } | null;
 
 export type WatchUpdate =
   | { tag: "live" }
   | { tag: "presence"; count: number }
   | { tag: "turn"; running: boolean }
+  | { tag: "url"; url: string | null }
+  | { tag: "upload"; upload: UploadState }
   | { tag: "remote_message"; message: RemoteMessage };
 
 export type RemoteMessage = {
@@ -101,8 +106,6 @@ export type SessionEvent =
   | { tag: "check_messages" }
   | { tag: "record_messages_result"; opId: OpId; cursor: RecordingCursor; result: Result<void, CommandError> }
   | { tag: "retry_record_messages"; opId: OpId }
-  | { tag: "fetch_thread_url_result"; opId: OpId; result: Result<string | null, CommandError> }
-  | { tag: "retry_fetch_thread_url"; opId: OpId }
   | { tag: "thread_watch_update"; opId: OpId; update: WatchUpdate }
   | { tag: "thread_watch_ended"; opId: OpId; error: CommandError }
   | { tag: "retry_thread_watch"; opId: OpId }
@@ -116,7 +119,6 @@ export type SessionEvent =
 export type Effect =
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; publication: Publication; binding: ThreadBinding }
   | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
-  | { tag: "fetch_thread_url"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
   | { tag: "watch_thread"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
   | { tag: "deliver_remote_message"; message: RemoteMessage }
   | {
@@ -285,7 +287,7 @@ export class Session {
                 break;
 
               case "ready": {
-                const { recording, link } = thread;
+                const { recording } = thread;
                 switch (recording.tag) {
                   case "recording":
                   case "idle":
@@ -296,7 +298,6 @@ export class Session {
                     if (recording.tag === "backoff") {
                       effects.push({ tag: "cancel", opId: recording.opId });
                     }
-                    cancelLink(link, effects);
                     cancelWatch(thread.watch, effects);
                     cancelCheckouts(this.#state.checkouts, effects);
                     this.#ensureThread(this.#state, bindingOf(thread), effects);
@@ -427,42 +428,6 @@ export class Session {
         break;
       }
 
-      case "fetch_thread_url_result": {
-        // TODO: Surface background upload failures from thread status/watch (upload.state === "failed") instead of waiting forever for a URL.
-        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
-
-        const { link } = this.#state.thread;
-        if (link.tag !== "fetching" || link.opId !== event.opId) break;
-
-        if (event.result.ok && event.result.value !== null) {
-          this.#state.thread.link = { tag: "ready", url: event.result.value };
-          notices.push({ tag: "thread_url_ready", url: event.result.value });
-        } else if (event.result.ok || event.result.error.retryable) {
-          const opId = this.#allocOp();
-          this.#state.thread.link = { tag: "backoff", opId, attempt: link.attempt };
-
-          effects.push({
-            tag: "schedule_timer",
-            opId,
-            at: this.#clock.now() + backoffDelayMs(link.attempt),
-            event: { tag: "retry_fetch_thread_url", opId },
-          });
-        } else {
-          this.#state.thread.link = { tag: "stopped" };
-        }
-        break;
-      }
-
-      case "retry_fetch_thread_url": {
-        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
-
-        const { link } = this.#state.thread;
-        if (link.tag === "backoff" && link.opId === event.opId) {
-          this.#startLinkFetch(link.attempt + 1, effects);
-        }
-        break;
-      }
-
       case "thread_watch_update": {
         if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
 
@@ -490,6 +455,19 @@ export class Session {
             }
             break;
 
+          case "url":
+            if (thread.url !== update.url) {
+              thread.url = update.url;
+              if (update.url !== null) {
+                notices.push({ tag: "thread_url_ready", url: update.url });
+              }
+            }
+            break;
+
+          case "upload":
+            thread.upload = update.upload;
+            break;
+
           case "remote_message":
             effects.push({ tag: "deliver_remote_message", message: update.message });
             break;
@@ -504,6 +482,7 @@ export class Session {
         const { watch } = thread;
         if ((watch.tag !== "connecting" && watch.tag !== "live") || watch.opId !== event.opId) break;
 
+        thread.upload = null;
         if (!event.error.retryable) {
           thread.watch = { tag: "unavailable" };
           break;
@@ -621,11 +600,10 @@ export class Session {
         }
 
         if (this.#state.thread.tag === "ready") {
-          const { recording, link } = this.#state.thread;
+          const { recording } = this.#state.thread;
           if (recording.tag === "recording" || recording.tag === "backoff") {
             effects.push({ tag: "cancel", opId: recording.opId });
           }
-          cancelLink(link, effects);
           cancelWatch(this.#state.thread.watch, effects);
         }
 
@@ -665,12 +643,6 @@ export class Session {
                 this.#startRecordingPass(1, null, effects);
               }
 
-              if (thread.link.tag === "backoff") {
-                effects.push({ tag: "cancel", opId: thread.link.opId });
-                this.#startLinkFetch(1, effects);
-              } else if (thread.link.tag === "stopped") {
-                this.#startLinkFetch(1, effects);
-              }
               if (thread.watch.tag === "backoff" || thread.watch.tag === "unavailable") {
                 cancelWatch(thread.watch, effects);
                 this.#startWatch(1, effects);
@@ -708,17 +680,15 @@ export class Session {
         tag: "ready",
         threadId: id,
         recording: { tag: "idle" },
-        link: url === null ? { tag: "stopped" } : { tag: "ready", url },
+        url,
         watch: { tag: "unavailable" },
+        upload: null,
       },
       cursor,
       checkouts: idleCheckouts(checkouts),
     };
 
     this.#startRecordingPass(1, null, effects);
-    if (url === null) {
-      this.#startLinkFetch(1, effects);
-    }
     this.#startWatch(1, effects);
     for (const [directory, { reference }] of Object.entries(checkouts)) {
       this.#startCheckout({ directory, reference }, 1, effects);
@@ -813,20 +783,6 @@ export class Session {
     }
   }
 
-  // TODO: Replace thread status polling with push updates once delta thread watch delivers the URL.
-  #startLinkFetch(attempt: number, effects: Effect[]): void {
-    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
-
-    const opId = this.#allocOp();
-    this.#state.thread.link = { tag: "fetching", opId, attempt };
-    effects.push({
-      tag: "fetch_thread_url",
-      opId,
-      threadId: this.#state.thread.threadId,
-      producerId: this.#state.producerId,
-    });
-  }
-
   #startWatch(attempt: number, effects: Effect[]): void {
     if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
@@ -856,7 +812,7 @@ export function threadUrlOf(state: Readonly<SessionState>): string | null {
     case "active": {
       const { thread } = state;
       if (thread.tag === "ready") {
-        return thread.link.tag === "ready" ? thread.link.url : null;
+        return thread.url;
       }
       return thread.binding.tag === "accepted" ? thread.binding.url : null;
     }
@@ -872,12 +828,6 @@ function backoffDelayMs(attempt: number): number {
 
 function toFailure({ code, reason }: Failure): Failure {
   return { code, reason };
-}
-
-function cancelLink(link: LinkState, effects: Effect[]): void {
-  if (link.tag === "fetching" || link.tag === "backoff") {
-    effects.push({ tag: "cancel", opId: link.opId });
-  }
 }
 
 function cancelWatch(watch: WatchState, effects: Effect[]): void {
@@ -901,9 +851,7 @@ function idleCheckouts(checkouts: Readonly<Record<string, CheckoutBinding>>): Re
 }
 
 function bindingOf(thread: ThreadState): ThreadBinding {
-  return thread.tag === "ready"
-    ? { tag: "accepted", threadId: thread.threadId, url: thread.link.tag === "ready" ? thread.link.url : null }
-    : thread.binding;
+  return thread.tag === "ready" ? { tag: "accepted", threadId: thread.threadId, url: thread.url } : thread.binding;
 }
 
 function parseSessionState(value: unknown): Result<SessionState, string> {
@@ -1043,17 +991,15 @@ function parseThreadState(value: unknown): Result<ThreadState, string> {
       const id = value.threadId ?? value.id;
       if (!isNonEmptyString(id)) return err("invalid ready.threadId");
 
-      const link: LinkState =
-        isRecord(value.link) && value.link.tag === "ready" && isNonEmptyString(value.link.url)
-          ? { tag: "ready", url: value.link.url }
-          : { tag: "stopped" };
+      const url = value.url ?? (isRecord(value.link) && value.link.tag === "ready" ? value.link.url : null);
 
       return ok({
         tag: "ready",
         threadId: threadId(id),
         recording: { tag: "idle" },
-        link,
+        url: isNonEmptyString(url) ? url : null,
         watch: { tag: "unavailable" },
+        upload: null,
       });
     }
 

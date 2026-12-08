@@ -72,6 +72,9 @@ describe("DeltaCli.watchThread", () => {
         };
         const frames = [
           { type: "ready", thread_id: THREAD },
+          { type: "url", url: null },
+          { type: "upload", upload: { state: "failed", error: { code: "failed", message: "Upload was refused" } } },
+          { type: "upload", upload: { state: "future-state" } },
           { type: "item", item: { ...reply, open: true, content: { text: "Hello to" } } },
           { type: "item.append", id: reply.id, text: " you too" },
           { type: "item", item: { ...message, kind: "agent_thought" } },
@@ -96,6 +99,11 @@ describe("DeltaCli.watchThread", () => {
       (update) => updates.push(update),
     );
     expect(updates).toEqual([
+      { tag: "url", url: null },
+      {
+        tag: "upload",
+        upload: { tag: "failed", error: { code: "failed", reason: "Upload was refused", retryable: false } },
+      },
       {
         tag: "remote_message",
         message: { tag: "message", id: "m", author: { name: null, userId: null }, agent: false, text: "Hello" },

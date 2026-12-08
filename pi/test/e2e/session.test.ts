@@ -57,7 +57,10 @@ describe("Pi + Delta E2E", () => {
       expect(delta.listThreads().some((thread) => thread.external_id === sessionId)).toBe(false);
 
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, `Members of ${organization.name}`]);
-      await pi.waitForWidget([`● Delta · ${organization.name} · ${CONVERSATION_ONLY}`]);
+      const syncing = `● Delta · ${organization.name} · ${CONVERSATION_ONLY}`;
+      await pi.waitForWidget([
+        process.env.DELTA_REMOTE_URL === undefined ? `${syncing} · Publishing` : withUploadProgress(syncing),
+      ]);
       expect(pi.widgetPlacement()).toBe("aboveEditor");
 
       const matching = delta.listThreads().filter((thread) => thread.external_id === sessionId);
@@ -94,7 +97,7 @@ describe("Pi + Delta E2E", () => {
     try {
       const { sessionId } = await pi.client.getState();
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, "Just me"]);
-      await pi.waitForWidget([`● Delta · Private · ${CONVERSATION_ONLY}`]);
+      await pi.waitForWidget([withUploadProgress(`● Delta · Private · ${CONVERSATION_ONLY}`)]);
 
       const thread = delta.listThreads().find((entry) => entry.external_id === sessionId)!;
       expect(threadStatus(delta, thread.id, sessionId).upload?.organization_id).toBe(organization.id);
@@ -117,7 +120,7 @@ describe("Pi + Delta E2E", () => {
     try {
       const { sessionId } = await pi.client.getState();
       await pi.client.prompt(share);
-      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
 
       await pi.client.prompt("/delta-pause");
@@ -135,7 +138,7 @@ describe("Pi + Delta E2E", () => {
       expect(transcript(delta, threadId)).toEqual([]);
 
       await pi.client.prompt("/delta-resume");
-      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
       await waitUntil(() => transcript(delta, threadId).length >= 2, "paused messages in Delta");
       expect(transcript(delta, threadId)).toEqual(["while paused", "Echo: while paused"]);
     } finally {
@@ -169,7 +172,7 @@ describe("Pi + Delta E2E", () => {
       await waitUntil(() => !isProcessAlive(stalledPid), "in-flight delta process to be aborted on pause");
 
       await pi.client.prompt("/delta-resume");
-      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
@@ -193,7 +196,7 @@ describe("Pi + Delta E2E", () => {
 
       await first.client.promptAndWait("hi");
       await first.client.prompt(share);
-      await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await first.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
     } finally {
       await first.stop();
     }
@@ -212,7 +215,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await second.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
 
@@ -228,7 +231,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await third.waitForWidget(["○ Delta · Organization · Paused"]);
 
       await third.client.prompt("/delta-resume");
-      await third.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await third.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
       await third.client.promptAndWait("after restart");
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
       await waitUntil(() => transcript(delta, threadId).length === 4, "messages in the original thread");
@@ -265,7 +268,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env: delta.env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await second.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
 
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
@@ -312,7 +315,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         }
 
         const expectedAudience = mode === "private" ? "Private" : "Organization";
-        await pi.waitForWidget([`● Delta · ${expectedAudience} · Syncing`]);
+        await pi.waitForWidget([withUploadProgress(`● Delta · ${expectedAudience} · Syncing`)]);
         const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
         await waitUntil(
           () => threadStatus(delta, threadId, sessionId).worktrees.items?.length === 1,
@@ -329,25 +332,35 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     },
   );
 
-  it("announces the thread link once, exposes it via /delta-link, and preserves it across restarts", async () => {
+  it("shows upload progress and announces the watched link once across restarts without thread status", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);
 
     const publishedUrl = "https://delta.dev/join/thread_e2e_link";
-    const statusUrlWrapper = join(dir, "delta-with-url");
+    const publish = join(dir, "publish");
+    const statusCalled = join(dir, "status-called");
+    const wrapper = join(dir, "delta-watch-publication");
+    const published = shellQuote(JSON.stringify({ type: "url", url: publishedUrl }));
     writeFileSync(
-      statusUrlWrapper,
+      wrapper,
       `#!/bin/sh
-if [ "$2" = "thread" ] && [ "$3" = "status" ]; then
-  out=$(${shellQuote(delta.env.DELTA_CLI!)} "$@") || exit $?
-  node -e 'const d = JSON.parse(process.argv[1]); d.url = process.argv[2]; console.log(JSON.stringify(d));' "$out" ${shellQuote(publishedUrl)}
-  exit 0
-fi
+case "$2:$3" in
+  thread:status) touch ${shellQuote(statusCalled)}; exit 1 ;;
+  thread:watch)
+    printf '{"type":"ready","thread_id":"%s"}\\n' "$4"
+    printf '%s\\n' '{"type":"live"}'
+    if [ ! -f ${shellQuote(publish)} ]; then
+      printf '%s\\n' '{"type":"url","url":null}' '{"type":"upload","upload":{"state":"queued","error":null}}'
+      while [ ! -f ${shellQuote(publish)} ]; do sleep 0.05; done
+    fi
+    printf '%s\\n' ${published}
+    exec sleep 60 ;;
+esac
 exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 `,
       { mode: 0o755 },
     );
-    const env = { ...delta.env, DELTA_CLI: statusUrlWrapper };
+    const env = { ...delta.env, DELTA_CLI: wrapper };
 
     const first = await startPi({ dir, env });
     let sessionId: string;
@@ -365,6 +378,12 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       );
 
       await first.client.prompt(share);
+      await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · Publishing`]);
+      await first.client.promptAndWait("before publication");
+      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await waitUntil(() => transcript(delta, threadId).length === 4, "chat to record while publication is queued");
+
+      writeFileSync(publish, "");
       await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
       const linkNotice = `Delta · Syncing to ${publishedUrl}`;
       await waitUntil(() => first.notices().includes(linkNotice), "initial link notice");
@@ -387,6 +406,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       expect((await second.client.getState()).sessionId).toBe(sessionId);
       await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
       expect(second.notices()).not.toContain(`Delta · Syncing to ${publishedUrl}`);
+      expect(existsSync(statusCalled)).toBe(false);
     } finally {
       await second.stop();
     }
@@ -410,12 +430,12 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
     const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper } });
     const syncing = `● Delta · Organization · ${CONVERSATION_ONLY}`;
-    const working = [`${syncing} · Turn running in Delta`];
+    const working = [withUploadProgress(syncing, " · Turn running in Delta")];
     try {
       const { sessionId, sessionFile } = await pi.client.getState();
       await pi.client.promptAndWait("Pi before sharing");
       await pi.client.prompt(share);
-      await pi.waitForWidget([syncing]);
+      await pi.waitForWidget([withUploadProgress(syncing)]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
 
       let sequence = 1;
@@ -454,7 +474,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
       const before = Number(readFileSync(pidFile, "utf8"));
       process.kill(before, "SIGTERM");
-      await pi.waitForWidget([`${syncing} · Activity reconnecting`]);
+      await pi.waitForWidget([withUploadProgress(syncing, " · Activity reconnecting")]);
       appendFromCollaborator({
         sessionUpdate: "user_message",
         messageId: "during-disconnect",
@@ -470,7 +490,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         content: [{ type: "text", text: "Reply from the Delta agent" }],
       });
       appendFromCollaborator({ sessionUpdate: "state_update", state: "idle" });
-      await pi.waitForWidget([syncing]);
+      await pi.waitForWidget([withUploadProgress(syncing)]);
       await waitUntil(
         () => readFileSync(sessionFile!, "utf8").includes("Reply from the Delta agent"),
         "completed Delta agent reply in Pi",
@@ -601,7 +621,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     try {
       const { sessionId } = await pi.client.getState();
       await pi.client.prompt(share);
-      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
 
       await pi.client.promptAndWait("run tool workflow");
@@ -656,7 +676,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const second = await startPi({ dir, env: delta.env, sessionFile });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY}`]);
+      await second.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
       await waitUntil(
         () => threadStatus(delta, threadId, sessionId).producer?.next_sequence === 13,
         "resumed Pi session to finish replaying and syncing interrupted batch",
@@ -699,7 +719,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
     const env = { ...delta.env, DELTA_CLI: wrapper };
     const pi = await startPi({ dir: repo, env });
-    const syncing = ["● Delta · Organization · Syncing"];
+    const syncing = [withUploadProgress("● Delta · Organization · Syncing")];
     let sessionFile: string;
     let reference: string;
     let references: string[];
@@ -815,7 +835,9 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     try {
       const { sessionId } = await pi.client.getState();
       await pi.client.prompt(share);
-      await pi.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · Repository not syncing`]);
+      await pi.waitForWidget([
+        withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY} · Repository not syncing`),
+      ]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
       expect(pi.notices().some((notice) => notice.includes("names a different Delta organization"))).toBe(true);
       expect(threadStatus(delta, threadId, sessionId).worktrees.items).toEqual([]);
@@ -958,6 +980,11 @@ function isProcessAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+function withUploadProgress(status: string, activity = ""): RegExp {
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escape(status)}(?: · Publishing)?${escape(activity)}(?: · https?://\\S+)?$`);
 }
 
 async function waitUntil(predicate: () => boolean, description: string, timeoutMs = 10_000): Promise<void> {

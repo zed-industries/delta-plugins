@@ -13,7 +13,7 @@ import {
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { isRecord } from "../core/json.ts";
 import { threadUrlOf } from "../core/session.ts";
-import type { Failure, Notice, Publication, SessionState } from "../core/session.ts";
+import type { Failure, Notice, Publication, SessionState, ThreadState } from "../core/session.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;
 export type RetryCommand = "/delta-share" | "/delta-resume" | "/delta-setup" | "/delta-attach";
@@ -135,7 +135,7 @@ export function renderStatusBar(
     case "active": {
       const audience = audienceLabel(state.publication);
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
-      const syncing = (): string[] => {
+      const syncing = ({ upload, url }: Extract<ThreadState, { tag: "ready" }>): string[] => {
         const checkouts = Object.values(state.checkouts);
         const phase = (["blocked", "backoff", "opening"] as const).find((tag) =>
           checkouts.some((checkout) => checkout.tag === tag),
@@ -145,7 +145,17 @@ export function renderStatusBar(
         const checkoutStatus = phase === undefined ? undefined : CHECKOUT_STATUS[phase];
         const detail =
           checkoutStatus === undefined ? "" : `${sep}${theme.fg(checkoutStatus.color, checkoutStatus.text)}`;
-        return [line(theme.fg("success", "●"), audience, `${status}${detail}`)];
+        let publicationStatus = "";
+        if (upload?.tag === "failed") {
+          publicationStatus = `${sep}${theme.fg("warning", "Upload failed")}`;
+        } else if (url === null && (upload?.tag === "queued" || upload?.tag === "uploading")) {
+          publicationStatus = `${sep}${theme.fg("muted", "Publishing")}`;
+        }
+        const lines = [line(theme.fg("success", "●"), audience, `${status}${detail}${publicationStatus}`)];
+        if (upload?.tag === "failed" && upload.error !== null) {
+          lines.push(theme.fg("muted", upload.error.reason));
+        }
+        return lines;
       };
 
       switch (state.thread.tag) {
@@ -160,10 +170,12 @@ export function renderStatusBar(
 
           switch (recording.tag) {
             case "idle":
-              return syncing();
+              return syncing(state.thread);
 
             case "recording":
-              return recording.lastError === null ? syncing() : pending(transientStatus(recording.lastError));
+              return recording.lastError === null
+                ? syncing(state.thread)
+                : pending(transientStatus(recording.lastError));
 
             case "backoff":
               return pending(transientStatus(recording.error));

@@ -178,8 +178,9 @@ describe("Delta Pi status bar and failure copy", () => {
           tag: "ready",
           threadId: threadId("t1"),
           recording: { tag: "idle" },
-          link: { tag: "stopped" },
+          url: null,
           watch: { tag: "live", count: 0, running: false, opId: opId(1) },
+          upload: null,
         },
         cursor: { entryId: null, sequence: 1 },
         checkouts: {
@@ -190,6 +191,45 @@ describe("Delta Pi status bar and failure copy", () => {
       plainTheme,
     );
     expect(lines).toEqual(["● Delta · Acme · Syncing · Repository not syncing"]);
+  });
+
+  test("uses the watched URL without hiding it when uploads fail", () => {
+    const session = new Session({ now: () => 0 });
+    const [create] = session.step({ tag: "share", producerId: producerId("p1"), publication: orgPub }).effects;
+    if (create?.tag !== "create_thread") throw new Error("expected create_thread");
+    const { effects } = session.step({
+      tag: "create_thread_result",
+      opId: create.opId,
+      result: { ok: true, value: threadId("t1") },
+    });
+    const watch = effects.find((effect) => effect.tag === "watch_thread");
+    if (!watch) throw new Error("expected watch");
+
+    const url = "https://delta.dev/join/thread_abc";
+    const render = () => renderStatusBar(session.state, plainTheme);
+    const syncing = "● Delta · Acme · Syncing (conversation only)";
+    expect(session.url).toBeNull();
+
+    for (const tag of ["queued", "uploading"] as const) {
+      session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "upload", upload: { tag } } });
+      expect(render()).toEqual([`${syncing} · Publishing`]);
+    }
+
+    const urlEvent = { tag: "thread_watch_update", opId: watch.opId, update: { tag: "url", url } } as const;
+    expect(session.step(urlEvent).notices).toEqual([{ tag: "thread_url_ready", url }]);
+    expect(session.step(urlEvent).notices).toEqual([]);
+    expect(session.threadLink()).toEqual({ ok: true, value: url });
+    expect(render()).toEqual([syncing]);
+
+    session.step({
+      tag: "thread_watch_update",
+      opId: watch.opId,
+      update: { tag: "upload", upload: { tag: "failed", error: { code: null, reason: "Upload was refused" } } },
+    });
+    expect(render()).toEqual([`${syncing} · Upload failed`, "Upload was refused"]);
+    expect(session.threadLink()).toEqual({ ok: true, value: url });
+    session.step({ ...urlEvent, update: { tag: "url", url: null } });
+    expect(session.url).toBeNull();
   });
 
   test("renders right-aligned OSC 8 Open in Delta link in fullscreen and inline URL in regular non-hyperlink terminals", () => {
@@ -203,13 +243,13 @@ describe("Delta Pi status bar and failure copy", () => {
       opId: create.opId,
       result: { ok: true, value: threadId("t1") },
     });
-    const fetchLink = created.effects.find((effect) => effect.tag === "fetch_thread_url");
-    if (fetchLink?.tag !== "fetch_thread_url") throw new Error("expected fetch_thread_url");
+    const watch = created.effects.find((effect) => effect.tag === "watch_thread");
+    if (!watch) throw new Error("expected watch_thread");
 
     const ready = session.step({
-      tag: "fetch_thread_url_result",
-      opId: fetchLink.opId,
-      result: { ok: true, value: url },
+      tag: "thread_watch_update",
+      opId: watch.opId,
+      update: { tag: "url", url },
     });
     expect(formatNotice(ready.notices[0]!)).toBe(`Syncing to ${url}`);
 

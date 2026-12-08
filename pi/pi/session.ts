@@ -74,32 +74,7 @@ export class DeltaPiSession {
     if (this.#closed) return;
 
     const { effects, notices } = this.#session.step(event);
-
-    switch (event.tag) {
-      case "thread_watch_update":
-      case "thread_watch_ended":
-      case "retry_thread_watch":
-        // Watch state is not persisted.
-        break;
-
-      case "share":
-      case "create_thread_result":
-      case "retry_create_thread":
-      case "check_messages":
-      case "record_messages_result":
-      case "retry_record_messages":
-      case "fetch_thread_url_result":
-      case "retry_fetch_thread_url":
-      case "attach_checkout":
-      case "open_checkout_result":
-      case "checkout_mount_ended":
-      case "retry_open_checkout":
-      case "pause":
-      case "resume":
-        this.#scheduleSave(ctx);
-        break;
-    }
-
+    this.#scheduleSave(ctx);
     this.#updateStatusBar(ctx);
 
     for (const notice of notices) {
@@ -160,7 +135,7 @@ export class DeltaPiSession {
     const state = this.#session.state;
     const snapshot =
       state.tag === "active" && state.thread.tag === "ready"
-        ? { ...state, thread: { ...state.thread, watch: undefined } }
+        ? { ...state, thread: { ...state.thread, watch: undefined, upload: undefined } }
         : state;
     const json = snapshot.tag === "unbound" ? null : `${JSON.stringify(snapshot)}\n`;
     this.#pendingSave = { json, ctx };
@@ -219,19 +194,6 @@ export class DeltaPiSession {
           void this.#recordMessages(effect, ctx, controller.signal).then(({ cursor, result }) => {
             this.#handles.delete(effect.opId);
             this.dispatch({ tag: "record_messages_result", opId: effect.opId, cursor, result }, ctx);
-          });
-          break;
-        }
-
-        case "fetch_thread_url": {
-          const controller = new AbortController();
-          this.#handles.set(effect.opId, () => controller.abort());
-
-          void this.#cli.getThreadUrl(effect.threadId, effect.producerId, controller.signal).then((result) => {
-            this.#handles.delete(effect.opId);
-            if (this.#closed) return;
-
-            this.dispatch({ tag: "fetch_thread_url_result", opId: effect.opId, result }, ctx);
           });
           break;
         }
