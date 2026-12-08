@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import {
@@ -98,13 +99,15 @@ export function renderStatusBar(
         if (watch.count > 0) {
           parts.push(theme.fg("muted", `${watch.count} in Delta`));
         }
-        if (watch.running) {
-          parts.push(theme.fg("muted", "Turn running in Delta"));
+        if (watch.turn !== null) {
+          parts.push(
+            theme.fg("muted", watch.turn.user !== null ? `${watch.turn.user}'s turn running` : "Turn running"),
+          );
         }
       } else if (watch.tag === "unavailable") {
         parts.push(theme.fg("warning", "Activity unavailable"));
       } else if (watch.tag === "backoff" || watch.attempt > 1) {
-        parts.push(theme.fg("muted", "Activity reconnecting"));
+        parts.push(theme.fg("muted", "Activity retrying"));
       }
     }
     if (url !== null) {
@@ -136,32 +139,19 @@ export function renderStatusBar(
       const audience = audienceLabel(state.publication);
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
       const syncing = ({ upload, url, watch, checkouts }: Extract<ThreadState, { tag: "ready" }>): string[] => {
-        const checkoutStates = Object.values(checkouts);
-        let phase = (
-          ["detach_blocked", "blocked", "detach_backoff", "backoff", "detaching", "opening", "waiting"] as const
-        ).find((tag) => checkoutStates.some((checkout) => checkout.tag === tag));
-        if (phase === "waiting") {
-          phase = watch.tag === "unavailable" ? "blocked" : "opening";
+        const checkout = checkoutStatus(checkouts, watch);
+        let status: string;
+        if (checkout !== null) {
+          const uploadError = upload?.tag === "failed" ? `${sep}${theme.fg("warning", "Upload failed")}` : "";
+          status = `${theme.fg(checkout.color, checkout.text)}${uploadError}`;
+        } else if (upload?.tag === "failed") {
+          status = theme.fg("warning", "Upload failed");
+        } else {
+          const scope = Object.keys(checkouts).length === 0 ? " (conversation)" : "";
+          const uploading = url === null && (upload?.tag === "queued" || upload?.tag === "uploading");
+          status = uploading ? theme.fg("muted", `Uploading${scope}`) : theme.fg("success", `Syncing${scope}`);
         }
-
-        const repositorySyncExpected = checkoutStates.some(
-          ({ tag }) =>
-            tag === "mounted" ||
-            tag === "opening" ||
-            tag === "backoff" ||
-            (tag === "waiting" && watch.tag !== "unavailable"),
-        );
-        const status = theme.fg("success", repositorySyncExpected ? "Syncing" : "Syncing (conversation only)");
-        const checkoutStatus = phase === undefined ? undefined : CHECKOUT_STATUS[phase];
-        const detail =
-          checkoutStatus === undefined ? "" : `${sep}${theme.fg(checkoutStatus.color, checkoutStatus.text)}`;
-        let publicationStatus = "";
-        if (upload?.tag === "failed") {
-          publicationStatus = `${sep}${theme.fg("warning", "Upload failed")}`;
-        } else if (url === null && (upload?.tag === "queued" || upload?.tag === "uploading")) {
-          publicationStatus = `${sep}${theme.fg("muted", "Publishing")}`;
-        }
-        const lines = [line(theme.fg("success", "●"), audience, `${status}${detail}${publicationStatus}`)];
+        const lines = [line(theme.fg("success", "●"), audience, status)];
         if (upload?.tag === "failed" && upload.error !== null) {
           lines.push(theme.fg("muted", upload.error.reason));
         }
@@ -170,7 +160,7 @@ export function renderStatusBar(
 
       switch (state.thread.tag) {
         case "creating":
-          return pending(state.thread.lastError === null ? "Connecting" : transientStatus(state.thread.lastError));
+          return pending(state.thread.lastError === null ? "Starting sync" : transientStatus(state.thread.lastError));
 
         case "backoff":
           return pending(transientStatus(state.thread.error));
@@ -192,7 +182,7 @@ export function renderStatusBar(
 
             case "blocked":
               return [
-                line(theme.fg("error", "✕"), audience, theme.fg("error", "Sync stopped")),
+                line(theme.fg("error", "✕"), audience, theme.fg("error", "Stopped syncing")),
                 theme.fg("muted", formatFailure(recording.error, "/delta-resume")),
               ];
           }
@@ -202,14 +192,47 @@ export function renderStatusBar(
   }
 }
 
-const CHECKOUT_STATUS = {
-  opening: { color: "muted", text: "Connecting repository" },
-  backoff: { color: "warning", text: "Repository reconnecting" },
-  blocked: { color: "warning", text: "Repository not syncing" },
-  detaching: { color: "muted", text: "Detaching repository" },
-  detach_backoff: { color: "warning", text: "Retrying repository detach" },
-  detach_blocked: { color: "warning", text: "Repository detach failed" },
-} as const;
+function checkoutStatus(
+  checkouts: Extract<ThreadState, { tag: "ready" }>["checkouts"],
+  watch: Extract<ThreadState, { tag: "ready" }>["watch"],
+): { color: "muted" | "warning"; text: string } | null {
+  const entries = Object.entries(checkouts).map(([directory, checkout]) => ({
+    directory,
+    phase: checkout.tag === "waiting" ? (watch.tag === "unavailable" ? "blocked" : "opening") : checkout.tag,
+  }));
+  const phase = (["detach_blocked", "blocked", "detach_backoff", "backoff", "detaching", "opening"] as const).find(
+    (tag) => entries.some((entry) => entry.phase === tag),
+  );
+  if (phase === undefined) return null;
+
+  const matching = entries.filter((entry) => entry.phase === phase).map((entry) => entry.directory);
+  const names = matching.map((directory) => basename(directory) || directory).join(", ");
+  const all = matching.length === entries.length;
+
+  switch (phase) {
+    case "detach_blocked":
+      return { color: "warning", text: `Couldn't detach ${names}` };
+
+    case "blocked":
+      return {
+        color: "warning",
+        text:
+          entries.length === 1 ? "Repository not syncing" : all ? "Repositories not syncing" : `${names} not syncing`,
+      };
+
+    case "detach_backoff":
+      return { color: "warning", text: `Retrying detach of ${names}` };
+
+    case "backoff":
+      return { color: "warning", text: all ? "Retrying repository sync" : `Retrying ${names} sync` };
+
+    case "detaching":
+      return { color: "muted", text: `Detaching ${names}` };
+
+    case "opening":
+      return { color: "muted", text: all ? "Starting repository sync" : `Starting ${names} sync` };
+  }
+}
 
 export const renderRemoteMessage: MessageRenderer = (message, { outputPad }, theme) => {
   const box = new Box(outputPad, 0);
@@ -328,7 +351,7 @@ export function formatNotice(notice: Notice): string {
       return `Couldn't share this session. ${formatFailure(notice.error, notice.retry === "share" ? "/delta-share" : "/delta-resume")}`;
 
     case "record_messages_failed":
-      return `Sync stopped. ${formatFailure(notice.error, "/delta-resume")}`;
+      return `Stopped syncing. ${formatFailure(notice.error, "/delta-resume")}`;
 
     case "thread_url_ready":
       return `Syncing to ${notice.url}`;
@@ -352,7 +375,7 @@ export function formatNotice(notice: Notice): string {
       return "This checkout isn't synced by this Pi session.";
 
     case "detach_not_ready":
-      return "Connect this session to Delta before detaching a repository.";
+      return "Start syncing this session before detaching a repository.";
 
     case "session_unshared":
       return "This session isn't syncing to Delta yet. Run /delta-share to start.";
@@ -385,13 +408,13 @@ export function formatNotice(notice: Notice): string {
       return "Resume Delta syncing before attaching this repository.";
 
     case "attach_connecting":
-      return "Wait for Delta to connect before attaching this repository.";
+      return "Wait for Delta sync to start before attaching this repository.";
 
     case "checkout_already_mounted":
       return "This repository is already syncing to Delta.";
 
     case "checkout_already_opening":
-      return "Delta is already connecting this repository.";
+      return "Delta is already starting sync for this repository.";
 
     case "link_pending":
       return "The link isn't ready yet. It will appear once Delta finishes uploading this session.";
@@ -426,7 +449,7 @@ export function formatFailure(error: Failure, retry: RetryCommand): string {
       return "Delta can't access this session anymore. It may have been deleted or your access changed.";
 
     case "not_shared":
-      return "This session is no longer shared in Delta. Run /delta-share to reconnect it.";
+      return "This session is no longer shared in Delta. Run /delta-share to share it again.";
 
     case "incompatible_app":
     case "invalid_invocation":

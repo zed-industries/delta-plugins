@@ -518,9 +518,9 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       return Array.isArray(value.users) ? { tag: "presence", count: value.users.length } : null;
 
     case "turn":
-      return value.state === "idle" || value.state === "running"
-        ? { tag: "turn", running: value.state === "running" }
-        : null;
+      if (value.state === "idle") return { tag: "turn", turn: null };
+      if (value.state === "running") return { tag: "turn", turn: { user: watchAuthor(value.user).name } };
+      return null;
 
     case "url":
       return value.url === null || isNonEmptyString(value.url) ? { tag: "url", url: value.url } : null;

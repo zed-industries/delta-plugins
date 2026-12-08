@@ -162,6 +162,7 @@ describe("DeltaCli.watchThread", () => {
           { type: "comment", comment },
           { type: "live" },
           { type: "presence", users: [{ user_id: "user", name: null }] },
+          { type: "turn", state: "running", user: { name: "Ada" } },
           { type: "turn", state: "running" },
           { type: "turn", state: "idle" },
           { error: { code: "not_visible", message: "Access changed", retryable: false } },
@@ -209,8 +210,9 @@ describe("DeltaCli.watchThread", () => {
       },
       { tag: "live" },
       { tag: "presence", count: 1 },
-      { tag: "turn", running: true },
-      { tag: "turn", running: false },
+      { tag: "turn", turn: { user: "Ada" } },
+      { tag: "turn", turn: { user: null } },
+      { tag: "turn", turn: null },
     ]);
     expect(error).toEqual({ code: "not_visible", reason: "Access changed", retryable: false });
   });

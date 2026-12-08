@@ -18,7 +18,7 @@ import { startDelta } from "./delta.ts";
 import type { DeltaHandle, DeltaOrganization } from "./delta.ts";
 import { startPi } from "./pi.ts";
 
-const CONVERSATION_ONLY = "Syncing (conversation only)";
+const CONVERSATION_ONLY = "Syncing (conversation)";
 
 describe("Pi + Delta E2E", () => {
   let delta: DeltaHandle;
@@ -59,7 +59,9 @@ describe("Pi + Delta E2E", () => {
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, `Members of ${organization.name}`]);
       const syncing = `● Delta · ${organization.name} · ${CONVERSATION_ONLY}`;
       await pi.waitForWidget([
-        process.env.DELTA_REMOTE_URL === undefined ? `${syncing} · Publishing` : withUploadProgress(syncing),
+        process.env.DELTA_REMOTE_URL === undefined
+          ? `● Delta · ${organization.name} · Uploading (conversation)`
+          : withUploadProgress(syncing),
       ]);
       expect(pi.widgetPlacement()).toBe("aboveEditor");
 
@@ -158,7 +160,7 @@ describe("Pi + Delta E2E", () => {
       const { sessionId } = await pi.client.getState();
 
       await pi.client.prompt(share);
-      await pi.waitForWidget(["◌ Delta · Organization · Connecting"]);
+      await pi.waitForWidget(["◌ Delta · Organization · Starting sync"]);
       await waitUntil(() => existsSync(pidFile), "stalled delta wrapper to start");
 
       const stalledPid = Number(readFileSync(pidFile, "utf8").trim());
@@ -259,7 +261,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
       await first.client.promptAndWait("hi");
       await first.client.prompt(share);
-      await first.waitForWidget(["◌ Delta · Organization · Connecting"]);
+      await first.waitForWidget(["◌ Delta · Organization · Starting sync"]);
       await waitUntil(() => existsSync(pidFile), "stalled delta wrapper to start");
     } finally {
       await first.stop();
@@ -378,7 +380,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       );
 
       await first.client.prompt(share);
-      await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · Publishing`]);
+      await first.waitForWidget(["● Delta · Organization · Uploading (conversation)"]);
       await first.client.promptAndWait("before publication");
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
       await waitUntil(() => transcript(delta, threadId).length === 4, "chat to record while publication is queued");
@@ -430,7 +432,9 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
     const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper } });
     const syncing = `● Delta · Organization · ${CONVERSATION_ONLY}`;
-    const working = [withUploadProgress(syncing, " · Turn running in Delta")];
+    const login = (delta.runJson(["auth", "status"]) as { account: { login: string } }).account.login;
+    const unnamedTurn = [withUploadProgress(syncing, " · Turn running")];
+    const namedTurn = [withUploadProgress(syncing, ` · ${login}'s turn running`)];
     try {
       const { sessionId, sessionFile } = await pi.client.getState();
       await pi.client.promptAndWait("Pi before sharing");
@@ -464,23 +468,24 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       };
 
       appendFromCollaborator({ sessionUpdate: "state_update", state: "running" });
-      await pi.waitForWidget(working);
+      await pi.waitForWidget(unnamedTurn);
       appendFromCollaborator({
         sessionUpdate: "user_message",
         messageId: "before-disconnect",
         content: [{ type: "text", text: "Before disconnect" }],
       });
+      await pi.waitForWidget(namedTurn);
       await waitUntil(() => readFileSync(sessionFile!, "utf8").includes("Before disconnect"), "remote message in Pi");
 
       const before = Number(readFileSync(pidFile, "utf8"));
       process.kill(before, "SIGTERM");
-      await pi.waitForWidget([withUploadProgress(syncing, " · Activity reconnecting")]);
+      await pi.waitForWidget([withUploadProgress(syncing, " · Activity retrying")]);
       appendFromCollaborator({
         sessionUpdate: "user_message",
         messageId: "during-disconnect",
         content: [{ type: "text", text: "During disconnect" }],
       });
-      await pi.waitForWidget(working);
+      await pi.waitForWidget(namedTurn);
       const after = Number(readFileSync(pidFile, "utf8"));
       expect(after).not.toBe(before);
 
@@ -546,7 +551,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         },
       },
       { type: "live" },
-      { type: "turn", state: "running" },
+      { type: "turn", state: "running", user: { name: "Ada" } },
     ].map((frame) => shellQuote(JSON.stringify(frame)));
     writeFileSync(
       wrapper,
@@ -562,7 +567,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     );
 
     const env = { ...delta.env, DELTA_CLI: wrapper };
-    const working = [`● Delta · Organization · ${CONVERSATION_ONLY} · Turn running in Delta`];
+    const working = [`● Delta · Organization · ${CONVERSATION_ONLY} · Ada's turn running`];
     const first = await startPi({ dir, env });
     let sessionFile: string;
     try {
@@ -877,9 +882,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       );
 
       await first.client.prompt("/delta-detach .");
-      await first.waitForWidget([
-        withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY} · Retrying repository detach`),
-      ]);
+      await first.waitForWidget([withUploadProgress(`● Delta · Organization · Retrying detach of ${basename(repo)}`)]);
       expect(threadStatus(delta, threadId, sessionId).worktrees.items).toHaveLength(1);
       await first.client.promptAndWait("chat while detach waits");
       await waitUntil(() => transcript(delta, threadId).length === 2, "chat to record while detach retries");
@@ -954,9 +957,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     try {
       const { sessionId } = await pi.client.getState();
       await pi.client.prompt(share);
-      await pi.waitForWidget([
-        withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY} · Repository not syncing`),
-      ]);
+      await pi.waitForWidget([withUploadProgress("● Delta · Organization · Repository not syncing")]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
       expect(pi.notices().some((notice) => notice.includes("names a different Delta organization"))).toBe(true);
       expect(threadStatus(delta, threadId, sessionId).worktrees.items).toEqual([]);
@@ -1103,7 +1104,8 @@ function isProcessAlive(pid: number): boolean {
 
 function withUploadProgress(status: string, activity = ""): RegExp {
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^${escape(status)}(?: · Publishing)?${escape(activity)}(?: · https?://\\S+)?$`);
+  const pattern = escape(status).replace(/Syncing/, "(?:Syncing|Uploading)");
+  return new RegExp(`^${pattern}${escape(activity)}(?: · https?://\\S+)?$`);
 }
 
 async function waitUntil(predicate: () => boolean, description: string, timeoutMs = 10_000): Promise<void> {

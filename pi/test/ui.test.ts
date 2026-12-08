@@ -73,7 +73,7 @@ describe("Delta Pi status bar and failure copy", () => {
     expect(renderStatusBar(session.state, plainTheme)).toBeUndefined();
 
     const [create1] = session.step({ tag: "share", producerId: producerId("p1"), publication: orgPub }).effects;
-    expect(renderStatusBar(session.state, plainTheme)).toEqual(["◌ Delta · Acme · Connecting"]);
+    expect(renderStatusBar(session.state, plainTheme)).toEqual(["◌ Delta · Acme · Starting sync"]);
     if (create1?.tag !== "create_thread") throw new Error("expected create_thread");
 
     const [timer1] = session.step({
@@ -84,7 +84,7 @@ describe("Delta Pi status bar and failure copy", () => {
     expect(renderStatusBar(session.state, plainTheme)).toEqual(["◌ Delta · Acme · Waiting for Delta"]);
     if (timer1?.tag !== "schedule_timer") throw new Error("expected schedule_timer");
 
-    // Firing the backoff timer starts another create attempt without flickering back to Connecting.
+    // Firing the backoff timer starts another create attempt without flickering back to Starting sync.
     const [create2] = session.step(timer1.event).effects;
     expect(renderStatusBar(session.state, plainTheme)).toEqual(["◌ Delta · Acme · Waiting for Delta"]);
     if (create2?.tag !== "create_thread") throw new Error("expected retry create_thread");
@@ -94,7 +94,7 @@ describe("Delta Pi status bar and failure copy", () => {
       opId: create2.opId,
       result: { ok: true, value: threadId("t1") },
     }).effects;
-    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing (conversation only)"]);
+    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing (conversation)"]);
     if (record1?.tag !== "record_messages") throw new Error("expected record_messages");
 
     const [recordTimer] = session.step({
@@ -117,7 +117,7 @@ describe("Delta Pi status bar and failure copy", () => {
       cursor: { entryId: null, sequence: 1 },
       result: { ok: true, value: undefined },
     });
-    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing (conversation only)"]);
+    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing (conversation)"]);
 
     session.step({ tag: "pause" });
     expect(renderStatusBar(session.state, plainTheme)).toEqual(["○ Delta · Acme · Paused"]);
@@ -157,40 +157,78 @@ describe("Delta Pi status bar and failure copy", () => {
       result: { ok: false, error: { code: "incompatible_app", retryable: false, reason: "old app" } },
     });
     expect(renderStatusBar(session.state, plainTheme)).toEqual([
-      "✕ Delta · Organization · Sync stopped",
+      "✕ Delta · Organization · Stopped syncing",
       "Delta and the Pi plugin are out of sync. Update Delta, then run /delta-resume.",
     ]);
 
     const resumed = session.step({ tag: "resume" });
     expect(resumed.effects.map(({ tag }) => tag)).toEqual(["record_messages"]);
-    expect(renderStatusBar(session.state, plainTheme)).toEqual([
-      "● Delta · Organization · Syncing (conversation only)",
-    ]);
+    expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Organization · Syncing (conversation)"]);
   });
 
   test.each<{ checkouts: Extract<ThreadState, { tag: "ready" }>["checkouts"]; status: string }>([
     {
       checkouts: { "/repo": { tag: "waiting", reference: null, attempt: 1 } },
-      status: "Syncing · Connecting repository",
+      status: "Starting repository sync",
     },
     {
       checkouts: { "/repo": { tag: "opening", reference: null, opId: opId(2), attempt: 1 } },
-      status: "Syncing · Connecting repository",
-    },
-    {
-      checkouts: { "/repo": { tag: "backoff", reference: null, opId: opId(2), attempt: 1 } },
-      status: "Syncing · Repository reconnecting",
-    },
-    {
-      checkouts: { "/repo": { tag: "blocked", reference: null } },
-      status: "Syncing (conversation only) · Repository not syncing",
+      status: "Starting repository sync",
     },
     {
       checkouts: {
-        "/blocked": { tag: "blocked", reference: null },
-        "/mounted": { tag: "mounted", reference: worktreeRef("w1"), opId: opId(2) },
+        "/work/delta": { tag: "mounted", reference: worktreeRef("w1"), opId: opId(2) },
+        "/work/pi": { tag: "opening", reference: null, opId: opId(3), attempt: 1 },
       },
-      status: "Syncing · Repository not syncing",
+      status: "Starting pi sync",
+    },
+    {
+      checkouts: { "/repo": { tag: "backoff", reference: null, opId: opId(2), attempt: 1 } },
+      status: "Retrying repository sync",
+    },
+    {
+      checkouts: {
+        "/work/delta": { tag: "mounted", reference: worktreeRef("w1"), opId: opId(2) },
+        "/work/pi": { tag: "backoff", reference: null, opId: opId(3), attempt: 1 },
+      },
+      status: "Retrying pi sync",
+    },
+    {
+      checkouts: { "/repo": { tag: "blocked", reference: null } },
+      status: "Repository not syncing",
+    },
+    {
+      checkouts: {
+        "/work/delta": { tag: "blocked", reference: null },
+        "/work/pi": { tag: "blocked", reference: null },
+      },
+      status: "Repositories not syncing",
+    },
+    {
+      checkouts: {
+        "/work/delta-claude": { tag: "blocked", reference: null },
+        "/work/delta": { tag: "mounted", reference: worktreeRef("w1"), opId: opId(2) },
+      },
+      status: "delta-claude not syncing",
+    },
+    {
+      checkouts: {
+        "/work/delta": { tag: "detaching", reference: worktreeRef("w1"), opId: opId(2), attempt: 1 },
+        "/work/pi": { tag: "detaching", reference: worktreeRef("w2"), opId: opId(3), attempt: 1 },
+      },
+      status: "Detaching delta, pi",
+    },
+    {
+      checkouts: {
+        "/work/delta": { tag: "detach_backoff", reference: worktreeRef("w1"), opId: opId(2), attempt: 1 },
+      },
+      status: "Retrying detach of delta",
+    },
+    {
+      checkouts: {
+        "/work/delta": { tag: "detach_blocked", reference: worktreeRef("w1") },
+      },
+      status: "Couldn't detach delta",
     },
   ])("shows $status for checkout progress", ({ checkouts, status }) => {
     const lines = renderStatusBar(
@@ -203,7 +241,7 @@ describe("Delta Pi status bar and failure copy", () => {
           threadId: threadId("t1"),
           recording: { tag: "idle" },
           url: null,
-          watch: { tag: "live", count: 0, running: false, opId: opId(1), publication: null, worktrees: null },
+          watch: { tag: "live", count: 0, turn: null, opId: opId(1), publication: null, worktrees: null },
           upload: null,
           checkouts,
         },
@@ -228,13 +266,24 @@ describe("Delta Pi status bar and failure copy", () => {
 
     const url = "https://delta.dev/join/thread_abc";
     const render = () => renderStatusBar(session.state, plainTheme);
-    const syncing = "● Delta · Acme · Syncing (conversation only)";
+    const syncing = "● Delta · Acme · Syncing (conversation)";
     expect(session.url).toBeNull();
 
     for (const tag of ["queued", "uploading"] as const) {
       session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "upload", upload: { tag } } });
-      expect(render()).toEqual([`${syncing} · Publishing`]);
+      expect(render()).toEqual(["● Delta · Acme · Uploading (conversation)"]);
     }
+
+    session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "live" } });
+    session.step({
+      tag: "thread_watch_update",
+      opId: watch.opId,
+      update: { tag: "turn", turn: { user: "Ada" } },
+    });
+    expect(render()).toEqual(["● Delta · Acme · Uploading (conversation) · Ada's turn running"]);
+    session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "turn", turn: { user: null } } });
+    expect(render()).toEqual(["● Delta · Acme · Uploading (conversation) · Turn running"]);
+    session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "turn", turn: null } });
 
     const urlEvent = { tag: "thread_watch_update", opId: watch.opId, update: { tag: "url", url } } as const;
     expect(session.step(urlEvent).notices).toEqual([{ tag: "thread_url_ready", url }]);
@@ -247,7 +296,7 @@ describe("Delta Pi status bar and failure copy", () => {
       opId: watch.opId,
       update: { tag: "upload", upload: { tag: "failed", error: { code: null, reason: "Upload was refused" } } },
     });
-    expect(render()).toEqual([`${syncing} · Upload failed`, "Upload was refused"]);
+    expect(render()).toEqual(["● Delta · Acme · Upload failed", "Upload was refused"]);
     expect(session.threadLink()).toEqual({ ok: true, value: url });
     session.step({ ...urlEvent, update: { tag: "url", url: null } });
     expect(session.url).toBeNull();
@@ -286,9 +335,7 @@ describe("Delta Pi status bar and failure copy", () => {
     expect(row).toBeDefined();
     expect(visibleWidth(row!)).toBe(width);
     expect(row).toContain(hyperlink("Open in Delta", url));
-    expect(stripVTControlCharacters(row!)).toMatch(
-      /^ ● Delta · Acme · Syncing \(conversation only\) {2,}Open in Delta $/,
-    );
+    expect(stripVTControlCharacters(row!)).toMatch(/^ ● Delta · Acme · Syncing \(conversation\) {2,}Open in Delta $/);
 
     // Narrow widths wrap cleanly without overflowing.
     for (const line of fullscreen.render(24)) {
@@ -303,7 +350,7 @@ describe("Delta Pi status bar and failure copy", () => {
       true,
     );
     expect(stripVTControlCharacters(regularHyperlink.render(width)[0]!)).toMatch(
-      /^ ● Delta · Acme · Syncing \(conversation only\) {2,}Open in Delta $/,
+      /^ ● Delta · Acme · Syncing \(conversation\) {2,}Open in Delta $/,
     );
 
     // Regular mode without OSC 8 support shows the raw URL inline.
@@ -314,7 +361,7 @@ describe("Delta Pi status bar and failure copy", () => {
       false,
     );
     expect(regularPlain.render(100).map(stripVTControlCharacters)).toEqual([
-      ` ● Delta · Acme · Syncing (conversation only) · ${url}`,
+      ` ● Delta · Acme · Syncing (conversation) · ${url}`,
     ]);
   });
 

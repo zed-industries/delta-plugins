@@ -69,7 +69,7 @@ type UploadState = { tag: "queued" | "uploading" | "uploaded" } | { tag: "failed
 export type WatchUpdate =
   | { tag: "live" }
   | { tag: "presence"; count: number }
-  | { tag: "turn"; running: boolean }
+  | { tag: "turn"; turn: { user: string | null } | null }
   | { tag: "url"; url: string | null }
   | { tag: "upload"; upload: UploadState }
   | { tag: "publication"; publication: WatchedPublication | null }
@@ -90,7 +90,7 @@ type WatchState =
       tag: "live";
       opId: OpId;
       count: number;
-      running: boolean;
+      turn: { user: string | null } | null;
       publication: WatchedPublication | null;
       worktrees: readonly WorktreeRef[] | null;
     };
@@ -494,7 +494,7 @@ export class Session {
                 tag: "live",
                 opId: watch.opId,
                 count: 0,
-                running: false,
+                turn: null,
                 publication: null,
                 worktrees: null,
               };
@@ -509,7 +509,7 @@ export class Session {
 
           case "turn":
             if (watch.tag === "live") {
-              watch.running = update.running;
+              watch.turn = update.turn;
             }
             break;
 
