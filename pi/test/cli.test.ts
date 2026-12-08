@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { producerId, threadId } from "../core/ids.ts";
+import { producerId, threadId, worktreeRef } from "../core/ids.ts";
 import { DeltaCli } from "../core/runtime/cli.ts";
 import type { AppendRecord, ProcessOutput } from "../core/runtime/cli.ts";
 import type { WatchUpdate } from "../core/session.ts";
@@ -74,6 +74,43 @@ test("trusts Delta to validate the audience when reusing a thread", async () => 
       "private",
     ],
   ]);
+});
+
+test("detach waits for an already-sent attach even after its caller is cancelled", async () => {
+  const calls: string[][] = [];
+  const reference = worktreeRef("history#t=timeline");
+  const reply = (operation: "attached" | "detached"): ProcessOutput => ({
+    tag: "exited",
+    exitCode: 0,
+    stdout: JSON.stringify({ operation, thread_id: THREAD, reference }),
+    stderr: "",
+  });
+  let finishAttach!: (result: ProcessOutput) => void;
+  const attaching = new Promise<ProcessOutput>((resolve) => {
+    finishAttach = resolve;
+  });
+  const cli = new DeltaCli({
+    source: "pi",
+    producerName: "Pi",
+    runProcess: (argv, { signal }) => {
+      expect(signal).toBeUndefined();
+      calls.push(argv);
+      return argv.includes("attach") ? attaching : Promise.resolve(reply("detached"));
+    },
+  });
+
+  const controller = new AbortController();
+  const attach = cli.attachWorktree(THREAD, reference, controller.signal);
+  await Promise.resolve();
+  controller.abort();
+  const detach = cli.detachWorktree(THREAD, reference, new AbortController().signal);
+  await Promise.resolve();
+  expect(calls).toEqual([["delta", "--json", "worktree", "attach", reference, "--thread", THREAD]]);
+
+  finishAttach(reply("attached"));
+  expect(await attach).toEqual({ ok: true, value: undefined });
+  expect(await detach).toEqual({ ok: true, value: undefined });
+  expect(calls[1]).toEqual(["delta", "--json", "worktree", "detach", reference, "--thread", THREAD]);
 });
 
 describe("DeltaCli.watchThread", () => {

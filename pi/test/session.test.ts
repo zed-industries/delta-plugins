@@ -58,6 +58,11 @@ const actionArb = fc.oneof(
     }),
   },
   { weight: 3, arbitrary: fc.record({ tag: fc.constant("attach_checkout"), directory: directoryArb }) },
+  { weight: 4, arbitrary: fc.record({ tag: fc.constant("detach_checkout"), directory: directoryArb }) },
+  {
+    weight: 4,
+    arbitrary: fc.record({ tag: fc.constant("complete_detach"), pickIndex: fc.nat(10), outcome: outcomeArb }),
+  },
   {
     weight: 5,
     arbitrary: fc.record({ tag: fc.constant("complete_checkout"), pickIndex: fc.nat(10), outcome: outcomeArb }),
@@ -82,14 +87,16 @@ function stateThreadId(state: SessionState): ThreadId | null {
 }
 
 describe("Session lifecycle", () => {
-  test("requires choosing a destination before publishing an existing local-only session", () => {
+  test("keeps the thread and cursor when choosing a destination for a paused session", () => {
     const restored = Session.restore(
       {
-        tag: "active",
-        producerId: "old-session",
-        visibility: "org",
-        thread: { tag: "ready", id: "old-thread" },
-        cursor: { entryId: "old-entry", sequence: 2 },
+        tag: "paused",
+        producerId: "session",
+        publication: null,
+        binding: { tag: "pending", threadId: "thread" },
+        cursor: { entryId: "entry", sequence: 2 },
+        error: null,
+        checkouts: {},
       },
       { now: () => 0 },
     );
@@ -101,24 +108,24 @@ describe("Session lifecycle", () => {
     expect(session.step({ tag: "resume" }).effects).toEqual([]);
 
     const publication = { organizationId: "org-explicit", organizationName: null, visibility: "private" } as const;
-    const [create] = session.step({ tag: "share", producerId: producerId("old-session"), publication }).effects;
-    expect(create).toMatchObject({ tag: "create_thread", producerId: "old-session", publication });
+    const [create] = session.step({ tag: "share", producerId: producerId("session"), publication }).effects;
+    expect(create).toMatchObject({ tag: "create_thread", producerId: "session", publication });
     if (create?.tag !== "create_thread") return;
 
     const result = session.step({
       tag: "create_thread_result",
       opId: create.opId,
-      result: { ok: true, value: threadId("old-thread") },
+      result: { ok: true, value: threadId("thread") },
     });
     expect(result.effects).toEqual([
       expect.objectContaining({
         tag: "record_messages",
-        threadId: "old-thread",
-        cursor: { entryId: "old-entry", sequence: 2 },
+        threadId: "thread",
+        cursor: { entryId: "entry", sequence: 2 },
       }),
       expect.objectContaining({
         tag: "watch_thread",
-        threadId: "old-thread",
+        threadId: "thread",
       }),
     ]);
   });
@@ -129,8 +136,9 @@ describe("Session lifecycle", () => {
         tag: "active",
         producerId: "session",
         publication: { organizationId: "org", organizationName: null, visibility: "private" },
-        thread: { tag: "ready", threadId: "thread", link: { tag: "ready", url: "https://delta.dev/join/thread" } },
+        binding: { tag: "accepted", threadId: "thread", url: "https://delta.dev/join/thread" },
         cursor: { entryId: null, sequence: 1 },
+        checkouts: {},
       },
       { now: () => 0 },
     );
@@ -151,6 +159,20 @@ describe("Session lifecycle", () => {
       effects: [expect.objectContaining({ tag: "watch_thread", threadId: "thread" })],
       notices: [],
     });
+  });
+
+  test("refuses a saved recording without a cursor rather than resetting its sequence", () => {
+    const restored = Session.restore(
+      {
+        tag: "active",
+        producerId: "session",
+        publication: { organizationId: "org", organizationName: null, visibility: "private" },
+        binding: { tag: "accepted", threadId: "thread", url: null },
+        checkouts: {},
+      },
+      { now: () => 0 },
+    );
+    expect(restored).toEqual({ ok: false, error: "invalid cursor.sequence" });
   });
 
   test("validates share and checkout commands against the current session", () => {
@@ -198,6 +220,39 @@ describe("Session lifecycle", () => {
     expect(session.step(attach)).toEqual({ effects: [], notices: [{ tag: "attach_paused" }] });
   });
 
+  test("only detaches a worktree after its last registered checkout is removed", () => {
+    const reference = worktreeRef("worktree#t=timeline");
+    const restored = Session.restore(
+      {
+        tag: "active",
+        producerId: "session",
+        binding: { tag: "accepted", threadId: "thread", url: null },
+        publication: { organizationId: "org", organizationName: null, visibility: "private" },
+        cursor: { entryId: null, sequence: 1 },
+        checkouts: { "/repo": { reference }, "/copy": { reference } },
+      },
+      { now: () => 0 },
+    );
+    if (!restored.ok) throw new Error(restored.error);
+    const { session } = restored.value;
+
+    expect(session.step({ tag: "detach_checkout", directory: "/repo" })).toEqual({
+      effects: [],
+      notices: [{ tag: "checkout_stopped", directory: "/repo" }],
+    });
+    expect(session.step({ tag: "detach_checkout", directory: "/copy" }).effects).toEqual([
+      expect.objectContaining({ tag: "detach_checkout", directory: "/copy", threadId: "thread", reference }),
+    ]);
+    expect(session.toSavedState()).toEqual({
+      tag: "active",
+      producerId: "session",
+      publication: { organizationId: "org", organizationName: null, visibility: "private" },
+      binding: { tag: "accepted", threadId: "thread", url: null },
+      cursor: { entryId: null, sequence: 1 },
+      checkouts: { "/copy": { reference, detach: true } },
+    });
+  });
+
   test("preserves lifecycle and recording order across pauses, lost receipts, and restarts", () => {
     fc.assert(
       fc.property(fc.array(actionArb, { maxLength: 60 }), (actions) => {
@@ -210,6 +265,7 @@ describe("Session lifecycle", () => {
 
         type RecordingPass = { effect: Extract<Effect, { tag: "record_messages" }>; end: number };
         type CheckoutEffect = Extract<Effect, { tag: "connect_checkout" }>;
+        type DetachEffect = Extract<Effect, { tag: "detach_checkout" }>;
         const createRuntime = (session: Session) => ({
           session,
           emittedCreates: [] as OpId[],
@@ -222,15 +278,20 @@ describe("Session lifecycle", () => {
           runningWatches: new Set<OpId>(),
           emittedCheckouts: [] as CheckoutEffect[],
           checkouts: new Map<OpId, "opening" | "mounted">(),
+          emittedDetaches: [] as DetachEffect[],
+          pendingDetaches: new Map<OpId, DetachEffect>(),
         });
 
         const history: string[] = [];
         const recorded: string[] = [];
         let runtime = createRuntime(new Session(clock));
-        let diskJson = JSON.stringify(runtime.session.state);
+        let diskJson: string | null = null;
 
         const persist = () => {
-          diskJson = JSON.stringify(runtime.session.state);
+          const state = runtime.session.toSavedState();
+          if (state !== null) {
+            diskJson = JSON.stringify(state);
+          }
         };
 
         const applyEffects = (effects: Effect[]) => {
@@ -283,12 +344,19 @@ describe("Session lifecycle", () => {
                 break;
               }
 
+              case "detach_checkout":
+                expect(effect.threadId).toBe(id);
+                runtime.emittedDetaches.push(effect);
+                runtime.pendingDetaches.set(effect.opId, effect);
+                break;
+
               case "cancel":
                 runtime.pendingCreates.delete(effect.opId);
                 runtime.pendingTimers.delete(effect.opId);
                 runtime.pendingRecordings.delete(effect.opId);
                 runtime.runningWatches.delete(effect.opId);
                 runtime.checkouts.delete(effect.opId);
+                runtime.pendingDetaches.delete(effect.opId);
                 break;
             }
           }
@@ -324,7 +392,7 @@ describe("Session lifecycle", () => {
           }
 
           if (event.tag === "share" && before.tag === "unbound" && after.tag === "active") {
-            expect(Object.keys(after.checkouts)).toEqual([...new Set(event.checkoutDirectories ?? [])]);
+            expect(Object.keys(after.thread.checkouts)).toEqual([...new Set(event.checkoutDirectories ?? [])]);
           }
 
           // Invariant 2: once a thread ID is assigned, it never changes or disappears.
@@ -434,7 +502,8 @@ describe("Session lifecycle", () => {
               expect(after.cursor).toEqual(before.cursor);
             }
           }
-          const checkouts = after.tag === "active" ? Object.values(after.checkouts) : [];
+          const checkouts =
+            after.tag === "active" && after.thread.tag === "ready" ? Object.values(after.thread.checkouts) : [];
           if (after.tag === "active" && checkouts.some((checkout) => checkout.tag === "opening")) {
             const { thread } = after;
             if (thread.tag !== "ready" || thread.watch.tag !== "live") {
@@ -447,10 +516,15 @@ describe("Session lifecycle", () => {
             expect(thread.watch.worktrees).not.toBeNull();
           }
           for (const checkout of checkouts) {
-            if (checkout.tag === "backoff") {
+            if (checkout.tag === "backoff" || checkout.tag === "detach_backoff") {
               expectedTimers.push(checkout.opId);
             }
           }
+          expect([...runtime.pendingDetaches.keys()].sort((a, b) => a - b)).toEqual(
+            checkouts
+              .flatMap((checkout) => (checkout.tag === "detaching" ? [checkout.opId] : []))
+              .sort((a, b) => a - b),
+          );
           const liveCheckouts = checkouts.flatMap((checkout) =>
             checkout.tag === "opening" || checkout.tag === "mounted" ? [[checkout.opId, checkout.tag] as const] : [],
           );
@@ -515,6 +589,31 @@ describe("Session lifecycle", () => {
           });
         }
 
+        const finishDetach = ({ directory, opId }: DetachEffect, outcome: "ok" | "transient" | "permanent") => {
+          const expected = runtime.pendingDetaches.delete(opId);
+          const before = structuredClone(runtime.session.state);
+          dispatch({
+            tag: "detach_checkout_result",
+            directory,
+            opId,
+            result:
+              outcome === "ok"
+                ? { ok: true, value: undefined }
+                : { ok: false, error: { code: "sync", retryable: outcome === "transient", reason: "failed" } },
+          });
+          const after = runtime.session.state;
+          if (!expected) {
+            expect(after).toEqual(before);
+          } else {
+            if (after.tag !== "active" || after.thread.tag !== "ready") {
+              throw new Error("expected a live checkout to finish detaching");
+            }
+            expect(after.thread.checkouts[directory]?.tag).toBe(
+              outcome === "ok" ? undefined : outcome === "transient" ? "detach_backoff" : "detach_blocked",
+            );
+          }
+        };
+
         for (const action of actions) {
           switch (action.tag) {
             case "share":
@@ -545,22 +644,23 @@ describe("Session lifecycle", () => {
                 finishRecording(pass, 1);
               }
 
-              const saved = JSON.parse(diskJson) as SessionState;
-              const restored = Session.restore(saved, clock);
-              expect(restored.ok).toBe(true);
-              if (!restored.ok) break;
+              const before = runtime.session.state;
+              const expected = runtime.session.toSavedState();
+              if (diskJson === null) {
+                runtime = createRuntime(new Session(clock));
+              } else {
+                const saved: unknown = JSON.parse(diskJson);
+                const restored = Session.restore(saved, clock);
+                if (!restored.ok) throw new Error(restored.error);
 
-              runtime = createRuntime(restored.value.session);
-              applyEffects(restored.value.effects);
+                runtime = createRuntime(restored.value.session);
+                applyEffects(restored.value.effects);
+              }
 
               const state = runtime.session.state;
-              expect(state.tag).toBe(saved.tag);
-              expect(stateThreadId(state)).toBe(stateThreadId(saved));
-              if (saved.tag === "paused") {
-                expect(state).toEqual(saved);
-              } else if (saved.tag === "active" && state.tag === "active") {
-                expect(state.publication).toEqual(saved.publication);
-              }
+              expect(state.tag).toBe(before.tag);
+              expect(stateThreadId(state)).toBe(stateThreadId(before));
+              expect(runtime.session.toSavedState()).toEqual(expected);
               break;
             }
 
@@ -645,6 +745,19 @@ describe("Session lifecycle", () => {
             case "attach_checkout":
               dispatch({ tag: "attach_checkout", directory: action.directory });
               break;
+
+            case "detach_checkout":
+              dispatch({ tag: "detach_checkout", directory: action.directory });
+              break;
+
+            case "complete_detach": {
+              const detaches = runtime.emittedDetaches;
+              const effect = detaches[action.pickIndex % detaches.length];
+              if (effect !== undefined) {
+                finishDetach(effect, action.outcome);
+              }
+              break;
+            }
 
             case "complete_checkout":
             case "checkout_ended": {
@@ -754,19 +867,25 @@ describe("Session lifecycle", () => {
               finishCheckout(effect, "ok");
             }
           }
+          for (const effect of [...runtime.pendingDetaches.values()]) {
+            finishDetach(effect, "ok");
+          }
         } while (
           runtime.pendingTimers.size > 0 ||
           runtime.pendingCreates.size > 0 ||
           runtime.pendingRecordings.size > 0 ||
+          runtime.pendingDetaches.size > 0 ||
           [...runtime.checkouts.values()].some((tag) => tag !== "mounted")
         );
 
         const finalState = runtime.session.state;
         if (finalState.tag === "active") {
-          expect(finalState.thread).toMatchObject({ tag: "ready", threadId: id, recording: { tag: "idle" } });
+          const { thread } = finalState;
+          if (thread.tag !== "ready") throw new Error("expected the thread to be ready after recovery");
+          expect(thread).toMatchObject({ threadId: id, recording: { tag: "idle" } });
           expect(recorded).toEqual(history);
-          for (const [directory, checkout] of Object.entries(finalState.checkouts)) {
-            if (checkout.tag !== "blocked") {
+          for (const [directory, checkout] of Object.entries(thread.checkouts)) {
+            if (checkout.tag !== "blocked" && checkout.tag !== "detach_blocked") {
               expect(checkout).toMatchObject({ tag: "mounted", reference: `worktree:${directory}` });
             }
           }

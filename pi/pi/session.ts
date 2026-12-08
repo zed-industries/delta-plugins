@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { OpId } from "../core/ids.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
 import { Session } from "../core/session.ts";
-import type { CommandError, Effect, SessionEvent } from "../core/session.ts";
+import type { CommandError, Effect, SavedSessionState, SessionEvent } from "../core/session.ts";
 import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
@@ -22,8 +22,9 @@ export class DeltaPiSession {
   #remoteKeys: Set<string>;
   #handles = new Map<OpId, () => void>();
   #statusBar: StatusBarComponent | null = null;
-  #pendingSave: { json: string | null; ctx: ExtensionContext } | null = null;
+  #pendingSave: { state: SavedSessionState; ctx: ExtensionContext } | null = null;
   #saving: Promise<void> | null = null;
+  #lastSaveSucceeded = true;
   #closed = false;
 
   private constructor(
@@ -68,6 +69,12 @@ export class DeltaPiSession {
 
   threadLink(): ReturnType<Session["threadLink"]> {
     return this.#session.threadLink();
+  }
+
+  checkoutDirectories(): string[] {
+    const state = this.#session.state;
+    if (state.tag === "unbound") return [];
+    return Object.keys(state.tag === "active" ? state.thread.checkouts : state.checkouts);
   }
 
   dispatch(event: SessionEvent, ctx: ExtensionContext): void {
@@ -132,13 +139,9 @@ export class DeltaPiSession {
   }
 
   #scheduleSave(ctx: ExtensionContext): void {
-    const state = this.#session.state;
-    const snapshot =
-      state.tag === "active" && state.thread.tag === "ready"
-        ? { ...state, thread: { ...state.thread, watch: undefined, upload: undefined } }
-        : state;
-    const json = snapshot.tag === "unbound" ? null : `${JSON.stringify(snapshot)}\n`;
-    this.#pendingSave = { json, ctx };
+    const state = this.#session.toSavedState();
+    if (state === null) return;
+    this.#pendingSave = { state, ctx };
 
     if (this.#saving !== null) return;
 
@@ -149,8 +152,10 @@ export class DeltaPiSession {
           this.#pendingSave = null;
 
           try {
-            await writeSessionState(this.#statePath, next.json);
+            await writeSessionState(this.#statePath, next.state);
+            this.#lastSaveSucceeded = true;
           } catch (error: unknown) {
+            this.#lastSaveSucceeded = false;
             if (!this.#closed) {
               notify(
                 `Couldn't save sync state to disk (${errorMessage(error)}). Syncing continues for now, but may not resume automatically after restarting Pi.`,
@@ -195,6 +200,10 @@ export class DeltaPiSession {
 
         case "connect_checkout":
           void this.#connectCheckout(effect, ctx);
+          break;
+
+        case "detach_checkout":
+          void this.#detachCheckout(effect, ctx);
           break;
 
         case "watch_thread": {
@@ -289,6 +298,27 @@ export class DeltaPiSession {
     } finally {
       this.#handles.delete(opId);
       controller.abort();
+    }
+  }
+
+  async #detachCheckout(effect: Extract<Effect, { tag: "detach_checkout" }>, ctx: ExtensionContext): Promise<void> {
+    const { opId, directory, threadId, reference } = effect;
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.#handles.set(opId, () => controller.abort());
+    try {
+      // A restart must retry detach, not reattach the worktree if its receipt was lost.
+      await this.#saving;
+      if (signal.aborted) return;
+      const result = this.#lastSaveSucceeded
+        ? await this.#cli.detachWorktree(threadId, reference, signal).catch(checkoutProcessFailure)
+        : {
+            ok: false as const,
+            error: { code: "checkout_not_saved", reason: "Pi couldn't save the detach request.", retryable: false },
+          };
+      this.dispatch({ tag: "detach_checkout_result", directory, opId, result }, ctx);
+    } finally {
+      this.#handles.delete(opId);
     }
   }
 
@@ -387,19 +417,10 @@ function restoreFailedNotice(detail: string): string {
   return `Couldn't restore this session's previous Delta sync state (${detail}). Your Pi conversation is unaffected; run /delta-share if you want to reconnect it.`;
 }
 
-async function writeSessionState(path: string, json: string | null): Promise<void> {
-  if (json === null) {
-    try {
-      await unlink(path);
-    } catch (error: unknown) {
-      if (!isEnoent(error)) throw error;
-    }
-    return;
-  }
-
+async function writeSessionState(path: string, state: SavedSessionState): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const tempPath = `${path}.${randomUUID()}.tmp`;
-  await writeFile(tempPath, json, { mode: 0o600 });
+  await writeFile(tempPath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
   await rename(tempPath, path);
 }
 

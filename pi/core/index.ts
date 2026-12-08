@@ -9,6 +9,7 @@ export type {
   Notice,
   Publication,
   Result,
+  SavedSessionState,
   SessionEvent,
   SessionState,
   StepResult,

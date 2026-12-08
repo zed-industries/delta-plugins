@@ -1,7 +1,7 @@
 import { matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
 import type { ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
-import type { CommandError, PreparedCheckout, Publication, RemoteMessage, Result, WatchUpdate } from "../session.ts";
+import type { CommandError, Publication, RemoteMessage, Result, WatchUpdate } from "../session.ts";
 
 // TODO: Check delta thread contract version and add thread capture, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
@@ -9,6 +9,7 @@ export class DeltaCli {
   #producerName: string;
   #runProcess: RunProcess;
   #executable: string;
+  #worktreeChanges = new Map<ThreadId, Promise<Result<void, CommandError>>>();
 
   constructor(options: DeltaCliOptions) {
     this.#source = options.source;
@@ -69,21 +70,45 @@ export class DeltaCli {
     );
   }
 
-  async attachWorktree(
+  attachWorktree(thread: ThreadId, reference: WorktreeRef, signal: AbortSignal): Promise<Result<void, CommandError>> {
+    return this.#changeThreadWorktree("attach", thread, reference, signal);
+  }
+
+  detachWorktree(thread: ThreadId, reference: WorktreeRef, signal: AbortSignal): Promise<Result<void, CommandError>> {
+    return this.#changeThreadWorktree("detach", thread, reference, signal);
+  }
+
+  async #changeThreadWorktree(
+    operation: "attach" | "detach",
     thread: ThreadId,
     reference: WorktreeRef,
     signal: AbortSignal,
   ): Promise<Result<void, CommandError>> {
-    const output = await this.#run(["worktree", "attach", reference, "--thread", thread], signal);
-    return parseOutput(output, (value) =>
-      value.operation === "attached" && value.thread_id === thread && value.reference === reference
-        ? { ok: true, value: undefined }
-        : null,
-    );
+    const previous = this.#worktreeChanges.get(thread);
+    const request = (async () => {
+      // Once sent, let the bounded command settle before another change to this
+      // thread. Killing its CLI would not tell us whether Delta applied it.
+      await previous?.catch(() => {});
+      signal.throwIfAborted();
+      const output = await this.#run(["worktree", operation, reference, "--thread", thread]);
+      return parseOutput(output, (value) =>
+        value.operation === `${operation}ed` && value.thread_id === thread && value.reference === reference
+          ? { ok: true, value: undefined }
+          : null,
+      );
+    })();
+    this.#worktreeChanges.set(thread, request);
+    try {
+      return await request;
+    } finally {
+      if (this.#worktreeChanges.get(thread) === request) {
+        this.#worktreeChanges.delete(thread);
+      }
+    }
   }
 
   async mountExistingCheckout(
-    { reference, directory }: PreparedCheckout,
+    { reference, directory }: { reference: WorktreeRef; directory: string },
     startProcess: StartCliStream,
     signal: AbortSignal,
   ): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> }, CommandError>> {

@@ -135,17 +135,24 @@ export function renderStatusBar(
     case "active": {
       const audience = audienceLabel(state.publication);
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
-      const syncing = ({ upload, url, watch }: Extract<ThreadState, { tag: "ready" }>): string[] => {
-        const checkouts = Object.values(state.checkouts);
-        const phase = (["blocked", "backoff", "opening", "waiting"] as const).find((tag) =>
-          checkouts.some((checkout) => checkout.tag === tag),
+      const syncing = ({ upload, url, watch, checkouts }: Extract<ThreadState, { tag: "ready" }>): string[] => {
+        const checkoutStates = Object.values(checkouts);
+        let phase = (
+          ["detach_blocked", "blocked", "detach_backoff", "backoff", "detaching", "opening", "waiting"] as const
+        ).find((tag) => checkoutStates.some((checkout) => checkout.tag === tag));
+        if (phase === "waiting") {
+          phase = watch.tag === "unavailable" ? "blocked" : "opening";
+        }
+
+        const repositorySyncExpected = checkoutStates.some(
+          ({ tag }) =>
+            tag === "mounted" ||
+            tag === "opening" ||
+            tag === "backoff" ||
+            (tag === "waiting" && watch.tag !== "unavailable"),
         );
-        const hasMountedRepository = checkouts.some((checkout) => checkout.tag === "mounted");
-        const status = theme.fg("success", hasMountedRepository ? "Syncing" : "Syncing (conversation only)");
-        const checkoutStatus =
-          phase === undefined
-            ? undefined
-            : CHECKOUT_STATUS[phase === "waiting" && watch.tag === "unavailable" ? "blocked" : phase];
+        const status = theme.fg("success", repositorySyncExpected ? "Syncing" : "Syncing (conversation only)");
+        const checkoutStatus = phase === undefined ? undefined : CHECKOUT_STATUS[phase];
         const detail =
           checkoutStatus === undefined ? "" : `${sep}${theme.fg(checkoutStatus.color, checkoutStatus.text)}`;
         let publicationStatus = "";
@@ -196,10 +203,12 @@ export function renderStatusBar(
 }
 
 const CHECKOUT_STATUS = {
-  waiting: { color: "muted", text: "Waiting for repository sync" },
   opening: { color: "muted", text: "Connecting repository" },
   backoff: { color: "warning", text: "Repository reconnecting" },
   blocked: { color: "warning", text: "Repository not syncing" },
+  detaching: { color: "muted", text: "Detaching repository" },
+  detach_backoff: { color: "warning", text: "Retrying repository detach" },
+  detach_blocked: { color: "warning", text: "Repository detach failed" },
 } as const;
 
 export const renderRemoteMessage: MessageRenderer = (message, { outputPad }, theme) => {
@@ -290,6 +299,12 @@ const NOTICE_LEVEL = {
   thread_create_failed: "error",
   record_messages_failed: "error",
   checkout_failed: "warning",
+  checkout_detached: "info",
+  checkout_stopped: "info",
+  checkout_detach_failed: "warning",
+  checkout_detach_pending: "info",
+  checkout_not_found: "info",
+  detach_not_ready: "info",
   session_unshared: "info",
   resume_no_destination: "error",
   already_syncing: "info",
@@ -320,6 +335,24 @@ export function formatNotice(notice: Notice): string {
 
     case "checkout_failed":
       return `Repository isn't syncing (${notice.directory}). ${formatFailure(notice.error, "/delta-attach")} Chat sync is unaffected.`;
+
+    case "checkout_detached":
+      return `Removed ${notice.directory} from this Delta thread. Local files are unchanged.`;
+
+    case "checkout_stopped":
+      return `Stopped syncing ${notice.directory}. Local files are unchanged.`;
+
+    case "checkout_detach_failed":
+      return `Couldn't remove ${notice.directory} from this thread: ${notice.error.reason} Retry with /delta-detach ${notice.directory}.`;
+
+    case "checkout_detach_pending":
+      return "This repository has a pending detach. Run /delta-detach with its path to retry if it failed.";
+
+    case "checkout_not_found":
+      return "This checkout isn't synced by this Pi session.";
+
+    case "detach_not_ready":
+      return "Connect this session to Delta before detaching a repository.";
 
     case "session_unshared":
       return "This session isn't syncing to Delta yet. Run /delta-share to start.";

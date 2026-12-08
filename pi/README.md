@@ -14,6 +14,8 @@ Run `/delta-share` to sync the conversation and the Git repository Pi started in
 
 Run `/delta-attach <path>` after sharing to add another Git repository to the same thread. Relative paths resolve from Pi's working directory; this doesn't change that directory. Each repository needs a commit and a Git remote. If its `.delta/settings.json` names an organization, it must match the thread's destination. Pi reconnects interrupted mounts independently. Pausing or exiting releases Pi's mounts without deleting your files. Outside Git, or when a repository can't sync, Pi still syncs the conversation.
 
+Run `/delta-detach <name-or-path>` to stop syncing a checkout and remove it from the thread. This also works for the starting checkout. Local files stay in place, and chat keeps syncing even after the last checkout is detached. Run `/delta-detach` without arguments to list the session's checkouts. If two checkouts have the same folder name, use a path.
+
 Run `/delta-setup` in a Git repository to choose the organization and whether future sessions record manually, privately, or to the organization. Pi saves the choice in `.delta/settings.json`. Setup does not publish the current session; use `/delta-share` for that.
 
 The status bar shows when people are in the thread in Delta or a Delta turn is running. Pi reconnects the activity stream in the background without interrupting chat or file sync. Collaborator messages, completed agent replies, and delivered comments appear in Pi's conversation and are available to the model on the next prompt. They don't start a turn or get sent back to Delta. Pi adds each message or comment once, even after reconnecting.

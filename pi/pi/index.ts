@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
+import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { copyToClipboard } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../core/ids.ts";
@@ -208,9 +209,7 @@ export default function delta(pi: ExtensionAPI): void {
       if (session === null) return;
 
       try {
-        const directory = await repositoryRoot(
-          path === "~" || /^~[\\/]/.test(path) ? resolve(homedir(), path.slice(2)) : resolve(ctx.cwd, path),
-        );
+        const directory = await repositoryRoot(resolveCheckoutPath(path, ctx.cwd));
         if (active !== session) return;
         if (directory === null) {
           notify("That path isn't in a Git repository.", "warning", ctx);
@@ -223,6 +222,51 @@ export default function delta(pi: ExtensionAPI): void {
           reportError(ctx, error);
         }
       }
+    },
+  });
+
+  pi.registerCommand("delta-detach", {
+    description: "Remove a repository from the Delta thread without deleting its files: /delta-detach [<name-or-path>]",
+    handler: async (args, ctx) => {
+      const session = active;
+      if (session === null) return;
+
+      const target = args.trim();
+      const directories = session.checkoutDirectories();
+      if (!target) {
+        notify(
+          directories.length ? `Checkouts:\n${directories.join("\n")}` : "This session has no checkouts.",
+          "info",
+          ctx,
+        );
+        return;
+      }
+
+      let directory: string | undefined;
+      if (/[\\/]/.test(target) || [".", "..", "~"].includes(target) || isAbsolute(target)) {
+        const path = resolveCheckoutPath(target, ctx.cwd);
+        // A deleted checkout can still be detached by its recorded path.
+        const canonical = await realpath(path).catch(() => path);
+        if (active !== session) return;
+        directory = containingCheckout(canonical, directories) ?? containingCheckout(path, directories);
+      } else {
+        const matches = directories.filter((path) => basename(path) === target);
+        if (matches.length > 1) {
+          notify(
+            `More than one checkout is named ${target}. Use one of these paths:\n${matches.join("\n")}`,
+            "warning",
+            ctx,
+          );
+          return;
+        }
+        directory = matches[0];
+      }
+
+      if (directory === undefined) {
+        notifyNotice({ tag: "checkout_not_found" }, ctx);
+        return;
+      }
+      session.dispatch({ tag: "detach_checkout", directory }, ctx);
     },
   });
 
@@ -251,6 +295,22 @@ export default function delta(pi: ExtensionAPI): void {
 
 function reportError(ctx: ExtensionContext, error: unknown): void {
   notify(error instanceof Error ? error.message : String(error), "error", ctx);
+}
+
+function resolveCheckoutPath(path: string, cwd: string): string {
+  return path === "~" || /^~[\\/]/.test(path) ? resolve(homedir(), path.slice(2)) : resolve(cwd, path);
+}
+
+function containingCheckout(path: string, directories: readonly string[]): string | undefined {
+  let deepest: string | undefined;
+  for (const directory of directories) {
+    const inside = relative(directory, path);
+    if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) continue;
+    if (deepest === undefined || directory.length > deepest.length) {
+      deepest = directory;
+    }
+  }
+  return deepest;
 }
 
 const MAX_BUFFER_BYTES = 1024 * 1024;

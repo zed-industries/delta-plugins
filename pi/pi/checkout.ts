@@ -54,7 +54,7 @@ export async function mountWorktree(
   if (!mounted.ok) return mounted;
 
   const { reference: exact } = mounted.value;
-  if (!effect.worktrees.includes(exact)) {
+  if (effect.ensureAttachment || !effect.worktrees.includes(exact)) {
     // The initial scan may take a while. Recheck policy before making the worktree visible.
     const beforeAttach = await checkCheckoutPolicy(directory, organizationId, ctx, signal);
     if (!beforeAttach.ok) return beforeAttach;

@@ -819,8 +819,89 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         references,
       );
       expect(existsSync(inventoryCalled)).toBe(false);
+
+      const repoPid = Number(readFileSync(mountPid, "utf8"));
+      const addedPid = Number(readFileSync(additionalPid, "utf8"));
+      await resumed.client.prompt("/delta-detach additional repo");
+      await waitUntil(
+        () => threadStatus(delta, threadId, sessionId).worktrees.items?.length === 1,
+        "the added checkout to detach by name",
+      );
+      await resumed.waitForWidget(syncing);
+      await waitUntil(() => !isProcessAlive(addedPid), "only the added checkout mount to stop");
+      expect(isProcessAlive(repoPid)).toBe(true);
+      expect(threadStatus(delta, threadId, sessionId).worktrees.items).toMatchObject([{ reference }]);
     } finally {
       await resumed.stop();
+    }
+  });
+
+  it("retries detaching the starting checkout after restart without remounting it", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-checkout-detach-")));
+    tempDirs.push(dir);
+    const repo = makeCheckout(dir);
+    const allowDetach = join(dir, "allow-detach");
+    const mountLog = join(dir, "mounts");
+    const wrapper = join(dir, "delta-wrapper.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+case "$2:$3" in
+  worktree:detach)
+    if [ ! -f ${shellQuote(allowDetach)} ]; then
+      printf '%s\\n' '{"error":{"code":"app_unavailable","message":"Delta stopped","retryable":true}}'
+      exit 1
+    fi ;;
+  worktree:mount) echo mount >> ${shellQuote(mountLog)} ;;
+esac
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const env = { ...delta.env, DELTA_CLI: wrapper };
+    const first = await startPi({ dir: repo, env });
+    let sessionFile: string;
+    let sessionId: string;
+    let threadId: string;
+    try {
+      const state = await first.client.getState();
+      sessionId = state.sessionId;
+      sessionFile = state.sessionFile!;
+      await first.client.prompt(share);
+      await first.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await first.client.prompt("/delta-detach");
+      await waitUntil(
+        () => first.notices().includes(`Delta · Checkouts:\n${repo}`),
+        "the starting checkout to be listed",
+      );
+
+      await first.client.prompt("/delta-detach .");
+      await first.waitForWidget([
+        withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY} · Retrying repository detach`),
+      ]);
+      expect(threadStatus(delta, threadId, sessionId).worktrees.items).toHaveLength(1);
+      await first.client.promptAndWait("chat while detach waits");
+      await waitUntil(() => transcript(delta, threadId).length === 2, "chat to record while detach retries");
+    } finally {
+      await first.stop();
+    }
+
+    writeFileSync(allowDetach, "");
+    const restored = await startPi({ dir: repo, env, sessionFile });
+    try {
+      expect((await restored.client.getState()).sessionId).toBe(sessionId);
+      await restored.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
+      await waitUntil(
+        () => threadStatus(delta, threadId, sessionId).worktrees.items?.length === 0,
+        "the saved detach to remove the worktree from Delta",
+      );
+      expect(readFileSync(mountLog, "utf8")).toBe("mount\n");
+      expect(readFileSync(join(repo, "note.txt"), "utf8")).toBe("initial content\n");
+      await restored.client.promptAndWait("chat still syncs");
+      await waitUntil(() => transcript(delta, threadId).length === 4, "conversation-only recording after detach");
+    } finally {
+      await restored.stop();
     }
   });
 

@@ -3,7 +3,7 @@ import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-age
 import { hyperlink, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "vitest";
 import { opId, producerId, Session, threadId } from "../core/index.ts";
-import type { Failure, Publication } from "../core/index.ts";
+import type { Failure, Publication, ThreadState } from "../core/index.ts";
 import { worktreeRef } from "../core/ids.ts";
 import { remoteMessageEntry } from "../pi/remote.ts";
 import {
@@ -168,7 +168,31 @@ describe("Delta Pi status bar and failure copy", () => {
     ]);
   });
 
-  test("keeps the repository warning when another repository is syncing", () => {
+  test.each<{ checkouts: Extract<ThreadState, { tag: "ready" }>["checkouts"]; status: string }>([
+    {
+      checkouts: { "/repo": { tag: "waiting", reference: null, attempt: 1 } },
+      status: "Syncing · Connecting repository",
+    },
+    {
+      checkouts: { "/repo": { tag: "opening", reference: null, opId: opId(2), attempt: 1 } },
+      status: "Syncing · Connecting repository",
+    },
+    {
+      checkouts: { "/repo": { tag: "backoff", reference: null, opId: opId(2), attempt: 1 } },
+      status: "Syncing · Repository reconnecting",
+    },
+    {
+      checkouts: { "/repo": { tag: "blocked", reference: null } },
+      status: "Syncing (conversation only) · Repository not syncing",
+    },
+    {
+      checkouts: {
+        "/blocked": { tag: "blocked", reference: null },
+        "/mounted": { tag: "mounted", reference: worktreeRef("w1"), opId: opId(2) },
+      },
+      status: "Syncing · Repository not syncing",
+    },
+  ])("shows $status for checkout progress", ({ checkouts, status }) => {
     const lines = renderStatusBar(
       {
         tag: "active",
@@ -181,16 +205,13 @@ describe("Delta Pi status bar and failure copy", () => {
           url: null,
           watch: { tag: "live", count: 0, running: false, opId: opId(1), publication: null, worktrees: null },
           upload: null,
+          checkouts,
         },
         cursor: { entryId: null, sequence: 1 },
-        checkouts: {
-          "/blocked": { tag: "blocked", reference: null },
-          "/mounted": { tag: "mounted", reference: worktreeRef("w1"), opId: opId(2) },
-        },
       },
       plainTheme,
     );
-    expect(lines).toEqual(["● Delta · Acme · Syncing · Repository not syncing"]);
+    expect(lines).toEqual([`● Delta · Acme · ${status}`]);
   });
 
   test("uses the watched URL without hiding it when uploads fail", () => {

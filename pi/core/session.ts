@@ -1,17 +1,15 @@
-import { opId, producerId, threadId, worktreeRef } from "./ids.ts";
+import { matchesWorktreeRef, opId, producerId, threadId, worktreeRef } from "./ids.ts";
 import type { OpId, ProducerId, ThreadId, WorktreeRef } from "./ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "./json.ts";
 
-// TODO: Add exclusive session ownership state so concurrent processes on the same session don't race on recording, mounts, or watches.
-export type SessionState =
-  | { tag: "unbound" }
+export type SavedSessionState =
   | {
       tag: "active";
       producerId: ProducerId;
       publication: Publication;
-      thread: ThreadState;
+      binding: ThreadBinding;
       cursor: RecordingCursor;
-      checkouts: Record<string, CheckoutState>;
+      checkouts: Record<string, SavedCheckout>;
     }
   | {
       tag: "paused";
@@ -20,13 +18,39 @@ export type SessionState =
       binding: ThreadBinding;
       cursor: RecordingCursor;
       error: Failure | null;
-      checkouts: Record<string, CheckoutBinding>;
+      checkouts: Record<string, SavedCheckout>;
+    };
+
+// TODO: Add exclusive session ownership state so concurrent processes on the same session don't race on recording, mounts, or watches.
+export type SessionState =
+  | { tag: "unbound" }
+  | Extract<SavedSessionState, { tag: "paused" }>
+  | {
+      tag: "active";
+      producerId: ProducerId;
+      publication: Publication;
+      thread: ThreadState;
+      cursor: RecordingCursor;
     };
 
 // TODO: Observe subagents and thread metadata on the watch.
 export type ThreadState =
-  | { tag: "creating"; opId: OpId; attempt: number; binding: ThreadBinding; lastError: Failure | null }
-  | { tag: "backoff"; opId: OpId; attempt: number; binding: ThreadBinding; error: Failure }
+  | {
+      tag: "creating";
+      opId: OpId;
+      attempt: number;
+      binding: ThreadBinding;
+      lastError: Failure | null;
+      checkouts: Record<string, SavedCheckout>;
+    }
+  | {
+      tag: "backoff";
+      opId: OpId;
+      attempt: number;
+      binding: ThreadBinding;
+      error: Failure;
+      checkouts: Record<string, SavedCheckout>;
+    }
   | {
       tag: "ready";
       threadId: ThreadId;
@@ -34,6 +58,7 @@ export type ThreadState =
       url: string | null;
       watch: WatchState;
       upload: UploadState;
+      checkouts: Record<string, CheckoutState>;
     };
 
 type ThreadBinding =
@@ -70,17 +95,15 @@ type WatchState =
       worktrees: readonly WorktreeRef[] | null;
     };
 
-type CheckoutBinding = { reference: WorktreeRef | null };
-type CheckoutTarget = CheckoutBinding & { directory: string };
-export type PreparedCheckout = CheckoutTarget & { reference: WorktreeRef };
+type CheckoutState =
+  | { tag: "blocked"; reference: WorktreeRef | null }
+  | { tag: "waiting"; reference: WorktreeRef | null; attempt: number }
+  | { tag: "opening" | "backoff"; reference: WorktreeRef | null; opId: OpId; attempt: number }
+  | { tag: "mounted"; reference: WorktreeRef; opId: OpId }
+  | { tag: "detaching" | "detach_backoff"; reference: WorktreeRef; opId: OpId; attempt: number }
+  | { tag: "detach_blocked"; reference: WorktreeRef };
 
-type CheckoutState = CheckoutBinding &
-  (
-    | { tag: "idle" | "blocked" }
-    | { tag: "waiting"; attempt: number }
-    | { tag: "opening" | "backoff"; opId: OpId; attempt: number }
-    | { tag: "mounted"; opId: OpId; reference: WorktreeRef }
-  );
+type SavedCheckout = { reference: WorktreeRef | null } | { reference: WorktreeRef; detach: true };
 
 // TODO: Track live turn_start/turn_end signals and abort the local turn when Delta returns a fenced receipt.
 type RecordingState =
@@ -91,9 +114,7 @@ type RecordingState =
 
 export type RecordingCursor = { readonly entryId: string | null; readonly sequence: number };
 
-type RecordingSession = Pick<Extract<SessionState, { tag: "active" }>, "producerId" | "publication" | "cursor"> & {
-  checkouts: Readonly<Record<string, CheckoutBinding>>;
-};
+type RecordingSession = Omit<Extract<SavedSessionState, { tag: "active" }>, "tag" | "binding">;
 
 export type Publication = { organizationId: string; organizationName: string | null; visibility: Visibility };
 export type Visibility = "private" | "organization";
@@ -122,7 +143,9 @@ export type SessionEvent =
   | { tag: "attach_checkout"; directory: string }
   | { tag: "connect_checkout_result"; directory: string; opId: OpId; result: Result<WorktreeRef, CommandError> }
   | { tag: "checkout_mount_ended"; directory: string; opId: OpId; error: CommandError }
-  | { tag: "retry_connect_checkout"; directory: string; opId: OpId }
+  | { tag: "retry_checkout"; directory: string; opId: OpId }
+  | { tag: "detach_checkout"; directory: string }
+  | { tag: "detach_checkout_result"; directory: string; opId: OpId; result: Result<void, CommandError> }
   | { tag: "pause" }
   | { tag: "resume" };
 
@@ -137,8 +160,10 @@ export type Effect =
       threadId: ThreadId;
       publication: Publication;
       worktrees: readonly WorktreeRef[];
-      checkout: CheckoutTarget;
+      ensureAttachment: boolean;
+      checkout: { directory: string; reference: WorktreeRef | null };
     }
+  | { tag: "detach_checkout"; opId: OpId; threadId: ThreadId; directory: string; reference: WorktreeRef }
   | { tag: "schedule_timer"; opId: OpId; at: number; event: SessionEvent }
   | { tag: "cancel"; opId: OpId };
 
@@ -146,6 +171,9 @@ export type Notice =
   | { tag: "thread_create_failed"; error: Failure; retry: "share" | "resume" }
   | { tag: "record_messages_failed"; error: Failure }
   | { tag: "checkout_failed"; directory: string; error: Failure }
+  | { tag: "checkout_detached"; directory: string }
+  | { tag: "checkout_stopped"; directory: string }
+  | { tag: "checkout_detach_failed"; directory: string; error: Failure }
   | ShareRefusal
   | LinkUnavailable
   | { tag: "resume_no_destination" | "pause_unshared" | "sync_paused" }
@@ -156,7 +184,10 @@ export type Notice =
         | "attach_paused"
         | "attach_connecting"
         | "checkout_already_mounted"
-        | "checkout_already_opening";
+        | "checkout_already_opening"
+        | "checkout_detach_pending"
+        | "checkout_not_found"
+        | "detach_not_ready";
     }
   | { tag: "thread_url_ready"; url: string };
 
@@ -191,22 +222,19 @@ export class Session {
   }
 
   static restore(saved: unknown, clock: Clock): Result<{ session: Session; effects: Effect[] }, string> {
-    const parsed = parseSessionState(saved);
+    const parsed = parseSavedSessionState(saved);
     if (!parsed.ok) return parsed;
 
     const session = new Session(clock);
     const effects: Effect[] = [];
 
     switch (parsed.value.tag) {
-      case "unbound":
-        break;
-
       case "paused":
         session.#state = parsed.value;
         break;
 
       case "active":
-        session.#resume(parsed.value, bindingOf(parsed.value.thread), effects);
+        session.#resume(parsed.value, parsed.value.binding, effects);
         break;
     }
 
@@ -215,6 +243,18 @@ export class Session {
 
   get state(): Readonly<SessionState> {
     return this.#state;
+  }
+
+  toSavedState(): SavedSessionState | null {
+    const state = this.#state;
+    if (state.tag === "unbound") return null;
+    if (state.tag === "paused") return state;
+
+    return {
+      tag: "active",
+      ...recordingSessionOf(state),
+      binding: bindingOf(state.thread),
+    };
   }
 
   get isSyncing(): boolean {
@@ -293,7 +333,7 @@ export class Session {
 
               case "backoff":
                 effects.push({ tag: "cancel", opId: thread.opId });
-                this.#ensureThread(this.#state, thread.binding, effects, thread.attempt);
+                this.#ensureThread(recordingSessionOf(this.#state), thread.binding, effects, thread.attempt);
                 break;
 
               case "ready": {
@@ -309,8 +349,8 @@ export class Session {
                       effects.push({ tag: "cancel", opId: recording.opId });
                     }
                     cancelWatch(thread.watch, effects);
-                    cancelCheckouts(this.#state.checkouts, effects);
-                    this.#ensureThread(this.#state, bindingOf(thread), effects);
+                    cancelCheckouts(thread.checkouts, effects);
+                    this.#ensureThread(recordingSessionOf(this.#state), bindingOf(thread), effects);
                     break;
                 }
                 break;
@@ -326,7 +366,7 @@ export class Session {
         if (this.#state.tag !== "active") break;
         if (this.#state.thread.tag !== "creating" || this.#state.thread.opId !== event.opId) break;
 
-        const { attempt, binding } = this.#state.thread;
+        const { attempt, binding, checkouts } = this.#state.thread;
         const result =
           event.result.ok && binding.threadId !== null && event.result.value !== binding.threadId
             ? err({
@@ -338,7 +378,7 @@ export class Session {
 
         if (result.ok) {
           const url = binding.tag === "accepted" ? binding.url : null;
-          this.#enterReady(this.#state, result.value, url, effects);
+          this.#enterReady(recordingSessionOf(this.#state), result.value, url, effects);
         } else if (result.error.retryable) {
           const timerOpId = this.#allocOp();
           const retryAt = this.#clock.now() + backoffDelayMs(attempt);
@@ -349,6 +389,7 @@ export class Session {
             attempt,
             binding,
             error: toFailure(result.error),
+            checkouts,
           };
 
           effects.push({
@@ -370,7 +411,7 @@ export class Session {
         if (this.#state.thread.tag !== "backoff" || this.#state.thread.opId !== event.opId) break;
 
         this.#ensureThread(
-          this.#state,
+          recordingSessionOf(this.#state),
           this.#state.thread.binding,
           effects,
           this.#state.thread.attempt + 1,
@@ -561,7 +602,11 @@ export class Session {
         }
 
         const { directory } = event;
-        const checkout = state.checkouts[directory];
+        const checkout = state.thread.checkouts[directory];
+        if (checkout !== undefined && referenceToDetach(checkout) !== null) {
+          notices.push({ tag: "checkout_detach_pending" });
+          break;
+        }
         if (checkout?.tag === "opening" || checkout?.tag === "waiting" || checkout?.tag === "mounted") {
           notices.push({ tag: checkout.tag === "mounted" ? "checkout_already_mounted" : "checkout_already_opening" });
           break;
@@ -575,20 +620,15 @@ export class Session {
       }
 
       case "connect_checkout_result": {
-        if (this.#state.tag !== "active") break;
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
 
         const { directory, opId } = event;
-        const checkout = this.#state.checkouts[directory];
+        const checkouts = this.#state.thread.checkouts;
+        const checkout = checkouts[directory];
         if (checkout?.tag !== "opening" || checkout.opId !== opId) break;
 
         if (!event.result.ok) {
-          this.#checkoutFailed(
-            { directory, reference: checkout.reference },
-            checkout.attempt,
-            event.result.error,
-            effects,
-            notices,
-          );
+          this.#checkoutFailed(directory, checkout, checkout.attempt, event.result.error, effects, notices);
         } else if (checkout.reference === null) {
           // Record the prepared reference before letting the mount bind it to a directory.
           this.#startCheckoutConnection(
@@ -596,36 +636,121 @@ export class Session {
             checkout.attempt,
             effects,
             notices,
+            true,
           );
         } else {
-          this.#state.checkouts[directory] = { tag: "mounted", reference: event.result.value, opId };
+          checkouts[directory] = { tag: "mounted", reference: event.result.value, opId };
         }
         break;
       }
 
       case "checkout_mount_ended": {
-        if (this.#state.tag !== "active") break;
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
 
         const { directory, opId } = event;
-        const checkout = this.#state.checkouts[directory];
+        const checkout = this.#state.thread.checkouts[directory];
         if (checkout?.tag === "mounted" && checkout.opId === opId) {
-          this.#checkoutFailed({ directory, reference: checkout.reference }, 1, event.error, effects, notices);
+          this.#checkoutFailed(directory, checkout, 1, event.error, effects, notices);
         }
         break;
       }
 
-      case "retry_connect_checkout": {
-        if (this.#state.tag !== "active") break;
+      case "retry_checkout": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
 
         const { directory, opId } = event;
-        const checkout = this.#state.checkouts[directory];
-        if (checkout?.tag === "backoff" && checkout.opId === opId) {
+        const { threadId, checkouts } = this.#state.thread;
+        const checkout = checkouts[directory];
+        if (checkout?.tag === "detach_backoff" && checkout.opId === opId) {
+          checkouts[directory] = this.#startCheckoutDetach(
+            threadId,
+            directory,
+            checkout.reference,
+            checkout.attempt + 1,
+            effects,
+          );
+        } else if (checkout?.tag === "backoff" && checkout.opId === opId) {
           this.#startCheckoutConnection(
             { directory, reference: checkout.reference },
             checkout.attempt + 1,
             effects,
             notices,
           );
+        }
+        break;
+      }
+
+      case "detach_checkout": {
+        const state = this.#state;
+        if (state.tag !== "active" || state.thread.tag !== "ready") {
+          notices.push({ tag: "detach_not_ready" });
+          break;
+        }
+
+        const { directory } = event;
+        const { threadId, checkouts } = state.thread;
+        const checkout = checkouts[directory];
+
+        if (checkout === undefined) {
+          notices.push({ tag: "checkout_not_found" });
+          break;
+        }
+
+        switch (checkout.tag) {
+          case "detaching":
+            notices.push({ tag: "checkout_detach_pending" });
+            return { effects, notices };
+
+          case "opening":
+          case "backoff":
+          case "mounted":
+          case "detach_backoff":
+            effects.push({ tag: "cancel", opId: checkout.opId });
+            break;
+
+          case "waiting":
+          case "blocked":
+          case "detach_blocked":
+            break;
+        }
+
+        const { reference } = checkout;
+        const anotherCheckoutNeedsWorktree =
+          reference !== null &&
+          Object.entries(checkouts).some(([path, candidate]) => {
+            if (path === directory || referenceToDetach(candidate) !== null) return false;
+
+            const candidateReference = candidate.reference;
+            if (candidateReference === null) return false;
+
+            // Either checkout may still have the bare history reference from create.
+            return (
+              matchesWorktreeRef(reference, candidateReference) || matchesWorktreeRef(candidateReference, reference)
+            );
+          });
+
+        if (reference === null || anotherCheckoutNeedsWorktree) {
+          delete checkouts[directory];
+          notices.push({ tag: "checkout_stopped", directory });
+        } else {
+          checkouts[directory] = this.#startCheckoutDetach(threadId, directory, reference, 1, effects);
+        }
+        break;
+      }
+
+      case "detach_checkout_result": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+
+        const { directory, opId, result } = event;
+        const { checkouts } = this.#state.thread;
+        const checkout = checkouts[directory];
+        if (checkout?.tag !== "detaching" || checkout.opId !== opId) break;
+
+        if (result.ok) {
+          delete checkouts[directory];
+          notices.push({ tag: "checkout_detached", directory });
+        } else {
+          this.#checkoutFailed(directory, checkout, checkout.attempt, result.error, effects, notices);
         }
         break;
       }
@@ -645,14 +770,14 @@ export class Session {
         }
 
         if (this.#state.thread.tag === "ready") {
-          const { recording } = this.#state.thread;
+          const { recording, watch, checkouts } = this.#state.thread;
           if (recording.tag === "recording" || recording.tag === "backoff") {
             effects.push({ tag: "cancel", opId: recording.opId });
           }
-          cancelWatch(this.#state.thread.watch, effects);
+          cancelWatch(watch, effects);
+          cancelCheckouts(checkouts, effects);
         }
 
-        cancelCheckouts(this.#state.checkouts, effects);
         this.#pause(this.#state, null);
         notices.push({ tag: "sync_paused" });
         break;
@@ -679,7 +804,7 @@ export class Session {
             const { thread } = this.#state;
             if (thread.tag === "backoff") {
               effects.push({ tag: "cancel", opId: thread.opId });
-              this.#ensureThread(this.#state, thread.binding, effects);
+              this.#ensureThread(recordingSessionOf(this.#state), thread.binding, effects);
             } else if (thread.tag === "ready") {
               if (thread.recording.tag === "backoff") {
                 effects.push({ tag: "cancel", opId: thread.recording.opId });
@@ -728,32 +853,31 @@ export class Session {
         url,
         watch: { tag: "unavailable" },
         upload: null,
+        checkouts: {},
       },
       cursor,
-      checkouts: Object.fromEntries(
-        Object.entries(checkouts).map(([directory, { reference }]) => [
-          directory,
-          { tag: "waiting", reference, attempt: 1 },
-        ]),
-      ),
     };
 
     this.#startRecordingPass(1, null, effects);
     this.#startWatch(1, effects);
+    this.#state.thread.checkouts = Object.fromEntries<CheckoutState>(
+      Object.entries(checkouts).map(([directory, checkout]) => [
+        directory,
+        "detach" in checkout
+          ? this.#startCheckoutDetach(id, directory, checkout.reference, 1, effects)
+          : { tag: "waiting", reference: checkout.reference, attempt: 1 },
+      ]),
+    );
   }
 
   #pause(state: Extract<SessionState, { tag: "active" }>, error: Failure | null): void {
     const binding = bindingOf(state.thread);
     this.#state = {
       tag: "paused",
-      producerId: state.producerId,
+      ...recordingSessionOf(state),
       publication: error !== null && binding.tag === "pending" ? null : state.publication,
       binding,
-      cursor: state.cursor,
       error,
-      checkouts: Object.fromEntries(
-        Object.entries(state.checkouts).map(([directory, { reference }]) => [directory, { reference }]),
-      ),
     };
   }
 
@@ -769,9 +893,8 @@ export class Session {
       tag: "active",
       producerId,
       publication,
-      thread: { tag: "creating", opId, attempt, binding, lastError },
+      thread: { tag: "creating", opId, attempt, binding, lastError, checkouts },
       cursor,
-      checkouts: idleCheckouts(checkouts),
     };
 
     effects.push({ tag: "create_thread", opId, producerId, publication, binding });
@@ -793,10 +916,10 @@ export class Session {
 
   #connectWaitingCheckouts(effects: Effect[], notices: Notice[]): void {
     if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
-    const { watch } = this.#state.thread;
+    const { watch, checkouts } = this.#state.thread;
     if (watch.tag !== "live" || watch.publication === null || watch.worktrees === null) return;
 
-    for (const [directory, checkout] of Object.entries(this.#state.checkouts)) {
+    for (const [directory, checkout] of Object.entries(checkouts)) {
       if (checkout.tag === "waiting") {
         this.#startCheckoutConnection({ directory, reference: checkout.reference }, checkout.attempt, effects, notices);
       }
@@ -804,82 +927,107 @@ export class Session {
   }
 
   #deferOpeningCheckouts(effects: Effect[]): void {
-    if (this.#state.tag !== "active") return;
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
-    for (const [directory, checkout] of Object.entries(this.#state.checkouts)) {
+    const { checkouts } = this.#state.thread;
+    for (const [directory, checkout] of Object.entries(checkouts)) {
       if (checkout.tag === "opening") {
-        this.#state.checkouts[directory] = { tag: "waiting", reference: checkout.reference, attempt: checkout.attempt };
+        checkouts[directory] = { tag: "waiting", reference: checkout.reference, attempt: checkout.attempt };
         effects.push({ tag: "cancel", opId: checkout.opId });
       }
     }
   }
 
   #startCheckoutConnection(
-    { directory, reference }: CheckoutTarget,
+    { directory, reference }: { directory: string; reference: WorktreeRef | null },
     attempt: number,
     effects: Effect[],
     notices: Notice[],
+    ensureAttachment = false,
   ): void {
     if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
     const {
       publication,
-      thread: { threadId, watch },
+      thread: { threadId, watch, checkouts },
     } = this.#state;
     if (watch.tag !== "live" || watch.publication === null || watch.worktrees === null) {
-      this.#state.checkouts[directory] = { tag: "waiting", reference, attempt };
+      checkouts[directory] = { tag: "waiting", reference, attempt };
       return;
     }
 
     if (!matchesPublication(watch.publication, publication)) {
-      this.#checkoutFailed(
-        { directory, reference },
-        attempt,
-        {
+      checkouts[directory] = { tag: "blocked", reference };
+      notices.push({
+        tag: "checkout_failed",
+        directory,
+        error: {
           code: "checkout_audience",
           reason: "The thread's organization or visibility in Delta doesn't match the saved destination.",
-          retryable: false,
         },
-        effects,
-        notices,
-      );
+      });
       return;
     }
 
     const opId = this.#allocOp();
-    this.#state.checkouts[directory] = { tag: "opening", reference, opId, attempt };
+    checkouts[directory] = { tag: "opening", reference, opId, attempt };
     effects.push({
       tag: "connect_checkout",
       opId,
       threadId,
       publication,
       worktrees: watch.worktrees,
+      ensureAttachment,
       checkout: { directory, reference },
     });
   }
 
   #checkoutFailed(
-    { directory, reference }: CheckoutTarget,
+    directory: string,
+    checkout: CheckoutState,
     attempt: number,
     error: CommandError,
     effects: Effect[],
     notices: Notice[],
   ): void {
-    if (this.#state.tag !== "active") return;
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
+    const { checkouts } = this.#state.thread;
+    const { reference } = checkout;
+    const detaching = referenceToDetach(checkout);
     if (error.retryable) {
       const opId = this.#allocOp();
-      this.#state.checkouts[directory] = { tag: "backoff", reference, opId, attempt };
+      checkouts[directory] =
+        detaching !== null
+          ? { tag: "detach_backoff", reference: detaching, opId, attempt }
+          : { tag: "backoff", reference, opId, attempt };
       effects.push({
         tag: "schedule_timer",
         opId,
         at: this.#clock.now() + backoffDelayMs(attempt),
-        event: { tag: "retry_connect_checkout", directory, opId },
+        event: { tag: "retry_checkout", directory, opId },
       });
     } else {
-      this.#state.checkouts[directory] = { tag: "blocked", reference };
-      notices.push({ tag: "checkout_failed", directory, error: toFailure(error) });
+      checkouts[directory] =
+        detaching !== null ? { tag: "detach_blocked", reference: detaching } : { tag: "blocked", reference };
+      notices.push({
+        tag: detaching !== null ? "checkout_detach_failed" : "checkout_failed",
+        directory,
+        error: toFailure(error),
+      });
     }
+  }
+
+  #startCheckoutDetach(
+    threadId: ThreadId,
+    directory: string,
+    reference: WorktreeRef,
+    attempt: number,
+    effects: Effect[],
+  ): CheckoutState {
+    const opId = this.#allocOp();
+    effects.push({ tag: "detach_checkout", opId, threadId, directory, reference });
+    return { tag: "detaching", reference, attempt, opId };
   }
 
   #startWatch(attempt: number, effects: Effect[]): void {
@@ -947,20 +1095,45 @@ function cancelCheckouts(checkouts: Readonly<Record<string, CheckoutState>>, eff
   }
 }
 
-function idleCheckouts(checkouts: Readonly<Record<string, CheckoutBinding>>): Record<string, CheckoutState> {
+function referenceToDetach(checkout: CheckoutState): WorktreeRef | null {
+  return checkout.tag === "detaching" || checkout.tag === "detach_backoff" || checkout.tag === "detach_blocked"
+    ? checkout.reference
+    : null;
+}
+
+function savedCheckouts(checkouts: Readonly<Record<string, CheckoutState>>): Record<string, SavedCheckout> {
   return Object.fromEntries(
-    Object.entries(checkouts).map(([directory, { reference }]) => [directory, { tag: "idle", reference }]),
+    Object.entries(checkouts).map(([directory, checkout]) => {
+      const detaching = referenceToDetach(checkout);
+      return [
+        directory,
+        detaching === null ? { reference: checkout.reference } : { reference: detaching, detach: true },
+      ];
+    }),
   );
+}
+
+function recordingSessionOf({
+  producerId,
+  publication,
+  cursor,
+  thread,
+}: Extract<SessionState, { tag: "active" }>): RecordingSession {
+  return {
+    producerId,
+    publication,
+    cursor,
+    checkouts: thread.tag === "ready" ? savedCheckouts(thread.checkouts) : thread.checkouts,
+  };
 }
 
 function bindingOf(thread: ThreadState): ThreadBinding {
   return thread.tag === "ready" ? { tag: "accepted", threadId: thread.threadId, url: thread.url } : thread.binding;
 }
 
-function parseSessionState(value: unknown): Result<SessionState, string> {
+function parseSavedSessionState(value: unknown): Result<SavedSessionState, string> {
   if (!isRecord(value)) return err("expected an object");
   if (typeof value.tag !== "string") return err("missing string tag");
-  if (value.tag === "unbound") return ok({ tag: "unbound" });
   if (value.tag !== "paused" && value.tag !== "active") return err(`unknown tag "${value.tag}"`);
   if (!isNonEmptyString(value.producerId)) return err("invalid producerId");
 
@@ -968,174 +1141,85 @@ function parseSessionState(value: unknown): Result<SessionState, string> {
   if (!cursor.ok) return cursor;
 
   const checkouts = parseCheckouts(value.checkouts);
+  if (!checkouts.ok) return checkouts;
 
-  // Old local bindings never approved an organization. Preserve them without uploading on restore.
+  const binding = parseBinding(value.binding);
+  if (!binding.ok) return binding;
+
   let publication: Publication | null = null;
-  if (value.publication !== undefined && value.publication !== null) {
+  if (value.publication !== null) {
     const { publication: target } = value;
     if (!isRecord(target) || !isNonEmptyString(target.organizationId) || !isVisibility(target.visibility)) {
       return err("invalid publication");
     }
 
-    const organizationName =
-      target.organizationName === undefined || target.organizationName === null
-        ? null
-        : isNonEmptyString(target.organizationName)
-          ? target.organizationName
-          : undefined;
-    if (organizationName === undefined) return err("invalid publication.organizationName");
-
+    const { organizationName } = target;
+    if (organizationName !== null && !isNonEmptyString(organizationName))
+      return err("invalid publication.organizationName");
     publication = { organizationId: target.organizationId, organizationName, visibility: target.visibility };
   }
 
-  const producer = producerId(value.producerId);
-  if (value.tag === "paused") {
-    const binding = parseBinding(value.binding, value.threadId);
-    if (!binding.ok) return binding;
-    if (binding.value.tag === "accepted" && publication === null) return err("missing accepted publication");
-    const error = parseOptionalFailure(value.error);
-    if (!error.ok) return err(`invalid paused.error: ${error.error}`);
-
-    return ok({
-      tag: "paused",
-      producerId: producer,
-      publication,
-      binding: binding.value,
-      cursor: cursor.value,
-      error: error.value,
-      checkouts,
-    });
-  }
-
-  const thread = parseThreadState(value.thread);
-  if (!thread.ok) return err(`invalid active.thread: ${thread.error}`);
-
-  if (publication === null) {
-    return ok({
-      tag: "paused",
-      producerId: producer,
-      publication,
-      binding: { tag: "pending", threadId: bindingOf(thread.value).threadId },
-      cursor: cursor.value,
-      error: null,
-      checkouts: {},
-    });
-  }
-
-  return ok({
-    tag: "active",
-    producerId: producer,
-    publication,
-    thread: thread.value,
+  const session = {
+    producerId: producerId(value.producerId),
+    binding: binding.value,
     cursor: cursor.value,
-    checkouts: idleCheckouts(checkouts),
-  });
+    checkouts: checkouts.value,
+  };
+  if (value.tag === "paused") {
+    if (binding.value.tag === "accepted" && publication === null) return err("missing accepted publication");
+    let error: Failure | null = null;
+    if (value.error !== null) {
+      if (!isRecord(value.error)) return err("invalid paused.error");
+      const { code, reason } = value.error;
+      if ((code !== null && typeof code !== "string") || typeof reason !== "string") return err("invalid paused.error");
+      error = { code, reason };
+    }
+
+    return ok({
+      tag: "paused",
+      ...session,
+      publication,
+      error,
+    });
+  }
+
+  return publication === null ? err("missing active publication") : ok({ tag: "active", ...session, publication });
 }
 
-function parseCheckouts(saved: unknown): Record<string, CheckoutBinding> {
-  if (!isRecord(saved)) return {};
+function parseCheckouts(saved: unknown): Result<Record<string, SavedCheckout>, string> {
+  if (!isRecord(saved)) return err("invalid checkouts");
 
-  const bindings: [string, CheckoutBinding][] = [];
+  const bindings: [string, SavedCheckout][] = [];
   for (const [directory, value] of Object.entries(saved)) {
-    if (!isRecord(value) || !isNonEmptyString(directory)) continue;
-    if (value.reference !== null && !isNonEmptyString(value.reference)) continue;
-
-    bindings.push([
-      directory,
-      {
-        reference: value.reference === null ? null : worktreeRef(value.reference),
-      },
-    ]);
-  }
-  return Object.fromEntries(bindings);
-}
-
-function parseThreadState(value: unknown): Result<ThreadState, string> {
-  if (!isRecord(value)) return err("expected an object");
-  if (typeof value.tag !== "string") return err("missing string tag");
-
-  switch (value.tag) {
-    case "creating": {
-      if (!isPositiveSafeInt(value.opId)) return err("invalid creating.opId");
-      if (!isPositiveSafeInt(value.attempt)) return err("invalid creating.attempt");
-      const binding = parseBinding(value.binding, value.existingId ?? null);
-      if (!binding.ok) return binding;
-      const lastError = parseOptionalFailure(value.lastError);
-      if (!lastError.ok) return err(`invalid creating.lastError: ${lastError.error}`);
-
-      return ok({
-        tag: "creating",
-        opId: opId(value.opId),
-        attempt: value.attempt,
-        binding: binding.value,
-        lastError: lastError.value,
-      });
+    if (
+      !isNonEmptyString(directory) ||
+      !isRecord(value) ||
+      (value.reference !== null && !isNonEmptyString(value.reference))
+    ) {
+      return err(`invalid checkout "${directory}"`);
     }
 
-    case "create_backoff":
-    case "backoff": {
-      if (!isPositiveSafeInt(value.opId)) return err(`invalid ${value.tag}.opId`);
-      if (!isPositiveSafeInt(value.attempt)) return err(`invalid ${value.tag}.attempt`);
-      const binding = parseBinding(value.binding, value.existingId ?? null);
-      if (!binding.ok) return binding;
-      const error = parseOptionalFailure(value.error);
-      if (!error.ok) return err(`invalid ${value.tag}.error: ${error.error}`);
-
-      return ok({
-        tag: "backoff",
-        opId: opId(value.opId),
-        attempt: value.attempt,
-        binding: binding.value,
-        error: error.value ?? { code: null, reason: "" },
-      });
+    const reference = value.reference === null ? null : worktreeRef(value.reference);
+    if (value.detach === undefined) {
+      bindings.push([directory, { reference }]);
+    } else if (value.detach === true && reference !== null) {
+      bindings.push([directory, { reference, detach: true }]);
+    } else {
+      return err(`invalid detach intent for "${directory}"`);
     }
-
-    case "ready": {
-      const id = value.threadId ?? value.id;
-      if (!isNonEmptyString(id)) return err("invalid ready.threadId");
-
-      const url = value.url ?? (isRecord(value.link) && value.link.tag === "ready" ? value.link.url : null);
-
-      return ok({
-        tag: "ready",
-        threadId: threadId(id),
-        recording: { tag: "idle" },
-        url: isNonEmptyString(url) ? url : null,
-        watch: { tag: "unavailable" },
-        upload: null,
-      });
-    }
-
-    default:
-      return err(`unknown tag "${value.tag}"`);
   }
+  return ok(Object.fromEntries(bindings));
 }
 
-function parseOptionalFailure(value: unknown): Result<Failure | null, string> {
-  if (value === undefined || value === null) return ok(null);
-  if (typeof value === "string") return ok({ code: null, reason: value });
-  if (!isRecord(value) || typeof value.reason !== "string") return err("expected a failure object");
-  if (value.code !== undefined && value.code !== null && typeof value.code !== "string") {
-    return err("invalid code");
-  }
-
-  return ok({ code: value.code ?? null, reason: value.reason });
-}
-
-function parseBinding(value: unknown, oldThreadId: unknown): Result<ThreadBinding, string> {
-  const binding = value === undefined ? { tag: "pending", threadId: oldThreadId } : value;
+function parseBinding(binding: unknown): Result<ThreadBinding, string> {
   if (!isRecord(binding)) return err("invalid thread binding");
 
-  if (binding.tag === "accepted" && isNonEmptyString(binding.threadId)) {
-    const url =
-      binding.url === undefined || binding.url === null
-        ? null
-        : isNonEmptyString(binding.url)
-          ? binding.url
-          : undefined;
-    if (url === undefined) return err("invalid thread binding url");
-
-    return ok({ tag: "accepted", threadId: threadId(binding.threadId), url });
+  if (
+    binding.tag === "accepted" &&
+    isNonEmptyString(binding.threadId) &&
+    (binding.url === null || isNonEmptyString(binding.url))
+  ) {
+    return ok({ tag: "accepted", threadId: threadId(binding.threadId), url: binding.url });
   }
 
   if (binding.tag === "pending" && (binding.threadId === null || isNonEmptyString(binding.threadId))) {
@@ -1146,8 +1230,6 @@ function parseBinding(value: unknown, oldThreadId: unknown): Result<ThreadBindin
 }
 
 function parseCursor(value: unknown): Result<RecordingCursor, string> {
-  // Existing session files predate recording.
-  if (value === undefined) return ok({ entryId: null, sequence: 1 });
   if (!isRecord(value) || !isPositiveSafeInt(value.sequence)) return err("invalid cursor.sequence");
   if (value.sequence === 1 && value.entryId === null) return ok({ entryId: null, sequence: 1 });
   if (value.sequence <= 1 || !isNonEmptyString(value.entryId)) return err("invalid cursor.entryId");
