@@ -5,7 +5,7 @@ import { threadUrlOf } from "../core/session.ts";
 import type { Failure, Notice, Publication, SessionState } from "../core/session.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;
-export type RetryCommand = "/delta-share" | "/delta-resume" | "/delta-setup";
+export type RetryCommand = "/delta-share" | "/delta-resume" | "/delta-setup" | "/delta-attach";
 export type StatusBarOptions = { showUrl?: boolean };
 
 export type StatusBarComponent = Component & {
@@ -109,7 +109,16 @@ export function renderStatusBar(
     case "active": {
       const audience = audienceLabel(state.publication);
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
-      const syncing = (): string[] => [line(theme.fg("success", "●"), audience, theme.fg("success", "Syncing"))];
+      const syncing = (): string[] => {
+        const checkouts = Object.values(state.checkouts);
+        const phase = (["blocked", "backoff", "opening", "mounted"] as const).find((tag) =>
+          checkouts.some((checkout) => checkout.tag === tag),
+        );
+        const status = theme.fg("success", phase === "mounted" ? "Syncing chat and files" : "Syncing");
+        const checkoutStatus = CHECKOUT_STATUS[phase ?? "idle"];
+        const detail = checkoutStatus === null ? "" : `${sep}${theme.fg(checkoutStatus.color, checkoutStatus.text)}`;
+        return [line(theme.fg("success", "●"), audience, `${status}${detail}`)];
+      };
 
       switch (state.thread.tag) {
         case "creating":
@@ -143,6 +152,14 @@ export function renderStatusBar(
   }
 }
 
+const CHECKOUT_STATUS = {
+  idle: null,
+  opening: { color: "muted", text: "Connecting checkout" },
+  mounted: null,
+  backoff: { color: "warning", text: "Checkout reconnecting" },
+  blocked: { color: "warning", text: "Checkout not syncing" },
+} as const;
+
 export function formatNotice(notice: Notice, retry: RetryCommand): string {
   switch (notice.tag) {
     case "thread_create_failed":
@@ -153,6 +170,9 @@ export function formatNotice(notice: Notice, retry: RetryCommand): string {
 
     case "thread_url_ready":
       return `Syncing to ${notice.url}`;
+
+    case "checkout_failed":
+      return `Checkout isn't syncing (${notice.directory}). ${formatFailure(notice.error, "/delta-attach")} Chat sync is unaffected.`;
   }
 }
 

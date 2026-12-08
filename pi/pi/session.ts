@@ -6,7 +6,8 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { OpId } from "../core/ids.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
 import { Session } from "../core/session.ts";
-import type { Effect, SessionEvent, SessionState } from "../core/session.ts";
+import type { CommandError, Effect, SessionEvent, SessionState } from "../core/session.ts";
+import { openCheckout } from "./checkout.ts";
 import { advanceCursor, sequenceEntries, translateEntries } from "./transcript.ts";
 import { createStatusBarComponent, formatNotice, notify, renderStatusBar } from "./ui.ts";
 import type { RetryCommand, StatusBarComponent } from "./ui.ts";
@@ -70,7 +71,7 @@ export class DeltaPiSession {
         ? "/delta-share"
         : "/delta-resume";
     for (const notice of notices) {
-      const level = notice.tag === "thread_url_ready" ? "info" : "error";
+      const level = notice.tag === "thread_url_ready" ? "info" : notice.tag === "checkout_failed" ? "warning" : "error";
       notify(formatNotice(notice, retry), level, ctx);
     }
 
@@ -200,6 +201,10 @@ export class DeltaPiSession {
           break;
         }
 
+        case "open_checkout":
+          void this.#runCheckout(effect, ctx);
+          break;
+
         case "schedule_timer": {
           const delayMs = Math.max(0, effect.at - Date.now());
           const timer = setTimeout(() => {
@@ -224,6 +229,40 @@ export class DeltaPiSession {
           break;
         }
       }
+    }
+  }
+
+  async #runCheckout(effect: Extract<Effect, { tag: "open_checkout" }>, ctx: ExtensionContext): Promise<void> {
+    const {
+      opId,
+      checkout: { directory },
+    } = effect;
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.#handles.set(opId, () => controller.abort());
+    try {
+      // Keep the new reference on disk before a mount can bind the checkout to it.
+      if (effect.checkout.reference !== null) {
+        await this.#saving;
+      }
+      if (signal.aborted) return;
+
+      const result = await openCheckout(this.#cli, effect, ctx, signal).catch(checkoutProcessFailure);
+      this.dispatch(
+        {
+          tag: "open_checkout_result",
+          directory,
+          opId,
+          result: result.ok ? { ok: true, value: result.value.reference } : result,
+        },
+        ctx,
+      );
+      if (result.ok && result.value.ended !== null) {
+        this.dispatch({ tag: "checkout_mount_ended", directory, opId, error: await result.value.ended }, ctx);
+      }
+    } finally {
+      this.#handles.delete(opId);
+      controller.abort();
     }
   }
 
@@ -347,4 +386,8 @@ function isEnoent(error: unknown): boolean {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function checkoutProcessFailure(error: unknown): { ok: false; error: CommandError } {
+  return { ok: false, error: { code: null, reason: errorMessage(error), retryable: true } };
 }

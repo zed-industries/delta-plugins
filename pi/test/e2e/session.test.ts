@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -10,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { startDelta } from "./delta.ts";
 import type { DeltaHandle, DeltaOrganization } from "./delta.ts";
@@ -266,16 +267,16 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     async (mode) => {
       const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
       tempDirs.push(dir);
-      execFileSync("git", ["init", "-q", dir]);
-      mkdirSync(join(dir, ".delta"));
+      const repo = makeCheckout(dir);
+      mkdirSync(join(repo, ".delta"));
       writeFileSync(
-        join(dir, ".delta", "settings.json"),
+        join(repo, ".delta", "settings.json"),
         JSON.stringify({
           threads: { mode: "invalid", organization: organization.id, extra: "keep" },
         }),
       );
 
-      const pi = await startPi({ dir, env: delta.env });
+      const pi = await startPi({ dir: repo, env: delta.env });
       try {
         const { sessionId: setupSession } = await pi.client.getState();
         const labels = {
@@ -284,7 +285,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
           organization: `Share them with ${organization.name}`,
         };
         await pi.promptWithSelections("/delta-setup", [`Use ${organization.name}`, labels[mode]]);
-        const settings: unknown = JSON.parse(readFileSync(join(dir, ".delta", "settings.json"), "utf8"));
+        const settings: unknown = JSON.parse(readFileSync(join(repo, ".delta", "settings.json"), "utf8"));
         expect(settings).toEqual({ threads: { mode, organization: organization.id, extra: "keep" } });
         expect(delta.listThreads().some((thread) => thread.external_id === setupSession)).toBe(false);
 
@@ -300,9 +301,11 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         }
 
         const expectedAudience = mode === "private" ? "Private" : "Organization";
-        await pi.waitForWidget([`● Delta · ${expectedAudience} · Syncing`]);
+        await pi.waitForWidget([`● Delta · ${expectedAudience} · Syncing chat and files`]);
         const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
-        expect(threadStatus(delta, threadId, sessionId).upload?.organization_id).toBe(organization.id);
+        const status = threadStatus(delta, threadId, sessionId);
+        expect(status.upload?.organization_id).toBe(organization.id);
+        expect(status.worktrees.items).toHaveLength(1);
 
         await waitUntil(() => transcript(delta, threadId).length === 2, "automatic recording in Delta");
         await expectPublication(delta, threadId, sessionId, mode);
@@ -349,7 +352,9 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
       await first.client.prompt(share);
       await first.waitForWidget([`● Delta · Organization · Syncing · ${publishedUrl}`]);
-      expect(first.notices().filter((notice) => notice === `Delta · Syncing to ${publishedUrl}`)).toHaveLength(1);
+      const linkNotice = `Delta · Syncing to ${publishedUrl}`;
+      await waitUntil(() => first.notices().includes(linkNotice), "initial link notice");
+      expect(first.notices().filter((notice) => notice === linkNotice)).toHaveLength(1);
 
       await first.client.prompt("/delta-link");
       await waitUntil(
@@ -479,7 +484,159 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await second.stop();
     }
   });
+
+  it("syncs the current checkout and an added checkout, recovering their mounts independently", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-checkout-")));
+    tempDirs.push(dir);
+    const repo = makeCheckout(dir);
+    const additional = makeCheckout(dir, "additional repo");
+    mkdirSync(join(additional, "subdir"));
+    const mountPid = join(dir, "repo.pid");
+    const additionalPid = join(dir, "additional repo.pid");
+    const wrapper = join(dir, "delta-wrapper.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$2:$3" = "worktree:mount" ]; then
+  printf '%s\\n' "$$" > ${shellQuote(dir)}/"$(basename "$5")".pid
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const pi = await startPi({ dir: repo, env: { ...delta.env, DELTA_CLI: wrapper } });
+    const syncing = ["● Delta · Organization · Syncing chat and files"];
+    let sessionFile: string;
+    let reference: string;
+    let references: string[];
+    let threadId: string;
+    let sessionId: string;
+    try {
+      const state = await pi.client.getState();
+      sessionId = state.sessionId;
+      sessionFile = state.sessionFile!;
+      await pi.client.prompt(share);
+      await pi.waitForWidget(syncing);
+      threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      const items = threadStatus(delta, threadId, sessionId).worktrees.items;
+      expect(items).toHaveLength(1);
+      reference = items![0]!.reference;
+
+      await pi.client.prompt("/delta-attach");
+      await waitUntil(
+        () => pi.notices().includes("Delta · Usage: /delta-attach <path>"),
+        "bare /delta-attach to show usage",
+      );
+      await pi.client.prompt("/delta-attach ../additional repo");
+      await waitUntil(
+        () => threadStatus(delta, threadId, sessionId).worktrees.items?.length === 2,
+        "the additional checkout to join the same thread",
+      );
+      await pi.waitForWidget(syncing);
+      references = threadStatus(delta, threadId, sessionId).worktrees.items!.map(({ reference }) => reference);
+      expect(references).toContain(reference);
+      const secondPid = Number(readFileSync(additionalPid, "utf8"));
+
+      await pi.client.prompt("/delta-attach ../additional repo/subdir");
+      await waitUntil(
+        () => pi.notices().some((notice) => notice.includes("This checkout is already syncing")),
+        "a subdirectory to resolve to the already synced checkout",
+      );
+
+      const firstPid = Number(readFileSync(mountPid, "utf8"));
+      process.kill(firstPid, "SIGTERM");
+      await waitUntil(
+        () => Number(readFileSync(mountPid, "utf8")) !== firstPid,
+        "Pi to restore the checkout without a new prompt",
+      );
+      await pi.waitForWidget(syncing);
+      expect(Number(readFileSync(additionalPid, "utf8"))).toBe(secondPid);
+      expect(isProcessAlive(secondPid)).toBe(true);
+
+      const mirror = join(dir, "mirror");
+      const reader = spawn(delta.env.DELTA_CLI!, ["--json", "worktree", "mount", reference, mirror], {
+        env: { ...process.env, ...delta.env },
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      const closed = once(reader, "close");
+      try {
+        const note = join(mirror, "note.txt");
+        await waitUntil(() => existsSync(note), "Delta to materialize the worktree");
+        writeFileSync(join(repo, "note.txt"), "a live uncommitted edit\n");
+        await waitUntil(() => readFileSync(note, "utf8") === "a live uncommitted edit\n", "a checkout edit in Delta");
+      } finally {
+        reader.kill();
+        await closed;
+      }
+
+      await pi.client.promptAndWait("files are syncing");
+      const activePid = Number(readFileSync(mountPid, "utf8"));
+      await pi.client.prompt("/delta-pause");
+      await pi.waitForWidget(["○ Delta · Organization · Paused"]);
+      await waitUntil(
+        () => !isProcessAlive(activePid) && !isProcessAlive(secondPid),
+        "Pi to release both checkout mounts on pause",
+      );
+      expect(readFileSync(join(repo, "note.txt"), "utf8")).toBe("a live uncommitted edit\n");
+    } finally {
+      await pi.stop();
+    }
+
+    const resumed = await startPi({ dir: repo, env: delta.env, sessionFile });
+    try {
+      await resumed.waitForWidget(["○ Delta · Organization · Paused"]);
+      await resumed.client.prompt("/delta-resume");
+      await resumed.waitForWidget(syncing);
+      expect(threadStatus(delta, threadId, sessionId).worktrees.items?.map((item) => item.reference)).toEqual(
+        references,
+      );
+    } finally {
+      await resumed.stop();
+    }
+  });
+
+  it("refuses a checkout with a different organization without stopping chat sync", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-policy-"));
+    tempDirs.push(dir);
+    const repo = makeCheckout(dir);
+    mkdirSync(join(repo, ".delta"));
+    writeFileSync(
+      join(repo, ".delta", "settings.json"),
+      JSON.stringify({
+        threads: { mode: "manual", organization: "org_00000000000000000000000001" },
+      }),
+    );
+
+    const pi = await startPi({ dir: repo, env: delta.env });
+    try {
+      const { sessionId } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await pi.waitForWidget(["● Delta · Organization · Syncing · Checkout not syncing"]);
+      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      expect(pi.notices().some((notice) => notice.includes("names a different Delta organization"))).toBe(true);
+      expect(threadStatus(delta, threadId, sessionId).worktrees.items).toEqual([]);
+
+      await pi.client.promptAndWait("chat still syncs");
+      await waitUntil(() => transcript(delta, threadId).length === 2, "chat recorded without attaching the checkout");
+      expect(transcript(delta, threadId)).toEqual(["chat still syncs", "Echo: chat still syncs"]);
+    } finally {
+      await pi.stop();
+    }
+  });
 });
+
+function makeCheckout(dir: string, name = "repo"): string {
+  const repo = join(dir, name);
+  mkdirSync(repo);
+  writeFileSync(join(repo, "note.txt"), "initial content\n");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  git("init", "-q");
+  git("add", "note.txt");
+  git("-c", "user.name=Pi Test", "-c", "user.email=pi-test@example.invalid", "commit", "-qm", "Initial");
+  git("remote", "add", "origin", `https://github.com/delta-pi-test/${basename(dir)}-${name.replaceAll(" ", "-")}.git`);
+  return repo;
+}
 
 const TOOL_WORKFLOW_TRANSCRIPT: unknown = JSON.parse(
   readFileSync(new URL("./fixtures/tool-workflow.json", import.meta.url), "utf8"),
@@ -547,6 +704,7 @@ function threadStatus(delta: DeltaHandle, threadId: string, sessionId: string) {
   return delta.runJson(["thread", "status", threadId, "--source", "pi", "--external-id", sessionId]) as {
     thread_id: string;
     producer: { source: string; external_id: string; next_sequence: number } | null;
+    worktrees: { items?: { reference: string }[] };
     upload: { organization_id: string; state: string } | null;
     visibility: string | null;
     url: string | null;

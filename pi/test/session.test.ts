@@ -2,9 +2,11 @@ import fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { producerId, Session, threadId } from "../core/index.ts";
 import type { Effect, OpId, SessionEvent, SessionState, ThreadId, Visibility } from "../core/index.ts";
+import { worktreeRef } from "../core/ids.ts";
 
 const outcomeArb = fc.constantFrom("ok", "transient", "permanent");
 const linkOutcomeArb = fc.constantFrom("url", "pending", "transient", "permanent");
+const directoryArb = fc.constantFrom("/repo", "/other-repo");
 const publicationArb = fc.record({
   visibility: fc.constantFrom<Visibility>("private", "organization"),
   organizationId: fc.constantFrom("org-a", "org-b"),
@@ -18,7 +20,14 @@ const deltaMsArb = fc.oneof(
 );
 
 const actionArb = fc.oneof(
-  { weight: 3, arbitrary: fc.record({ tag: fc.constant("share"), publication: publicationArb }) },
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      tag: fc.constant("share"),
+      publication: publicationArb,
+      checkoutDirectories: fc.array(directoryArb, { maxLength: 3 }),
+    }),
+  },
   { weight: 2, arbitrary: fc.record({ tag: fc.constant("pause") }) },
   { weight: 2, arbitrary: fc.record({ tag: fc.constant("resume") }) },
   { weight: 2, arbitrary: fc.record({ tag: fc.constant("restart") }) },
@@ -41,6 +50,12 @@ const actionArb = fc.oneof(
     weight: 3,
     arbitrary: fc.record({ tag: fc.constant("complete_link_fetch"), pickIndex: fc.nat(10), outcome: linkOutcomeArb }),
   },
+  { weight: 3, arbitrary: fc.record({ tag: fc.constant("attach_checkout"), directory: directoryArb }) },
+  {
+    weight: 5,
+    arbitrary: fc.record({ tag: fc.constant("complete_checkout"), pickIndex: fc.nat(10), outcome: outcomeArb }),
+  },
+  { weight: 2, arbitrary: fc.record({ tag: fc.constant("checkout_ended"), pickIndex: fc.nat(10) }) },
 );
 
 function stateThreadId(state: SessionState): ThreadId | null {
@@ -107,6 +122,7 @@ describe("Session lifecycle", () => {
         const clock = { now: () => now };
 
         type RecordingPass = { effect: Extract<Effect, { tag: "record_messages" }>; end: number };
+        type CheckoutEffect = Extract<Effect, { tag: "open_checkout" }>;
         const createRuntime = (session: Session) => ({
           session,
           emittedCreates: [] as OpId[],
@@ -117,6 +133,8 @@ describe("Session lifecycle", () => {
           pendingRecordings: new Map<OpId, RecordingPass>(),
           emittedLinkFetches: [] as OpId[],
           pendingLinkFetches: new Set<OpId>(),
+          emittedCheckouts: [] as CheckoutEffect[],
+          checkouts: new Map<OpId, "opening" | "mounted">(),
         });
 
         const history: string[] = [];
@@ -156,11 +174,24 @@ describe("Session lifecycle", () => {
                 runtime.pendingLinkFetches.add(effect.opId);
                 break;
 
+              case "open_checkout": {
+                const state = runtime.session.state;
+                expect(state.tag).toBe("active");
+                if (state.tag === "active") {
+                  expect(effect.publication).toEqual(state.publication);
+                }
+                expect(effect.threadId).toBe(id);
+                runtime.emittedCheckouts.push(effect);
+                runtime.checkouts.set(effect.opId, "opening");
+                break;
+              }
+
               case "cancel":
                 runtime.pendingCreates.delete(effect.opId);
                 runtime.pendingTimers.delete(effect.opId);
                 runtime.pendingRecordings.delete(effect.opId);
                 runtime.pendingLinkFetches.delete(effect.opId);
+                runtime.checkouts.delete(effect.opId);
                 break;
             }
           }
@@ -185,6 +216,11 @@ describe("Session lifecycle", () => {
           // Invariant 1: pause succeeds unconditionally from every active state.
           if (event.tag === "pause" && before.tag === "active") {
             expect(after).toMatchObject({ tag: "paused", error: null });
+            expect(runtime.checkouts.size).toBe(0);
+          }
+
+          if (event.tag === "share" && before.tag === "unbound" && after.tag === "active") {
+            expect(Object.keys(after.checkouts)).toEqual([...new Set(event.checkoutDirectories ?? [])]);
           }
 
           // Invariant 2: once a thread ID is assigned, it never changes or disappears.
@@ -260,6 +296,16 @@ describe("Session lifecycle", () => {
           if (link?.tag === "backoff") {
             expectedTimers.push(link.opId);
           }
+          const checkouts = after.tag === "active" ? Object.values(after.checkouts) : [];
+          for (const checkout of checkouts) {
+            if (checkout.tag === "backoff") {
+              expectedTimers.push(checkout.opId);
+            }
+          }
+          const liveCheckouts = checkouts.flatMap((checkout) =>
+            checkout.tag === "opening" || checkout.tag === "mounted" ? [[checkout.opId, checkout.tag] as const] : [],
+          );
+          expect(runtime.checkouts).toEqual(new Map(liveCheckouts));
           expect([...runtime.pendingCreates]).toEqual(expectedCreates);
           expect([...runtime.pendingTimers.keys()].sort((a, b) => a - b)).toEqual(expectedTimers.sort((a, b) => a - b));
           expect([...runtime.pendingRecordings.keys()]).toEqual(recording?.tag === "recording" ? [recording.opId] : []);
@@ -292,24 +338,44 @@ describe("Session lifecycle", () => {
         };
 
         const fireDueTimers = () => {
-          const due: SessionEvent[] = [];
-
           for (const [opId, timer] of [...runtime.pendingTimers]) {
-            if (timer.at <= now) {
+            if (timer.at <= now && runtime.pendingTimers.has(opId)) {
               runtime.pendingTimers.delete(opId);
-              due.push(timer.event);
+              dispatch(timer.event);
             }
           }
-
-          for (const event of due) {
-            dispatch(event);
-          }
         };
+
+        function finishCheckout(effect: CheckoutEffect, outcome: "ok" | "transient" | "permanent"): void {
+          const { opId } = effect;
+          const { directory } = effect.checkout;
+          if (runtime.checkouts.get(opId) === "opening") {
+            if (effect.checkout.reference !== null && outcome === "ok") {
+              runtime.checkouts.set(opId, "mounted");
+            } else {
+              runtime.checkouts.delete(opId);
+            }
+          }
+          dispatch({
+            tag: "open_checkout_result",
+            directory,
+            opId,
+            result:
+              outcome === "ok"
+                ? { ok: true, value: worktreeRef(`worktree:${directory}`) }
+                : { ok: false, error: { code: "sync", retryable: outcome === "transient", reason: "failed" } },
+          });
+        }
 
         for (const action of actions) {
           switch (action.tag) {
             case "share":
-              dispatch({ tag: "share", producerId: producer, publication: action.publication });
+              dispatch({
+                tag: "share",
+                producerId: producer,
+                publication: action.publication,
+                checkoutDirectories: action.checkoutDirectories,
+              });
               break;
 
             case "pause":
@@ -402,6 +468,32 @@ describe("Session lifecycle", () => {
               break;
             }
 
+            case "attach_checkout":
+              dispatch({ tag: "attach_checkout", directory: action.directory });
+              break;
+
+            case "complete_checkout":
+            case "checkout_ended": {
+              const checkouts = runtime.emittedCheckouts;
+              const effect = checkouts[action.pickIndex % checkouts.length];
+              if (effect === undefined) break;
+
+              if (action.tag === "complete_checkout") {
+                finishCheckout(effect, action.outcome);
+              } else {
+                if (runtime.checkouts.get(effect.opId) === "mounted") {
+                  runtime.checkouts.delete(effect.opId);
+                }
+                dispatch({
+                  tag: "checkout_mount_ended",
+                  directory: effect.checkout.directory,
+                  opId: effect.opId,
+                  error: { code: "session_ended", retryable: true, reason: "Delta restarted" },
+                });
+              }
+              break;
+            }
+
             case "fire_stale_timer": {
               if (runtime.emittedTimers.length === 0) break;
 
@@ -419,7 +511,8 @@ describe("Session lifecycle", () => {
           runtime.pendingTimers.size > 0 ||
           runtime.pendingCreates.size > 0 ||
           runtime.pendingRecordings.size > 0 ||
-          runtime.pendingLinkFetches.size > 0
+          runtime.pendingLinkFetches.size > 0 ||
+          [...runtime.checkouts.values()].some((tag) => tag !== "mounted")
         ) {
           steps += 1;
           expect(steps).toBeLessThan(history.length + 10);
@@ -441,12 +534,22 @@ describe("Session lifecycle", () => {
             runtime.pendingLinkFetches.delete(opId);
             dispatch({ tag: "fetch_thread_url_result", opId, result: { ok: true, value: url } });
           }
+          for (const effect of runtime.emittedCheckouts.slice()) {
+            if (runtime.checkouts.get(effect.opId) === "opening") {
+              finishCheckout(effect, "ok");
+            }
+          }
         }
 
         const finalState = runtime.session.state;
         if (finalState.tag === "active") {
           expect(finalState.thread).toMatchObject({ tag: "ready", threadId: id, recording: { tag: "idle" } });
           expect(recorded).toEqual(history);
+          for (const [directory, checkout] of Object.entries(finalState.checkouts)) {
+            if (checkout.tag !== "blocked") {
+              expect(checkout).toMatchObject({ tag: "mounted", reference: `worktree:${directory}` });
+            }
+          }
         }
       }),
       { numRuns: 500 },

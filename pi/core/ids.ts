@@ -5,6 +5,7 @@ export type Brand<T, Name extends string> = T & { readonly [brand]: Name };
 export type OpId = Brand<number, "OpId">;
 export type ThreadId = Brand<string, "ThreadId">;
 export type ProducerId = Brand<string, "ProducerId">;
+export type WorktreeRef = Brand<string, "WorktreeRef">;
 
 export function opId(value: number): OpId {
   return value as OpId;
@@ -16,4 +17,13 @@ export function threadId(value: string): ThreadId {
 
 export function producerId(value: string): ProducerId {
   return value as ProducerId;
+}
+
+export function worktreeRef(value: string): WorktreeRef {
+  return value as WorktreeRef;
+}
+
+export function matchesWorktreeRef(reference: WorktreeRef, exact: WorktreeRef): boolean {
+  // Create returns a bare history reference; other receipts include the timeline.
+  return reference === exact || (!reference.includes("#") && exact.startsWith(`${reference}#t=`));
 }

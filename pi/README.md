@@ -2,7 +2,17 @@
 
 This is the `v2` rewrite of `@zed-industries/delta-pi`, built around the shared `delta-core` state machine.
 
-Run `/delta-share` to choose a Delta organization and whether the conversation should be private or visible to that organization. This publishes conversation history, not the checkout. Without dialogs, pass the destination explicitly: `/delta-share <org-id> <private|organization>`.
+### Try v2
+
+From the repo you want to work in, start a fresh Pi session with only the v2 extension:
+
+```sh
+pi -ne -e git:github.com/zed-industries/delta-pi@v2
+```
+
+Run `/delta-share` to sync the conversation and the Git checkout Pi started in, including local changes. Choose whether they should be private or visible to the selected Delta organization. Without dialogs, pass the destination explicitly: `/delta-share <org-id> <private|organization>`.
+
+Run `/delta-attach <path>` after sharing to add another Git checkout to the same thread. Relative paths resolve from Pi's working directory; this doesn't change that directory. Each repository needs a commit and a Git remote. If its `.delta/settings.json` names an organization, it must match the thread's destination. Pi reconnects interrupted mounts independently. Pausing or exiting releases Pi's mounts without deleting your files. Outside Git, or when a checkout can't sync, Pi still syncs the conversation.
 
 Run `/delta-setup` in a Git checkout to choose the organization and whether future sessions record manually, privately, or to the organization. Pi saves the choice in `.delta/settings.json`. Setup does not publish the current session; use `/delta-share` for that.
 

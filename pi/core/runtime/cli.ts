@@ -1,9 +1,9 @@
-import { threadId } from "../ids.ts";
-import type { ProducerId, ThreadId } from "../ids.ts";
+import { matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
+import type { ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
-import type { CommandError, Publication, Result } from "../session.ts";
+import type { CommandError, PreparedCheckout, Publication, Result } from "../session.ts";
 
-// TODO: Check delta thread contract version and add thread watch, unified thread mount, worktree attach, thread capture, share/unshare, invite, and CLI install/update methods.
+// TODO: Check delta thread contract version and add thread watch, unified thread mount, thread capture, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
   #source: ProducerSource;
   #producerName: string;
@@ -56,18 +56,10 @@ export class DeltaCli {
     const { id } = created.value;
     if (checkAudience && !created.value.created) {
       // Create does not change the audience of an already published thread.
-      const status = parseOutput(
-        await this.#run(["thread", "status", id, "--source", this.#source, "--external-id", producer], signal),
-        (value) => (value.thread_id === id ? { ok: true, value } : null),
-      );
+      const status = await this.#threadStatus(id, producer, signal);
       if (!status.ok) return status;
 
-      const { upload, url, visibility } = status.value;
-      if (
-        !isRecord(upload) ||
-        upload.organization_id !== publication.organizationId ||
-        (typeof url === "string" && visibility !== publication.visibility)
-      ) {
+      if (!matchesPublication(status.value, publication)) {
         return {
           ok: false,
           error: {
@@ -87,13 +79,124 @@ export class DeltaCli {
     producer: ProducerId,
     signal: AbortSignal,
   ): Promise<Result<string | null, CommandError>> {
-    const output = await this.#run(
-      ["thread", "status", thread, "--source", this.#source, "--external-id", producer],
-      signal,
-    );
+    const status = await this.#threadStatus(thread, producer, signal);
+    if (!status.ok) return status;
+
+    return { ok: true, value: isNonEmptyString(status.value.url) ? status.value.url : null };
+  }
+
+  async checkoutThread(
+    thread: ThreadId,
+    producer: ProducerId,
+    publication: Publication,
+    signal: AbortSignal,
+  ): Promise<Result<ReadonlySet<WorktreeRef>, CommandError>> {
+    const status = await this.#threadStatus(thread, producer, signal);
+    if (!status.ok) return status;
+
+    if (!matchesPublication(status.value, publication)) {
+      return {
+        ok: false,
+        error: {
+          code: "checkout_audience",
+          retryable: false,
+          reason: "The thread's organization or visibility in Delta doesn't match the saved destination.",
+        },
+      };
+    }
+
+    const { worktrees } = status.value;
+    if (isRecord(worktrees) && worktrees.status === "unavailable" && isRecord(worktrees.error)) {
+      return { ok: false, error: parseErrorEnvelope(worktrees.error) };
+    }
+    if (!isRecord(worktrees) || worktrees.status !== "available" || !Array.isArray(worktrees.items)) {
+      return {
+        ok: false,
+        error: { code: "invalid_invocation", reason: "Delta didn't return the worktree inventory.", retryable: false },
+      };
+    }
+    const references = new Set<WorktreeRef>();
+    for (const item of worktrees.items as unknown[]) {
+      if (!isRecord(item) || !isNonEmptyString(item.reference)) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_invocation",
+            reason: "Delta returned an invalid worktree inventory.",
+            retryable: false,
+          },
+        };
+      }
+      references.add(worktreeRef(item.reference));
+    }
+    return { ok: true, value: references };
+  }
+
+  async boundWorktrees(directory: string, signal: AbortSignal): Promise<Result<WorktreeRef[], CommandError>> {
+    return parseOutput(await this.#run(["worktree", "list"], signal), (value) => {
+      if (value.operation !== "listed" || !Array.isArray(value.worktrees)) return null;
+
+      const references: WorktreeRef[] = [];
+      for (const worktree of value.worktrees as unknown[]) {
+        if (!isRecord(worktree) || !Array.isArray(worktree.directories)) return null;
+        if ((worktree.directories as unknown[]).some((entry) => isRecord(entry) && entry.directory === directory)) {
+          if (!isNonEmptyString(worktree.reference)) return null;
+          references.push(worktreeRef(worktree.reference));
+        }
+      }
+      return { ok: true, value: references };
+    });
+  }
+
+  async createWorktree(
+    directory: string,
+    organizationId: string,
+    signal: AbortSignal,
+  ): Promise<Result<WorktreeRef, CommandError>> {
+    const output = await this.#run(["worktree", "create", directory, "--organization", organizationId], signal);
     return parseOutput(output, (value) =>
-      value.thread_id === thread ? { ok: true, value: isNonEmptyString(value.url) ? value.url : null } : null,
+      value.operation === "created" && isNonEmptyString(value.reference)
+        ? { ok: true, value: worktreeRef(value.reference) }
+        : null,
     );
+  }
+
+  async attachWorktree(
+    thread: ThreadId,
+    reference: WorktreeRef,
+    signal: AbortSignal,
+  ): Promise<Result<void, CommandError>> {
+    const output = await this.#run(["worktree", "attach", reference, "--thread", thread], signal);
+    return parseOutput(output, (value) =>
+      value.operation === "attached" && value.thread_id === thread && value.reference === reference
+        ? { ok: true, value: undefined }
+        : null,
+    );
+  }
+
+  async mountExistingCheckout(
+    { reference, directory }: PreparedCheckout,
+    startProcess: StartMountProcess,
+    signal: AbortSignal,
+  ): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> }, CommandError>> {
+    const process = startProcess(
+      [this.#executable, "--json", "worktree", "mount", reference, directory, "--existing-checkout"],
+      { env: { DELTA_CLI_INTEGRATION: this.#source }, signal },
+    );
+    const value = tryParseJson(await process.firstLine);
+    if (
+      isRecord(value) &&
+      value.operation === "mounted" &&
+      value.directory === directory &&
+      isNonEmptyString(value.reference) &&
+      matchesWorktreeRef(reference, worktreeRef(value.reference))
+    ) {
+      const ended = process.exited.then((output) => mountExitError(output));
+      return { ok: true, value: { reference: worktreeRef(value.reference), ended } };
+    }
+
+    // Failures before readiness can be pretty-printed JSON; parse the complete output.
+    return { ok: false, error: mountExitError(await process.exited) };
   }
 
   // TODO: Support turn signals (state_update with turnSequence and _meta.delta telemetry), turn/thread search summary envelopes, and compactions in delta thread append.
@@ -138,6 +241,18 @@ export class DeltaCli {
     return { acknowledged, error: null };
   }
 
+  async #threadStatus(
+    thread: ThreadId,
+    producer: ProducerId,
+    signal: AbortSignal,
+  ): Promise<Result<Record<string, unknown>, CommandError>> {
+    const output = await this.#run(
+      ["thread", "status", thread, "--source", this.#source, "--external-id", producer],
+      signal,
+    );
+    return parseOutput(output, (value) => (value.thread_id === thread ? { ok: true, value } : null));
+  }
+
   #run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
     return this.#runProcess([this.#executable, "--json", ...args], {
       env: { DELTA_CLI_INTEGRATION: this.#source },
@@ -157,6 +272,11 @@ export type DeltaCliOptions = {
 
 export type ProducerSource = "pi" | "claude-code";
 export type RunProcess = (argv: string[], options: RunProcessOptions) => Promise<ProcessOutput>;
+
+export type StartMountProcess = (
+  argv: string[],
+  options: { env: Record<string, string>; signal: AbortSignal },
+) => { firstLine: Promise<string>; exited: Promise<ProcessOutput> };
 
 export type RunProcessOptions = {
   env?: Record<string, string>;
@@ -396,6 +516,28 @@ function parseErrorEnvelope(error: Record<string, unknown>): CommandError {
   const message = typeof error.message === "string" ? error.message : "Delta CLI error";
   const code = typeof error.code === "string" ? error.code : null;
   return { code, retryable, reason: message };
+}
+
+function matchesPublication(status: Record<string, unknown>, publication: Publication): boolean {
+  const { upload, url, visibility } = status;
+  return (
+    isRecord(upload) &&
+    upload.organization_id === publication.organizationId &&
+    (typeof url !== "string" || visibility === publication.visibility)
+  );
+}
+
+function mountExitError(output: ProcessOutput): CommandError {
+  if (output.tag !== "exited") return processError(output);
+
+  const parsed = tryParseJson(output.stdout.trim());
+  if (isRecord(parsed) && isRecord(parsed.error)) return parseErrorEnvelope(parsed.error);
+
+  return {
+    code: "checkout_disconnected",
+    retryable: true,
+    reason: output.stderr.trim() || "Delta stopped syncing the checkout.",
+  };
 }
 
 function parseOutput<T>(

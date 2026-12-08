@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -55,7 +55,7 @@ export async function choosePublication(
 
   const organizationAccess = `Members of ${organization.name}`;
   const privateAccess = "Just me";
-  const answer = await ctx.ui.select("Who should be able to open this session in Delta?", [
+  const answer = await ctx.ui.select("Who can open this session and its synced checkout in Delta?", [
     organizationAccess,
     privateAccess,
     "Cancel",
@@ -111,12 +111,12 @@ export async function setupRepository(
     {
       mode: "private",
       label: "Save them privately",
-      saved: `New Pi sessions in this repo will save privately to Delta (${organization.name}).`,
+      saved: `New Pi sessions in this repo will sync chat and files privately to Delta (${organization.name}).`,
     },
     {
       mode: "organization",
       label: `Share them with ${organization.name}`,
-      saved: `New Pi sessions in this repo will be shared with ${organization.name} in Delta.`,
+      saved: `New Pi sessions in this repo will sync chat and files with ${organization.name} in Delta.`,
     },
   ];
   const answer = await ctx.ui.select("What should Delta do with new Pi sessions in this repo?", [
@@ -143,7 +143,9 @@ export async function setupRepository(
 }
 
 // TODO: Resolve and cache organizationName when auto-sharing from .delta/settings.json (or restoring a binding that only has an ID).
-export async function repositoryPublication(cwd: string): Promise<Result<Publication | null, string>> {
+export async function repositoryPublication(
+  cwd: string,
+): Promise<Result<{ publication: Publication; directory: string } | null, string>> {
   let repo: { root: string; path: string; settings: Record<string, unknown> } | null;
   try {
     repo = await readRepositorySettings(cwd);
@@ -160,7 +162,10 @@ export async function repositoryPublication(cwd: string): Promise<Result<Publica
   try {
     const { mode, organizationId } = parseProjectPolicy(repo.settings);
     if (mode === "manual" || organizationId === null) return { ok: true, value: null };
-    return { ok: true, value: { organizationId, organizationName: null, visibility: mode } };
+    return {
+      ok: true,
+      value: { directory: repo.root, publication: { organizationId, organizationName: null, visibility: mode } },
+    };
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error);
     return {
@@ -202,20 +207,25 @@ async function chooseOrganization(
   return { ok: true, value: answer === undefined ? null : (organizations[labels.indexOf(answer)] ?? null) };
 }
 
-async function readRepositorySettings(
+export async function readRepositorySettings(
   cwd: string,
+  signal?: AbortSignal,
 ): Promise<{ root: string; path: string; settings: Record<string, unknown> } | null> {
-  let root: string;
+  const root = await repositoryRoot(cwd, signal);
+  if (root === null) return null;
+
+  const path = join(root, SETTINGS_PATH);
+  return { root, path, settings: await readSettings(path) };
+}
+
+export async function repositoryRoot(cwd: string, signal?: AbortSignal): Promise<string | null> {
   try {
-    root = await git(cwd, ["rev-parse", "--show-toplevel"]);
+    return await realpath(await git(cwd, ["rev-parse", "--show-toplevel"], signal));
   } catch (error: unknown) {
     if (isMissing(error)) return null;
     if (error instanceof Error && /not a git repository|must be run in a work tree/.test(error.message)) return null;
     throw error;
   }
-
-  const path = join(root, SETTINGS_PATH);
-  return { root, path, settings: await readSettings(path) };
 }
 
 async function readSettings(path: string): Promise<Record<string, unknown>> {
@@ -228,8 +238,8 @@ async function readSettings(path: string): Promise<Record<string, unknown>> {
   }
 }
 
-async function git(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execute("git", args, { cwd, env: { ...process.env, LC_ALL: "C" }, timeout: 5_000 });
+async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
+  const { stdout } = await execute("git", args, { cwd, env: { ...process.env, LC_ALL: "C" }, timeout: 5_000, signal });
   return stdout.trimEnd();
 }
 

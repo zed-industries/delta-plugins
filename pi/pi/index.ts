@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { copyToClipboard } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../core/ids.ts";
 import { DeltaCli } from "../core/runtime/cli.ts";
 import type { ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
 import { DeltaPiSession } from "./session.ts";
-import { choosePublication, repositoryPublication, setupRepository } from "./sharing.ts";
+import { choosePublication, repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
 import { notify } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
@@ -49,7 +51,12 @@ export default function delta(pi: ExtensionAPI): void {
 
         if (result.value !== null) {
           session.dispatch(
-            { tag: "share", producerId: producerId(ctx.sessionManager.getSessionId()), publication: result.value },
+            {
+              tag: "share",
+              producerId: producerId(ctx.sessionManager.getSessionId()),
+              publication: result.value.publication,
+              checkoutDirectories: [result.value.directory],
+            },
             ctx,
           );
         }
@@ -80,9 +87,9 @@ export default function delta(pi: ExtensionAPI): void {
   pi.on("agent_settled", recordSavedMessages);
   pi.on("session_info_changed", recordSavedMessages);
 
-  // TODO: Add /delta-join, /delta-attach (and directory additions), /delta-unshare, /delta-invite, /delta-org, and /delta-update commands.
+  // TODO: Add /delta-join, /delta-unshare, /delta-invite, /delta-org, and /delta-update.
   pi.registerCommand("delta-share", {
-    description: "Sync this Pi session to Delta",
+    description: "Sync this Pi session and its Git checkout to Delta",
     handler: async (args, ctx) => {
       pendingAutomaticShare = null;
       const session = active;
@@ -118,7 +125,31 @@ export default function delta(pi: ExtensionAPI): void {
 
         const publication = choice.value;
         if (publication === null) return;
-        session.dispatch({ tag: "share", producerId: producerId(ctx.sessionManager.getSessionId()), publication }, ctx);
+
+        let directory: string | null = null;
+        if (session.state.tag === "unbound") {
+          try {
+            directory = await repositoryRoot(ctx.cwd);
+          } catch (error: unknown) {
+            if (active !== session) return;
+            notify(
+              `Couldn't find the Git checkout: ${error instanceof Error ? error.message : String(error)}. Chat will still sync.`,
+              "warning",
+              ctx,
+            );
+          }
+        }
+        if (active !== session) return;
+
+        session.dispatch(
+          {
+            tag: "share",
+            producerId: producerId(ctx.sessionManager.getSessionId()),
+            publication,
+            checkoutDirectories: directory === null ? [] : [directory],
+          },
+          ctx,
+        );
       } catch (error: unknown) {
         if (active === session) {
           reportError(ctx, error);
@@ -195,6 +226,64 @@ export default function delta(pi: ExtensionAPI): void {
       }
 
       session.dispatch({ tag: "resume" }, ctx);
+    },
+  });
+
+  pi.registerCommand("delta-attach", {
+    description: "Sync another Git checkout to the Delta thread: /delta-attach <path>",
+    handler: async (args, ctx) => {
+      const path = args.trim();
+      if (!path) {
+        notify("Usage: /delta-attach <path>", "info", ctx);
+        return;
+      }
+
+      const session = active;
+      if (session === null) return;
+
+      const { state } = session;
+      if (state.tag === "unbound") {
+        notify("Run /delta-share before attaching this checkout.", "info", ctx);
+        return;
+      }
+      if (state.tag === "paused") {
+        notify("Resume Delta syncing before attaching this checkout.", "info", ctx);
+        return;
+      }
+      if (state.thread.tag !== "ready") {
+        notify("Wait for Delta to connect before attaching this checkout.", "info", ctx);
+        return;
+      }
+
+      try {
+        const directory = await repositoryRoot(
+          path === "~" || /^~[\\/]/.test(path) ? resolve(homedir(), path.slice(2)) : resolve(ctx.cwd, path),
+        );
+        if (active !== session) return;
+        if (directory === null) {
+          notify("That path isn't in a Git checkout.", "warning", ctx);
+          return;
+        }
+
+        const current = session.state;
+        if (current.tag !== "active" || current.thread.tag !== "ready") return;
+        const checkout = current.checkouts[directory];
+        if (checkout?.tag === "mounted" || checkout?.tag === "opening") {
+          notify(
+            checkout.tag === "mounted"
+              ? "This checkout is already syncing to Delta."
+              : "Delta is already connecting this checkout.",
+            "info",
+            ctx,
+          );
+          return;
+        }
+        session.dispatch({ tag: "attach_checkout", directory }, ctx);
+      } catch (error: unknown) {
+        if (active === session) {
+          reportError(ctx, error);
+        }
+      }
     },
   });
 
