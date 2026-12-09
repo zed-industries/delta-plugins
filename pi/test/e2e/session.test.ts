@@ -54,6 +54,7 @@ describe("Pi + Delta E2E", () => {
 
       await pi.client.promptAndWait("before sharing");
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, "Cancel"]);
+      await pi.waitForWidget(undefined);
       expect(delta.listThreads().some((thread) => thread.external_id === sessionId)).toBe(false);
 
       await pi.promptWithSelections("/delta-share", [`Use ${organization.name}`, `Members of ${organization.name}`]);

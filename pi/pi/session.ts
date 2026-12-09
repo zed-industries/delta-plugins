@@ -11,6 +11,7 @@ import type { CommandError, Effect, SavedSessionState, SessionEvent } from "../c
 import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
+import { chooseDestination } from "./sharing.ts";
 import { advanceCursor, sequenceEntries, translateEntries } from "./transcript.ts";
 import { createStatusBarComponent, notify, notifyNotice, renderStatusBar } from "./ui.ts";
 import type { StatusBarComponent } from "./ui.ts";
@@ -146,7 +147,8 @@ export class DeltaPiSession {
   }
 
   checkoutDirectories(): string[] {
-    const state = this.#session.state;
+    const current = this.#session.state;
+    const state = current.tag === "choosing_destination" ? current.previous : current;
     if (state.tag === "unbound") return [];
     if (state.tag === "paused") return state.mode === "shared" ? Object.keys(state.checkouts) : [];
     if (state.thread.tag === "ready") {
@@ -252,6 +254,18 @@ export class DeltaPiSession {
   #runEffects(effects: Effect[], ctx: ExtensionContext): void {
     for (const effect of effects) {
       switch (effect.tag) {
+        case "choose_destination": {
+          const controller = new AbortController();
+          this.#handles.set(effect.opId, () => controller.abort());
+          void chooseDestination(effect, this.#cli, ctx, controller.signal)
+            .catch((error: unknown) => ({ ok: false as const, error: errorMessage(error) }))
+            .then((result) => {
+              this.#handles.delete(effect.opId);
+              this.dispatch({ tag: "choose_destination_result", opId: effect.opId, result }, ctx);
+            });
+          break;
+        }
+
         case "create_thread": {
           const controller = new AbortController();
           this.#handles.set(effect.opId, () => controller.abort());

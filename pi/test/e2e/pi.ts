@@ -111,6 +111,13 @@ async function promptWithSelections(client: RpcClient, prompt: string, selection
   const input = transport.process.stdin;
   let index = 0;
   let problem: string | undefined;
+  let finishSelections!: () => void;
+  const answered = new Promise<void>((resolve) => {
+    finishSelections = resolve;
+    if (selections.length === 0) {
+      resolve();
+    }
+  });
   const unsubscribe = client.onEvent((event) => {
     const request = asExtensionUiRequest(event);
     if (request?.method !== "select") return;
@@ -124,12 +131,15 @@ async function promptWithSelections(client: RpcClient, prompt: string, selection
       reply = { type: "extension_ui_response", id: request.id, cancelled: true };
     }
     input.write(`${JSON.stringify(reply)}\n`);
+    if (problem !== undefined || index === selections.length) {
+      finishSelections();
+    }
   });
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
-      client.prompt(prompt),
+      Promise.all([client.prompt(prompt), answered]),
       new Promise<never>((_, reject) => {
         timeout = setTimeout(() => reject(new Error(`Timed out answering Pi dialogs for ${prompt}`)), 10_000);
       }),

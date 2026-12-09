@@ -12,14 +12,43 @@ import {
 } from "../core/project-policy.ts";
 import type { RecordingMode } from "../core/project-policy.ts";
 import type { DeltaCli, Organization } from "../core/runtime/cli.ts";
-import type { Publication, Result } from "../core/session.ts";
-import { formatFailure } from "./ui.ts";
+import type { Effect, Publication, Result, SessionEvent } from "../core/session.ts";
+import { formatFailure, notify } from "./ui.ts";
 import type { RetryCommand } from "./ui.ts";
 
-export async function choosePublication(
+export async function chooseDestination(
+  { args, findCheckout }: Extract<Effect, { tag: "choose_destination" }>,
+  cli: DeltaCli,
+  ctx: ExtensionContext,
+  signal: AbortSignal,
+): Promise<Extract<SessionEvent, { tag: "choose_destination_result" }>["result"]> {
+  const choice = await choosePublication(args, cli, ctx, signal);
+  if (!choice.ok) return choice;
+  if (choice.value === null) return { ok: true, value: null };
+
+  signal.throwIfAborted();
+  let directory: string | null = null;
+  if (findCheckout) {
+    try {
+      directory = await repositoryRoot(ctx.cwd, signal);
+    } catch (error: unknown) {
+      signal.throwIfAborted();
+      const detail = error instanceof Error ? error.message : String(error);
+      notify(`Couldn't find the Git repository: ${detail}. Chat will still sync.`, "warning", ctx);
+    }
+  }
+
+  return {
+    ok: true,
+    value: { publication: choice.value, checkoutDirectories: directory === null ? [] : [directory] },
+  };
+}
+
+async function choosePublication(
   args: string,
   cli: DeltaCli,
   ctx: ExtensionContext,
+  signal: AbortSignal,
 ): Promise<Result<Publication | null, string>> {
   const input = args.trim();
   if (input) {
@@ -40,26 +69,29 @@ export async function choosePublication(
 
   // TODO: Check for an existing thread upload intent before opening the /delta-share picker.
   // Repository settings only suggest an organization for manual shares.
-  const repo = await readRepositorySettings(ctx.cwd).catch(() => null);
+  const repo = await readRepositorySettings(ctx.cwd, signal).catch(() => null);
+  signal.throwIfAborted();
   const choice = await chooseOrganization(
     cli,
     ctx,
     repo === null ? null : configuredOrganizationId(repo.settings),
     "Which Delta organization should store this session?",
     "/delta-share",
+    signal,
   );
   if (!choice.ok) return choice;
 
   const organization = choice.value;
   if (organization === null) return { ok: true, value: null };
 
+  signal.throwIfAborted();
   const organizationAccess = `Members of ${organization.name}`;
   const privateAccess = "Just me";
-  const answer = await ctx.ui.select("Who can open this session and its synced repository in Delta?", [
-    organizationAccess,
-    privateAccess,
-    "Cancel",
-  ]);
+  const answer = await ctx.ui.select(
+    "Who can open this session and its synced repository in Delta?",
+    [organizationAccess, privateAccess, "Cancel"],
+    { signal },
+  );
   if (answer !== organizationAccess && answer !== privateAccess) return { ok: true, value: null };
 
   return {
@@ -184,8 +216,10 @@ async function chooseOrganization(
   configured: string | null,
   prompt: string,
   retry: RetryCommand,
+  signal?: AbortSignal,
 ): Promise<Result<Organization | null, string>> {
-  const result = await cli.listOrganizations();
+  const result = await cli.listOrganizations(signal);
+  signal?.throwIfAborted();
   if (!result.ok) return { ok: false, error: formatFailure(result.error, retry) };
   if (result.value.length === 0) {
     return {
@@ -203,7 +237,7 @@ async function chooseOrganization(
       ? `Use ${name}`
       : `Use ${name} (${id})`,
   );
-  const answer = await ctx.ui.select(prompt, [...labels, "Cancel"]);
+  const answer = await ctx.ui.select(prompt, [...labels, "Cancel"], { signal });
   return { ok: true, value: answer === undefined ? null : (organizations[labels.indexOf(answer)] ?? null) };
 }
 

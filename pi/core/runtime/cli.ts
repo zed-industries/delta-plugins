@@ -18,8 +18,8 @@ export class DeltaCli {
     this.#executable = options.executable ?? "delta";
   }
 
-  async listOrganizations(): Promise<Result<Organization[], CommandError>> {
-    return parseOutput(await this.#run(["org", "list"]), (value) => {
+  async listOrganizations(signal?: AbortSignal): Promise<Result<Organization[], CommandError>> {
+    return parseOutput(await this.#run(["org", "list"], signal), (value) => {
       const organizations: unknown = value.organizations;
       if (!Array.isArray(organizations) || !organizations.every(isOrganization)) return null;
       return { ok: true, value: organizations };

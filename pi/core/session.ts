@@ -44,6 +44,12 @@ export type SavedSessionState =
 // TODO: Add exclusive session ownership state so concurrent processes on the same session don't race on recording, mounts, or watches.
 export type SessionState =
   | { tag: "unbound" }
+  | {
+      tag: "choosing_destination";
+      opId: OpId;
+      producerId: ProducerId;
+      previous: { tag: "unbound" } | Extract<SavedSessionState, { tag: "paused"; mode: "shared" }>;
+    }
   | Extract<SavedSessionState, { tag: "paused" }>
   | {
       tag: "active";
@@ -156,10 +162,16 @@ export type Visibility = "private" | "organization";
 type WatchedPublication = Pick<Publication, "organizationId" | "visibility">;
 
 type SharePlan = { tag: "new" } | { tag: "pick_destination" } | { tag: "resume" };
-type ShareRefusal = { tag: "share_destination_set" | "already_syncing" };
+type ShareRefusal = { tag: "share_destination_set" | "already_syncing" | "share_in_progress" };
 type LinkUnavailable = { tag: "session_unshared" | "link_no_destination" | "link_pending" };
 
 export type SessionEvent =
+  | { tag: "choose_destination"; producerId: ProducerId; args: string }
+  | {
+      tag: "choose_destination_result";
+      opId: OpId;
+      result: Result<{ publication: Publication; checkoutDirectories: string[] } | null, string>;
+    }
   | {
       tag: "share";
       producerId: ProducerId;
@@ -188,6 +200,7 @@ export type SessionEvent =
   | { tag: "resume" };
 
 export type Effect =
+  | { tag: "choose_destination"; opId: OpId; args: string; findCheckout: boolean }
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; publication: Publication; binding: ThreadBinding }
   | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
   | { tag: "watch_thread"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
@@ -207,6 +220,8 @@ export type Effect =
   | { tag: "cancel"; opId: OpId };
 
 export type Notice =
+  | { tag: "destination_failed"; reason: string }
+  | { tag: "share_cancelled" }
   | { tag: "thread_create_failed"; error: Failure; retry: "share" | "resume" }
   | { tag: "record_messages_failed"; error: Failure }
   | { tag: "checkout_failed"; directory: string; error: Failure }
@@ -291,7 +306,7 @@ export class Session {
   }
 
   toSavedState(): SavedSessionState | null {
-    const state = this.#state;
+    const state = this.#state.tag === "choosing_destination" ? this.#state.previous : this.#state;
     if (state.tag === "unbound") return null;
     if (state.tag === "paused") return state;
 
@@ -332,6 +347,7 @@ export class Session {
   planShare(explicitDestination: boolean): Result<SharePlan, ShareRefusal> {
     const state = this.#state;
     if (state.tag === "unbound") return ok({ tag: "new" });
+    if (state.tag === "choosing_destination") return err({ tag: "share_in_progress" });
     const destinationSet = state.tag === "active" || state.mode === "joined" || state.publication !== null;
     if (explicitDestination && destinationSet) return err({ tag: "share_destination_set" });
     if (this.isSyncing) return err({ tag: "already_syncing" });
@@ -339,7 +355,7 @@ export class Session {
   }
 
   threadLink(): Result<string, LinkUnavailable> {
-    const state = this.#state;
+    const state = this.#state.tag === "choosing_destination" ? this.#state.previous : this.#state;
     if (state.tag === "unbound") return err({ tag: "session_unshared" });
     if (state.tag === "paused" && state.mode === "shared" && state.publication === null) {
       return err({ tag: "link_no_destination" });
@@ -354,6 +370,36 @@ export class Session {
     const notices: Notice[] = [];
 
     switch (event.tag) {
+      case "choose_destination": {
+        const plan = this.planShare(event.args.trim().length > 0);
+        if (!plan.ok) {
+          notices.push(plan.error);
+          break;
+        }
+        if (plan.value.tag === "resume") return this.step({ tag: "resume" });
+
+        const previous = this.#state;
+        if (previous.tag !== "unbound" && !(previous.tag === "paused" && previous.mode === "shared")) break;
+
+        const opId = this.#allocOp();
+        this.#state = { tag: "choosing_destination", opId, producerId: event.producerId, previous };
+        effects.push({ tag: "choose_destination", opId, args: event.args, findCheckout: previous.tag === "unbound" });
+        break;
+      }
+
+      case "choose_destination_result": {
+        const choice = this.#state;
+        if (choice.tag !== "choosing_destination" || choice.opId !== event.opId) break;
+
+        this.#state = choice.previous;
+        if (!event.result.ok) {
+          notices.push({ tag: "destination_failed", reason: event.result.error });
+        } else if (event.result.value !== null) {
+          return this.step({ tag: "share", producerId: choice.producerId, ...event.result.value });
+        }
+        break;
+      }
+
       case "share": {
         const plan = this.planShare(event.explicitDestination === true);
         if (!plan.ok) {
@@ -362,6 +408,9 @@ export class Session {
         }
 
         switch (this.#state.tag) {
+          case "choosing_destination":
+            break;
+
           case "unbound":
             this.#ensureThread(
               {
@@ -669,6 +718,10 @@ export class Session {
 
       case "attach_checkout": {
         const state = this.#state;
+        if (state.tag === "choosing_destination") {
+          notices.push({ tag: "attach_connecting" });
+          break;
+        }
         if (state.tag === "unbound") {
           notices.push({ tag: "attach_unshared" });
           break;
@@ -928,6 +981,12 @@ export class Session {
       }
 
       case "pause": {
+        if (this.#state.tag === "choosing_destination") {
+          effects.push({ tag: "cancel", opId: this.#state.opId });
+          this.#state = this.#state.previous;
+          notices.push({ tag: "share_cancelled" });
+          break;
+        }
         if (this.#state.tag === "unbound") {
           notices.push({ tag: "pause_unshared" });
           break;
@@ -962,6 +1021,10 @@ export class Session {
 
       case "resume": {
         switch (this.#state.tag) {
+          case "choosing_destination":
+            notices.push({ tag: "share_in_progress" });
+            break;
+
           case "unbound":
             notices.push({ tag: "session_unshared" });
             break;
@@ -1353,6 +1416,9 @@ export function threadUrlOf(state: Readonly<SessionState>): string | null {
   switch (state.tag) {
     case "unbound":
       return null;
+
+    case "choosing_destination":
+      return threadUrlOf(state.previous);
 
     case "paused":
       if (state.mode === "joined") return state.url;

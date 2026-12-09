@@ -81,19 +81,59 @@ function stateThreadId(state: SessionState): ThreadId | null {
       return state.thread.tag === "ready" ? state.thread.threadId : state.thread.binding.threadId;
     case "paused":
       return state.mode === "joined" ? state.threadId : state.binding.threadId;
+    case "choosing_destination":
+      return stateThreadId(state.previous);
     case "unbound":
       return null;
   }
 }
 
 function statePublication(state: SessionState) {
-  if (state.tag === "unbound") return null;
+  if (state.tag === "unbound" || state.tag === "choosing_destination") return null;
   if (state.tag === "paused") return state.mode === "shared" ? state.publication : null;
   if (state.thread.tag !== "ready") return state.thread.publication;
   return state.thread.mounts.tag === "checkouts" ? state.thread.mounts.publication : null;
 }
 
 describe("Session lifecycle", () => {
+  test("pausing share preparation preserves the saved state and ignores the cancelled result", () => {
+    const saved = {
+      tag: "paused",
+      mode: "shared",
+      producerId: producerId("session"),
+      publication: null,
+      binding: { tag: "pending", threadId: threadId("thread") },
+      cursor: { entryId: "entry", sequence: 2 },
+      error: null,
+      checkouts: {},
+    } as const;
+    const restored = Session.restore(saved, { now: () => 0 });
+    if (!restored.ok) throw new Error(restored.error);
+    const { session } = restored.value;
+    const choose = { tag: "choose_destination", producerId: saved.producerId, args: "" } as const;
+    const [first] = session.step(choose).effects;
+    if (first?.tag !== "choose_destination") throw new Error("expected a destination choice");
+    expect(session.toSavedState()).toEqual(saved);
+    expect(session.step({ tag: "pause" }).effects).toEqual([{ tag: "cancel", opId: first.opId }]);
+    expect(session.state).toEqual(saved);
+
+    const [second] = session.step(choose).effects;
+    if (second?.tag !== "choose_destination") throw new Error("expected another destination choice");
+    const result: Extract<SessionEvent, { tag: "choose_destination_result" }>["result"] = {
+      ok: true,
+      value: {
+        publication: { organizationId: "org", organizationName: null, visibility: "private" },
+        checkoutDirectories: [],
+      },
+    };
+    expect(session.step({ tag: "choose_destination_result", opId: first.opId, result }).effects).toEqual([]);
+    expect(session.state).toMatchObject({ tag: "choosing_destination", opId: second.opId });
+    expect(session.step({ tag: "choose_destination_result", opId: second.opId, result }).effects).toEqual([
+      expect.objectContaining({ tag: "create_thread", binding: saved.binding }),
+    ]);
+    expect(session.toSavedState()?.cursor).toEqual(saved.cursor);
+  });
+
   test("keeps the thread and cursor when choosing a destination for a paused session", () => {
     const restored = Session.restore(
       {
@@ -367,8 +407,9 @@ describe("Session lifecycle", () => {
                 runtime.pendingDetaches.set(effect.opId, effect);
                 break;
 
+              case "choose_destination":
               case "mount_thread":
-                throw new Error("shared session should not emit mount_thread");
+                throw new Error(`unexpected effect in the shared session property: ${effect.tag}`);
 
               case "cancel":
                 runtime.pendingCreates.delete(effect.opId);
@@ -999,6 +1040,7 @@ describe("Session lifecycle", () => {
                 runtime.pendingTimers.delete(effect.opId);
                 break;
 
+              case "choose_destination":
               case "create_thread":
               case "connect_checkout":
               case "detach_checkout":

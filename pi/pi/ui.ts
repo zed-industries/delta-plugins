@@ -121,6 +121,9 @@ export function renderStatusBar(
     case "unbound":
       return undefined;
 
+    case "choosing_destination":
+      return [line(theme.fg("warning", "◌"), null, theme.fg("warning", "Preparing to share"))];
+
     case "paused": {
       const audience = stateAudience(state);
 
@@ -260,6 +263,7 @@ function threadMountStatus(state: ThreadMountState): { color: "muted" | "warning
 function stateAudience(state: Readonly<SessionState>): string | null {
   switch (state.tag) {
     case "unbound":
+    case "choosing_destination":
       return null;
 
     case "paused":
@@ -364,6 +368,9 @@ export function notifyNotice(notice: Notice, ctx: ExtensionContext): void {
 }
 
 const NOTICE_LEVEL = {
+  destination_failed: "error",
+  share_in_progress: "info",
+  share_cancelled: "info",
   thread_create_failed: "error",
   record_messages_failed: "error",
   checkout_failed: "warning",
@@ -394,6 +401,15 @@ const NOTICE_LEVEL = {
 
 export function formatNotice(notice: Notice): string {
   switch (notice.tag) {
+    case "destination_failed":
+      return notice.reason;
+
+    case "share_in_progress":
+      return "A share is already in progress.";
+
+    case "share_cancelled":
+      return "Share cancelled.";
+
     case "thread_create_failed":
       return `Couldn't share this session. ${formatFailure(notice.error, notice.retry === "share" ? "/delta-share" : "/delta-resume")}`;
 

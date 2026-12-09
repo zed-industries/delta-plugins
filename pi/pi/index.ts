@@ -11,7 +11,7 @@ import type { ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 import { DeltaPiSession, prepareJoinedResume, sessionStatePath, writeSessionState } from "./session.ts";
-import { choosePublication, repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
+import { repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
 import { formatFailure, notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
@@ -104,10 +104,10 @@ export default function delta(pi: ExtensionAPI): void {
   // TODO: Add /delta-unshare, /delta-invite, /delta-org, and /delta-update.
   pi.registerCommand("delta-share", {
     description: "Sync this Pi session and its Git repository to Delta",
-    handler: async (args, ctx) => {
+    handler: (args, ctx) => {
       pendingAutomaticShare = null;
       const session = active;
-      if (session === null) return;
+      if (session === null) return Promise.resolve();
 
       if (!ctx.sessionManager.getSessionFile()) {
         notify(
@@ -115,62 +115,14 @@ export default function delta(pi: ExtensionAPI): void {
           "error",
           ctx,
         );
-        return;
+        return Promise.resolve();
       }
 
-      const explicitDestination = args.trim().length > 0;
-      const plan = session.planShare(explicitDestination);
-      if (!plan.ok) {
-        notifyNotice(plan.error, ctx);
-        return;
-      }
-
-      if (plan.value.tag === "resume") {
-        session.dispatch({ tag: "resume" }, ctx);
-        return;
-      }
-
-      try {
-        const choice = await choosePublication(args, cli, ctx);
-        if (active !== session) return;
-        if (!choice.ok) {
-          notify(choice.error, "error", ctx);
-          return;
-        }
-
-        const publication = choice.value;
-        if (publication === null) return;
-
-        let directory: string | null = null;
-        if (plan.value.tag === "new") {
-          try {
-            directory = await repositoryRoot(ctx.cwd);
-          } catch (error: unknown) {
-            if (active !== session) return;
-            notify(
-              `Couldn't find the Git repository: ${error instanceof Error ? error.message : String(error)}. Chat will still sync.`,
-              "warning",
-              ctx,
-            );
-          }
-        }
-        if (active !== session) return;
-
-        session.dispatch(
-          {
-            tag: "share",
-            producerId: producerId(ctx.sessionManager.getSessionId()),
-            publication,
-            checkoutDirectories: directory === null ? [] : [directory],
-            explicitDestination,
-          },
-          ctx,
-        );
-      } catch (error: unknown) {
-        if (active === session) {
-          reportError(ctx, error);
-        }
-      }
+      session.dispatch(
+        { tag: "choose_destination", producerId: producerId(ctx.sessionManager.getSessionId()), args },
+        ctx,
+      );
+      return Promise.resolve();
     },
   });
 
