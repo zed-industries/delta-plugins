@@ -1,7 +1,16 @@
 import { matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
 import type { ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
-import type { CommandError, Publication, Result, WatchUpdate } from "../session.ts";
+import { readLandMetadata } from "../land-result.ts";
+import type {
+  CommandError,
+  MountedCheckout,
+  Publication,
+  RemoteMessage,
+  RemoteOutputBlock,
+  Result,
+  WatchUpdate,
+} from "../session.ts";
 
 // TODO: Check delta thread contract version and add thread capture, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
@@ -340,7 +349,7 @@ export type MountedThread = {
   threadId: ThreadId;
   owner: string;
   directory: string;
-  worktrees: { reference: WorktreeRef; name: string; directory: string }[];
+  worktrees: (MountedCheckout & { name: string })[];
   ended: Promise<CommandError>;
 };
 
@@ -701,27 +710,89 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
 
     case "item": {
       const { item } = value;
-      if (
-        !isRecord(item) ||
-        (item.kind !== "user_message" && item.kind !== "agent_message" && item.kind !== "local_changes_forked") ||
-        item.open !== false ||
-        !isRecord(item.content)
-      ) {
-        return null;
-      }
-
+      if (!isRecord(item) || item.open !== false || !isRecord(item.content)) return null;
       const { id, author, content } = item;
-      const { text } = content;
-      if (!isNonEmptyString(id) || typeof text !== "string" || !text.trim() || typeof content.routed_to === "string") {
-        return null;
+      if (!isNonEmptyString(id) || typeof content.routed_to === "string") return null;
+
+      const text = transcriptText(content.text);
+      if (item.kind === "user_message" || item.kind === "agent_message" || item.kind === "local_changes_forked") {
+        if (text === "") return null;
+        return {
+          tag: "remote_message",
+          message:
+            item.kind === "local_changes_forked"
+              ? { tag: "recovery_fork", id, text }
+              : { tag: "message", id, text, author: watchAuthor(author), agent: item.kind === "agent_message" },
+        };
       }
 
+      if (item.kind === "tool_call" || item.kind === "shell") {
+        const title = item.kind === "tool_call" ? transcriptText(content.title) || transcriptText(content.name) : "";
+        return {
+          tag: "remote_message",
+          message: {
+            tag: "tool_output",
+            id,
+            author: watchAuthor(author),
+            kind: item.kind,
+            title: truncateText(title, 240),
+            status: truncateText(transcriptText(content.status), 40),
+            blocks: toolOutputBlocks(content, text),
+          },
+        };
+      }
+
+      // Runtime and UI events on the Delta side don't belong in Pi's transcript or model context.
+      let description: Pick<Extract<RemoteMessage, { tag: "transcript_item" }>, "kind" | "label">;
+      switch (item.kind) {
+        case "agent_thought":
+          description = { kind: "thinking", label: "Thinking" };
+          break;
+
+        case "cross_agent_message":
+        case "session_message": {
+          const sender = transcriptText(item.kind === "cross_agent_message" ? content.sender : content.peer).trim();
+          const direction = item.kind === "session_message" && content.direction === "sent" ? "to" : "from";
+          description = {
+            kind: "agent_note",
+            label: sender ? `Message ${direction} "${sender}"` : `Message ${direction} another agent`,
+          };
+          break;
+        }
+
+        case "external_edits":
+          description = { kind: "external_edits", label: "External edits" };
+          break;
+
+        case "land_result":
+          return text
+            ? {
+                tag: "remote_message",
+                message: {
+                  tag: "land_result",
+                  id,
+                  author: watchAuthor(author),
+                  text: truncateText(text, 12_000),
+                  metadata: readLandMetadata(content.metadata),
+                },
+              }
+            : null;
+
+        default:
+          return null;
+      }
+
+      if (!text) return null;
       return {
         tag: "remote_message",
-        message:
-          item.kind === "local_changes_forked"
-            ? { tag: "recovery_fork", id, text }
-            : { tag: "message", id, text, author: watchAuthor(author), agent: item.kind === "agent_message" },
+        message: {
+          tag: "transcript_item",
+          id,
+          author: watchAuthor(author),
+          kind: description.kind,
+          label: truncateText(description.label, 240),
+          text: truncateText(text, 12_000),
+        },
       };
     }
 
@@ -730,16 +801,16 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       if (!isRecord(comment) || typeof comment.agent !== "boolean" || typeof comment.routed_to === "string")
         return null;
 
-      const { id, author, text, target } = comment;
+      const { id, author, text, target, chain, after_id: afterId } = comment;
       if (!isNonEmptyString(id) || typeof text !== "string" || !text.trim()) return null;
 
       const file = isRecord(target) && target.kind === "file" ? target : null;
-      let quote = isRecord(target) && target.kind === "transcript" ? target.quote : file?.selected;
-      if (!isNonEmptyString(quote) && Array.isArray(file?.regions)) {
-        quote = file.regions
-          .flatMap((region) => (isRecord(region) && isNonEmptyString(region.text) ? [region.text] : []))
-          .join("\n");
-      }
+      const transcript = isRecord(target) && target.kind === "transcript" ? target : null;
+      const regions = Array.isArray(file?.regions) ? file.regions.filter(isRecord) : [];
+      const quote = transcript?.quote ?? file?.selected;
+      const lines = regions.flatMap(({ first_line: first, last_line: last }) =>
+        isPositiveSafeInt(first) && isPositiveSafeInt(last) && first <= last ? [{ first, last }] : [],
+      );
 
       return {
         tag: "remote_message",
@@ -748,9 +819,22 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
           id,
           author: watchAuthor(author),
           agent: comment.agent,
+          chain: isNonEmptyString(chain) ? chain : null,
+          afterId: isNonEmptyString(afterId) ? afterId : null,
           text,
-          path: isNonEmptyString(file?.path) ? file.path : null,
-          quote: isNonEmptyString(quote) ? quote : null,
+          target: isNonEmptyString(file?.path)
+            ? {
+                kind: "file",
+                worktree: isNonEmptyString(file.worktree) ? worktreeRef(file.worktree) : null,
+                path: file.path,
+                lines,
+              }
+            : transcript === null
+              ? null
+              : { kind: "transcript" },
+          quote: isNonEmptyString(quote)
+            ? quote
+            : regions.flatMap(({ text }) => (isNonEmptyString(text) ? [text] : [])).join("\n") || null,
         },
       };
     }
@@ -758,6 +842,74 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
     default:
       return null;
   }
+}
+
+function transcriptText(value: unknown): string {
+  return typeof value === "string" && value.trim() ? value : "";
+}
+
+function toolOutputBlocks(fields: Record<string, unknown>, text: string): RemoteOutputBlock[] {
+  const blocks: unknown[] = Array.isArray(fields.content) ? fields.content : [];
+  const asText = (text: string): RemoteOutputBlock => ({ tag: "text", text });
+  const parts = blocks.flatMap((block): RemoteOutputBlock[] => {
+    if (!isRecord(block)) return [];
+    switch (block.type) {
+      case "content": {
+        const content = block.content;
+        if (!isRecord(content)) return [];
+        if (content.type === "text") return [asText(transcriptText(content.text))];
+        if (content.type === "image") return [asText("[Image]")];
+        if (content.type === "audio") return [asText("[Audio]")];
+        if (content.type === "resource_link") return [asText(transcriptText(content.uri) || "[Resource link]")];
+        if (content.type === "resource") {
+          const resource = content.resource;
+          return [
+            asText(
+              isRecord(resource)
+                ? transcriptText(resource.text) || transcriptText(resource.uri) || "[Resource]"
+                : "[Resource]",
+            ),
+          ];
+        }
+        return [];
+      }
+
+      case "diff": {
+        const patch = isRecord(block.patch) ? transcriptText(block.patch.text) : "";
+        if (patch !== "") return [{ tag: "diff", text: patch }];
+        const changes: unknown[] = Array.isArray(block.changes) ? block.changes : [];
+        const paths = changes.flatMap((change) =>
+          isRecord(change) && isNonEmptyString(change.path) ? [change.path] : [],
+        );
+        return [asText(paths.length > 0 ? `Changed files: ${paths.join(", ")}` : "[Diff]")];
+      }
+
+      case "terminal":
+        return [asText("[Terminal session]")];
+
+      default:
+        return [];
+    }
+  });
+  const output = parts.filter((part) => part.text);
+  if (text && !output.some((part) => part.text === text)) {
+    output.unshift(asText(text));
+  }
+  if (output.length === 0) {
+    const raw = transcriptText(fields.rawOutput);
+    if (raw) {
+      output.push(asText(raw));
+    }
+  }
+
+  let remaining = 12_000;
+  const limited: RemoteOutputBlock[] = [];
+  for (const block of output) {
+    if (remaining <= 0) break;
+    limited.push({ ...block, text: truncateText(block.text, remaining) });
+    remaining -= block.text.length + 2;
+  }
+  return limited;
 }
 
 function watchAuthor(author: unknown) {

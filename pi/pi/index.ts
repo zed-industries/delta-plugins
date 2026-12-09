@@ -21,8 +21,6 @@ import { repositoryPublication, repositoryRoot, setupRepository } from "./sharin
 import { formatFailure, notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
-  pi.registerMessageRenderer(REMOTE_MESSAGE_TYPE, renderRemoteMessage);
-
   const cli = new DeltaCli({
     source: "pi",
     producerName: "Pi",
@@ -33,6 +31,10 @@ export default function delta(pi: ExtensionAPI): void {
   let active: DeltaPiSession | null = null;
   let pendingAutomaticShare: DeltaPiSession | null = null;
   let joining = false;
+
+  pi.registerMessageRenderer(REMOTE_MESSAGE_TYPE, (message, options, theme) =>
+    renderRemoteMessage(message, options, theme, (reference) => active?.checkoutDirectory(reference) ?? null),
+  );
 
   pi.on("session_before_switch", async (event, ctx) => {
     if (event.reason === "resume" && event.targetSessionFile !== undefined) {

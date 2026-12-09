@@ -3,7 +3,7 @@ import { access, mkdir, open, readFile, rename, writeFile } from "node:fs/promis
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { OpId, ThreadId } from "../core/ids.ts";
+import type { OpId, ThreadId, WorktreeRef } from "../core/ids.ts";
 import { isNonEmptyString, isRecord } from "../core/json.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
 import { parseSavedSessionState, Session } from "../core/session.ts";
@@ -180,6 +180,24 @@ export class DeltaPiSession {
       return state.thread.mounts.tag === "checkouts" ? Object.keys(state.thread.mounts.checkouts) : [];
     }
     return Object.keys(state.thread.checkouts);
+  }
+
+  checkoutDirectory(reference: WorktreeRef): string | null {
+    const state = this.#session.state;
+    if (this.#closed || state.tag !== "active" || state.thread.tag !== "ready") return null;
+
+    const { mounts, watch } = state.thread;
+    if (watch.tag === "live" && watch.worktrees !== null && !watch.worktrees.includes(reference)) return null;
+
+    const directories =
+      mounts.tag === "checkouts"
+        ? Object.entries(mounts.checkouts).flatMap(([directory, checkout]) =>
+            checkout.tag === "mounted" && checkout.reference === reference ? [directory] : [],
+          )
+        : mounts.state.tag === "mounted"
+          ? mounts.state.worktrees.flatMap((checkout) => (checkout.reference === reference ? [checkout.directory] : []))
+          : [];
+    return directories.length === 1 ? directories[0]! : null;
   }
 
   dispatch(event: SessionEvent, ctx: ExtensionContext): void {
@@ -376,7 +394,12 @@ export class DeltaPiSession {
         }
 
         case "deliver_remote_message": {
-          const entry = remoteMessageEntry(effect.message);
+          const { message } = effect;
+          const context =
+            message.tag === "comment" && message.chain !== null && message.chain !== message.id
+              ? { branch: ctx.sessionManager.getBranch(), idle: ctx.isIdle() }
+              : undefined;
+          const entry = remoteMessageEntry(message, context);
           const { key } = entry.details;
           if (this.#remoteKeys.has(key)) break;
 
@@ -499,7 +522,7 @@ export class DeltaPiSession {
         {
           tag: "mount_thread_result",
           opId,
-          result: result.ok ? { ok: true, value: { worktreeCount: result.value.worktrees.length } } : result,
+          result: result.ok ? { ok: true, value: result.value.worktrees } : result,
         },
         ctx,
       );

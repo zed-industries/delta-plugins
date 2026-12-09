@@ -1,6 +1,13 @@
-import { basename } from "node:path";
-import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import type { ExtensionContext, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
+import { basename, isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+import {
+  getMarkdownTheme,
+  renderDiff,
+  truncateToVisualLines,
+  UserMessageComponent,
+} from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, MessageRenderer, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
 import {
   Box,
   getCapabilities,
@@ -13,7 +20,10 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
+import { worktreeRef } from "../core/ids.ts";
+import type { WorktreeRef } from "../core/ids.ts";
 import { isRecord } from "../core/json.ts";
+import { readLandMetadata } from "../core/land-result.ts";
 import { threadUrlOf } from "../core/session.ts";
 import type { Failure, Notice, Publication, SessionState, ThreadMountState, ThreadState } from "../core/session.ts";
 import type { RemoteDisplay } from "./remote.ts";
@@ -158,7 +168,7 @@ export function renderStatusBar(
               ? Object.keys(mounts.checkouts).length === 0
               : watch.tag === "live" && watch.worktrees !== null
                 ? watch.worktrees.length === 0
-                : mounts.state.tag === "mounted" && mounts.state.worktreeCount === 0;
+                : mounts.state.tag === "mounted" && mounts.state.worktrees.length === 0;
           const scope = conversationOnly ? " (conversation)" : "";
           const uploading = url === null && (upload?.tag === "queued" || upload?.tag === "uploading");
           status = uploading ? theme.fg("muted", `Uploading${scope}`) : theme.fg("success", `Syncing${scope}`);
@@ -285,14 +295,15 @@ function stateAudience(state: Readonly<SessionState>): string | null {
   }
 }
 
-export const renderRemoteMessage: MessageRenderer = (message, { outputPad }, theme) => {
-  const box = new Box(outputPad, 0);
-  if (
-    typeof message.content === "string" &&
-    isRecord(message.details) &&
-    typeof message.details.key === "string" &&
-    message.details.key.startsWith("recovery_fork:")
-  ) {
+export function renderRemoteMessage(
+  message: Parameters<MessageRenderer>[0],
+  options: MessageRenderOptions,
+  theme: Theme,
+  checkoutDirectory?: (reference: WorktreeRef) => string | null,
+): Component | undefined {
+  const box = new Box(options.outputPad, 0);
+  const key = isRecord(message.details) && typeof message.details.key === "string" ? message.details.key : "";
+  if (typeof message.content === "string" && key.startsWith("recovery_fork:")) {
     const directory = /^<local-changes-forked directory="([^"]*)"/m.exec(message.content)?.[1];
     const escapes: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
     const checkout = directory
@@ -323,21 +334,177 @@ export const renderRemoteMessage: MessageRenderer = (message, { outputPad }, the
     return box;
   }
 
+  if (display.landMetadata !== undefined) {
+    const [headline, ...lines] = stripVTControlCharacters(display.text).trim().split("\n");
+    const metadata = display.landMetadata.map((field) => ({
+      ...field,
+      text: stripVTControlCharacters(field.text).replace(/\s+/g, " ").trim(),
+    }));
+    const outcome = headline?.trim();
+    const color = outcome === "Merged" ? "success" : outcome === "Merge Failed" ? "error" : "customMessageLabel";
+    const background =
+      outcome === "Merged" ? "toolSuccessBg" : outcome === "Merge Failed" ? "toolErrorBg" : "customMessageBg";
+    const card = new Box(1, 1, (line) => theme.bg(background, line));
+    card.addChild(
+      singleLine(`${theme.fg(color, theme.bold(outcome || display.action))} ${theme.fg("dim", "· Delta")}`),
+    );
+    const description = lines.join("\n").trimStart();
+    const metadataLine = metadata.map(({ text }) => text).join(" ");
+    let body = description;
+    if (metadataLine && (body === metadataLine || body.startsWith(`${metadataLine}\n`))) {
+      body = body.slice(metadataLine.length).trimStart();
+      const links = metadata
+        .map(({ text, url }) => {
+          // Normalize web URLs before putting them in an OSC 8 escape.
+          const link = url !== null && /^https?:\/\//i.test(url) ? URL.parse(url) : null;
+          return link === null
+            ? theme.fg("muted", text)
+            : hyperlink(styleTextWithAnsi(text, theme.getFgAnsi("accent"), undefined, { underline: true }), link.href);
+        })
+        .join(theme.fg("dim", " · "));
+      card.addChild({ render: (width) => wrapTextWithAnsi(links, width), invalidate() {} });
+    }
+    if (body) {
+      card.addChild(new Markdown(body, 0, 0, getMarkdownTheme()));
+    }
+    box.addChild(card);
+    return box;
+  }
+
   const author = styleTextWithAnsi(display.author, personColor(display.person), undefined, { bold: true });
-  box.addChild(singleLine(`${author} ${theme.fg("dim", display.action)}`));
+  if (display.output !== undefined) {
+    const { blocks, failed } = display.output;
+    const output = blocks
+      .map((block) =>
+        block.tag === "diff"
+          ? renderDiff(numberUnifiedDiff(block.text))
+          : block.text
+              .split("\n")
+              .map((line) => theme.fg("toolOutput", line))
+              .join("\n"),
+      )
+      .join("\n\n");
+    const card = new Box(1, 1, (line) => theme.bg(failed ? "toolErrorBg" : "toolSuccessBg", line));
+    card.addChild(
+      singleLine(`${theme.fg("toolTitle", theme.bold(display.action))} ${theme.fg("dim", `· ${display.author}`)}`),
+    );
+    if (output) {
+      card.addChild({
+        render(width) {
+          if (options.expanded) return wrapTextWithAnsi(output, width);
+          const { visualLines, skippedCount } = truncateToVisualLines(output, 10, width, 0, "start");
+          return skippedCount > 0
+            ? [
+                ...visualLines,
+                truncateToWidth(theme.fg("muted", `… ${options.keyHint("app.tools.expand", "to expand")}`), width),
+              ]
+            : visualLines;
+        },
+        invalidate() {},
+      });
+    }
+    box.addChild(card);
+    return box;
+  }
+
+  const body = display.indent ? new Box(2, 0) : box;
+  const heading = `${author} ${theme.fg("dim", display.action)}`;
+  const { file } = display;
+  if (file === undefined) {
+    body.addChild(singleLine(heading));
+  } else {
+    const label = stripVTControlCharacters(file.path).replace(/\s+/g, " ").trim();
+    const range = theme.fg("dim", stripVTControlCharacters(file.range));
+    const relativePath =
+      !file.path.includes("\0") &&
+      !file.path.includes("\\") &&
+      !/^[a-z]:/i.test(file.path) &&
+      file.path.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+    body.addChild(
+      singleLine(() => {
+        // Resolve from the live mount, not the directory that happened to be open when Pi saved the comment.
+        const root =
+          relativePath && file.worktree !== null && getCapabilities().hyperlinks
+            ? checkoutDirectory?.(file.worktree)
+            : null;
+        const path =
+          root && isAbsolute(root)
+            ? hyperlink(
+                styleTextWithAnsi(label, theme.getFgAnsi("accent"), undefined, { underline: true }),
+                pathToFileURL(join(root, file.path)).href,
+              )
+            : theme.fg("dim", label);
+        return `${heading} ${path}${range}`;
+      }),
+    );
+  }
   if (display.quote !== null) {
-    for (const line of display.quote.split("\n")) {
-      box.addChild(singleLine(theme.fg("dim", `│ ${line}`)));
+    const quote = display.quote.replaceAll("\t", "  ");
+    body.addChild({
+      render(width) {
+        if (width <= 2) return [truncateToWidth(theme.fg("dim", "│"), width)];
+        const lines = wrapTextWithAnsi(quote, width - 2);
+        const shown = options.expanded ? lines : lines.slice(0, 4);
+        const quoted = shown.map((line) => theme.fg("dim", `│ ${line}`));
+        if (shown.length < lines.length) {
+          quoted.push(
+            truncateToWidth(theme.fg("muted", `│ … ${options.keyHint("app.tools.expand", "to expand")}`), width),
+          );
+        }
+        return quoted;
+      },
+      invalidate() {},
+    });
+  }
+  if (display.text) {
+    if (display.style === "user") {
+      body.addChild(new UserMessageComponent(display.text, getMarkdownTheme(), 1));
+    } else {
+      const styling =
+        display.style === "thinking"
+          ? { color: (line: string) => theme.fg("thinkingText", line), italic: true }
+          : undefined;
+      body.addChild(new Markdown(display.text, 0, 0, getMarkdownTheme(), styling));
     }
   }
-  box.addChild(new Markdown(display.text, 0, 0, getMarkdownTheme()));
+  if (body !== box) {
+    box.addChild(body);
+  }
   return box;
-};
+}
+
+// Pi's diff renderer expects a marker followed by a line number and the line's text.
+function numberUnifiedDiff(patch: string): string {
+  let oldLine: number | null = null;
+  let newLine: number | null = null;
+  return patch
+    .split("\n")
+    .map((line) => {
+      const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (hunk) {
+        oldLine = Number(hunk[1]);
+        newLine = Number(hunk[2]);
+        return line;
+      }
+      if (line.startsWith("diff --git ")) {
+        oldLine = newLine = null;
+      }
+      if (oldLine === null || newLine === null) return line;
+      if (line.startsWith("-")) return `-${oldLine++} ${line.slice(1)}`;
+      if (line.startsWith("+")) return `+${newLine++} ${line.slice(1)}`;
+      if (line.startsWith(" ")) {
+        oldLine++;
+        return ` ${newLine++} ${line.slice(1)}`;
+      }
+      return line;
+    })
+    .join("\n");
+}
 
 function readRemoteDisplay(details: unknown): RemoteDisplay | null {
   if (!isRecord(details) || !isRecord(details.display)) return null;
 
-  const { author, person, action, quote, text } = details.display;
+  const { author, person, action, quote, text, style, output, landMetadata, file, indent } = details.display;
   if (
     typeof author !== "string" ||
     typeof person !== "string" ||
@@ -347,7 +514,37 @@ function readRemoteDisplay(details: unknown): RemoteDisplay | null {
   ) {
     return null;
   }
-  return { author, person, action, quote, text };
+  const blocks: unknown[] = isRecord(output) && Array.isArray(output.blocks) ? output.blocks : [];
+  const failed = isRecord(output) ? output.failed : null;
+  const result =
+    typeof failed === "boolean"
+      ? {
+          failed,
+          blocks: blocks.filter(
+            (block): block is NonNullable<RemoteDisplay["output"]>["blocks"][number] =>
+              isRecord(block) && (block.tag === "text" || block.tag === "diff") && typeof block.text === "string",
+          ),
+        }
+      : undefined;
+  return {
+    author,
+    person,
+    action,
+    quote,
+    text,
+    style: style === "user" || style === "thinking" ? style : undefined,
+    output: result,
+    landMetadata: Array.isArray(landMetadata) ? readLandMetadata(landMetadata) : undefined,
+    file:
+      isRecord(file) && typeof file.path === "string" && typeof file.range === "string"
+        ? {
+            path: file.path,
+            range: file.range,
+            worktree: typeof file.worktree === "string" ? worktreeRef(file.worktree) : null,
+          }
+        : undefined,
+    indent: indent === true,
+  };
 }
 
 // Entries saved before the renderer only have the model-facing text.
@@ -360,7 +557,8 @@ function readRemoteDisplayFromText(content: string): RemoteDisplay | null {
   return {
     author: author!,
     person: `name:${author!}`,
-    action: verb === "wrote" ? "(person)" : path ? `commented on ${path}` : quoted ? "commented on" : "commented",
+    action:
+      verb === "wrote" ? "(person)" : path ? `commented on ${path}` : quoted ? "commented on a message" : "commented",
     quote: quoted
       ? quoted[1]!
           .slice(0, -1)
@@ -372,9 +570,9 @@ function readRemoteDisplayFromText(content: string): RemoteDisplay | null {
   };
 }
 
-function singleLine(text: string): Component {
+function singleLine(text: string | (() => string)): Component {
   return {
-    render: (width) => [truncateToWidth(text, width)],
+    render: (width) => [truncateToWidth(typeof text === "string" ? text : text(), width)],
     invalidate() {},
   };
 }

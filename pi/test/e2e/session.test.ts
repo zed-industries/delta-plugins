@@ -500,7 +500,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     }
   });
 
-  it("reconnects the watch and catches up on collaborator and agent messages without echoing them", async () => {
+  it("reconnects the watch and catches up on collaborator messages and tool results without echoing them", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-watch-"));
     tempDirs.push(dir);
     const pidFile = join(dir, "watch.pid");
@@ -563,6 +563,23 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await pi.waitForWidget(namedTurn);
       await waitUntil(() => readFileSync(sessionFile!, "utf8").includes("Before disconnect"), "remote message in Pi");
 
+      const remoteTool = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "read-note",
+        title: "Read note.txt",
+        kind: "read",
+      } as const;
+      appendFromCollaborator({ ...remoteTool, status: "in_progress" });
+      appendFromCollaborator({
+        ...remoteTool,
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "Remote file contents" } }],
+      });
+      await waitUntil(
+        () => readFileSync(sessionFile!, "utf8").includes("Remote file contents"),
+        "completed remote tool result in Pi before reconnect",
+      );
+
       const before = Number(readFileSync(pidFile, "utf8"));
       process.kill(before, "SIGTERM");
       await pi.waitForWidget([withUploadProgress(syncing, " · Activity retrying")]);
@@ -592,6 +609,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       const answer = (await pi.client.getLastAssistantText())!;
       expect(JSON.parse(answer)).toEqual([
         expect.stringMatching(/^\[Delta\] .+ wrote:\n\nBefore disconnect$/),
+        expect.stringMatching(/^\[Delta\] Tool: Read note\.txt \(completed\)(?: \(.+\))?\n\nRemote file contents$/),
         expect.stringMatching(/^\[Delta\] .+ wrote:\n\nDuring disconnect$/),
         expect.stringMatching(/^\[Delta\] (?:Delta agent|.+ \(agent\)) wrote:\n\nReply from the Delta agent$/),
       ]);
@@ -617,6 +635,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         type: "comment",
         comment: {
           id: "comment-1",
+          chain: "comment-1",
           agent: false,
           routed_to: null,
           author: { name: "Ada" },
@@ -629,6 +648,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         comment: {
           id: "comment-reply-1",
           chain: "comment-1",
+          after_id: "comment-1",
           agent: true,
           routed_to: null,
           author: { name: "Ada" },

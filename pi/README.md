@@ -22,7 +22,7 @@ Run `/delta-detach <name-or-path>` to stop syncing a checkout and remove it from
 
 Run `/delta-setup` in a Git repository to choose the organization and whether future sessions record manually, privately, or to the organization. Pi saves the choice in `.delta/settings.json`. Setup does not publish the current session; use `/delta-share` for that.
 
-The status bar shows when people are in the thread in Delta or a Delta turn is running. Pi reconnects the activity stream in the background without interrupting chat or file sync. Collaborator messages, completed agent replies, and delivered comments appear in Pi's conversation and are available to the model on the next prompt. They don't start a turn or get sent back to Delta. Pi adds each message or comment once, even after reconnecting.
+The status bar shows when people are in the thread in Delta or a Delta turn is running. Pi reconnects the activity stream in the background without interrupting chat or file sync. Remote messages, comments, completed tool and shell output, and external edits appear in Pi and are available to the model on its next prompt. Tool results are read-only and expand with Pi's normal tool-output shortcut. Delta-only events such as runner setup, model changes, and context compaction are left out. Incoming items don't start a turn or get sent back to Delta, and reconnecting doesn't add another copy.
 
 Delta shows when a Pi turn is running. Starting a new turn in the same thread takes over its running turn once Delta receives the start. If someone stops or takes over Pi's turn in Delta, Pi stops that run. Edits already made aren't undone.
 

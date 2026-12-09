@@ -1034,7 +1034,9 @@ describe("Session lifecycle", () => {
           tag: fc.constant("complete_mount"),
           pickIndex: fc.nat(10),
           outcome: outcomeArb,
-          worktreeCount: fc.nat(3),
+          worktrees: fc.array(fc.record({ reference: fc.constant(worktreeRef("w")), directory: directoryArb }), {
+            maxLength: 3,
+          }),
         }),
       },
       {
@@ -1193,7 +1195,7 @@ describe("Session lifecycle", () => {
                 opId,
                 result:
                   action.outcome === "ok"
-                    ? { ok: true, value: { worktreeCount: action.worktreeCount } }
+                    ? { ok: true, value: action.worktrees }
                     : { ok: false, error: { code: "sync", retryable: action.outcome === "transient", reason: "err" } },
               });
               break;
@@ -1236,7 +1238,11 @@ describe("Session lifecycle", () => {
             for (const [opId, status] of [...runtime.liveMounts]) {
               if (status === "mounting") {
                 runtime.liveMounts.set(opId, "mounted");
-                dispatch({ tag: "mount_thread_result", opId, result: { ok: true, value: { worktreeCount: 1 } } });
+                dispatch({
+                  tag: "mount_thread_result",
+                  opId,
+                  result: { ok: true, value: [{ reference: worktreeRef("w"), directory: "/repo" }] },
+                });
               }
             }
             if (

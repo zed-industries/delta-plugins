@@ -1,6 +1,9 @@
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
-import { hyperlink, visibleWidth } from "@earendil-works/pi-tui";
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import { getCapabilities, hyperlink, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "vitest";
 import { opId, producerId, Session, threadId } from "../core/index.ts";
 import type { Failure, Publication, ReadyMounts, ThreadMountState } from "../core/index.ts";
@@ -34,37 +37,86 @@ test("Pi draws messages and comments under their author, and recovery as a short
     id: "c",
     author,
     agent: false,
-    path: "note.txt",
+    chain: "c",
+    afterId: null,
+    target: { kind: "file", worktree: null, path: "note.txt", lines: [{ first: 42, last: 43 }] },
     quote: "The original passage is longer than the width below.",
     text: "Could this be simpler?",
   });
-  const render = (entry: Omit<typeof message, "details"> & { details: unknown }, width: number) => {
+  const render = (entry: Omit<typeof message, "details"> & { details: unknown }, width: number, expanded = false) => {
     const component = new CustomMessageComponent(
       { ...entry, role: "custom", timestamp: 0 },
       renderRemoteMessage,
       undefined,
       2,
     );
-    return component
-      .render(width)
-      .map(stripVTControlCharacters)
-      .map((line) => line.trimEnd())
-      .filter(Boolean);
+    component.setExpanded(expanded);
+    return plainLines(component.render(width));
   };
 
-  expect(render(message, 80)).toEqual(["  Ada (person)", "  No thanks"]);
+  expect(render(message, 80)).toEqual(["  Ada (person)", "   No thanks"]);
   expect(render(reply, 80)).toEqual(["  Ada (agent)", "  You're welcome"]);
   const fullComment = [
-    "  Ada commented on note.txt",
+    "  Ada commented on note.txt:42–43",
     "  │ The original passage is longer than the width below.",
     "  Could this be simpler?",
   ];
   expect(render(comment, 80)).toEqual(fullComment);
-  expect(render({ ...comment, details: { key: comment.details.key } }, 80)).toEqual(fullComment);
 
   const narrow = render(comment, 32);
-  expect(narrow.filter((line) => line.includes("│"))).toEqual(["  │ The original passage is..."]);
+  const quoteLines = narrow.filter((line) => line.startsWith("  │ "));
+  expect(quoteLines.length).toBeGreaterThan(1);
+  expect(quoteLines.map((line) => line.slice("  │ ".length)).join(" ")).toBe(
+    "The original passage is longer than the width below.",
+  );
   expect(narrow.every((line) => visibleWidth(line) <= 32)).toBe(true);
+
+  const transcript = remoteMessageEntry({
+    tag: "comment",
+    id: "transcript",
+    author,
+    agent: false,
+    chain: "transcript",
+    afterId: null,
+    target: { kind: "transcript" },
+    quote: "First\nSecond\nThird\nFourth\nFifth",
+    text: "What about timeouts?",
+  });
+  const preview = render(transcript, 80);
+  expect(preview[0]).toBe("  Ada commented on a message");
+  expect(preview).not.toContain("  │ Fifth");
+  expect(preview.at(-2)).toContain("to expand");
+  expect(render(transcript, 80, true)).toContain("  │ Fifth");
+
+  const commentEntry = { type: "custom_message" as const, ...comment, id: "entry-c", parentId: null, timestamp: "" };
+  const transcriptEntry = {
+    type: "custom_message" as const,
+    ...transcript,
+    id: "entry-transcript",
+    parentId: commentEntry.id,
+    timestamp: "",
+  };
+  const commentReply = {
+    tag: "comment" as const,
+    id: "reply",
+    author,
+    agent: true,
+    chain: "c",
+    afterId: "c",
+    target: null,
+    quote: null,
+    text: "I'll simplify it.",
+  };
+  expect(render(remoteMessageEntry(commentReply, { branch: [commentEntry], idle: true }), 80)).toEqual([
+    "    Ada (agent) replied",
+    "    I'll simplify it.",
+  ]);
+  const laterReply = remoteMessageEntry(commentReply, { branch: [commentEntry, transcriptEntry], idle: true });
+  expect(render(laterReply, 80)).toEqual([
+    "  Ada (agent) replied to Ada: “Could this be simpler?”",
+    "  I'll simplify it.",
+  ]);
+  expect(laterReply.content).toBe("[Delta] Ada (agent) replied to a comment:\n\nI'll simplify it.");
 
   const recovery = remoteMessageEntry({
     tag: "recovery_fork",
@@ -85,6 +137,150 @@ test("Pi draws messages and comments under their author, and recovery as a short
   );
   expect(recovery.content).toContain("delta worktree merge fork --into parent --version saved");
 });
+
+test("Pi links the comment filename only through the matching live checkout", () => {
+  initTheme("dark", false);
+  const capabilities = getCapabilities();
+  setCapabilities({ ...capabilities, hyperlinks: true });
+  try {
+    const reference = worktreeRef("history#t=thread");
+    let checkout = resolve("checkout");
+    let mountedReference = worktreeRef("history#t=other");
+    const render = (path: string, worktree = reference) => {
+      const entry = remoteMessageEntry({
+        tag: "comment",
+        id: "comment",
+        author: { name: "Ada", userId: null },
+        agent: false,
+        chain: "comment",
+        afterId: null,
+        target: { kind: "file", path, worktree, lines: [{ first: 4, last: 7 }] },
+        quote: null,
+        text: "Check this.",
+      });
+      return new CustomMessageComponent(
+        { ...entry, role: "custom", timestamp: 0 },
+        (message, options, theme) =>
+          renderRemoteMessage(message, options, theme, (ref) => (ref === mountedReference ? checkout : null)),
+        undefined,
+        2,
+      );
+    };
+    const component = render("src/my notes#1.txt");
+    expect(component.render(90).join("\n")).not.toContain("\x1b]8;;file:");
+
+    mountedReference = reference;
+    const linked = component.render(90).join("\n");
+    const firstUrl = pathToFileURL(resolve(checkout, "src/my notes#1.txt")).href;
+    const [, linkAndRange = ""] = linked.split(`\x1b]8;;${firstUrl}\x1b\\`);
+    const [label, range = ""] = linkAndRange.split("\x1b]8;;\x1b\\");
+    expect(label).toContain("\x1b[4msrc/my notes#1.txt\x1b[24m");
+    expect(stripVTControlCharacters(range)).toMatch(/^:4–7/);
+
+    checkout = resolve("remount");
+    expect(component.render(90).join("\n")).toContain(pathToFileURL(resolve(checkout, "src/my notes#1.txt")).href);
+    expect(component.render(90).join("\n")).not.toContain(firstUrl);
+    expect(render("../outside.txt").render(90).join("\n")).not.toContain("\x1b]8;;file:");
+
+    setCapabilities({ ...capabilities, hyperlinks: false });
+    expect(component.render(90).join("\n")).not.toContain("\x1b]8;;file:");
+    expect(plainLines(component.render(90))[0]).toBe("  Ada commented on src/my notes#1.txt:4–7");
+  } finally {
+    setCapabilities(capabilities);
+  }
+});
+
+test("landing results use a compact Pi card with safe metadata links", () => {
+  initTheme("dark", false);
+  const branch = "https://example.test/tree/main";
+  const commit = "https://example.test/commit/abc1234";
+  const result = remoteMessageEntry({
+    tag: "land_result",
+    id: "land",
+    author: { name: null, userId: null },
+    text: "Merged\nmain abc1234 CI passed\n\nUpdated the **notes**.",
+    metadata: [
+      { text: "main", url: branch },
+      { text: "abc1234", url: commit },
+      { text: "CI passed", url: "file:///tmp/ci" },
+    ],
+  });
+  const render = (entry: typeof result, background: "toolSuccessBg" | "toolErrorBg") => {
+    let theme: Theme | undefined;
+    const component = new CustomMessageComponent(
+      { ...entry, role: "custom", timestamp: 0 },
+      (message, options, activeTheme) => {
+        theme = activeTheme;
+        return renderRemoteMessage(message, options, activeTheme);
+      },
+      undefined,
+      2,
+    );
+    if (!theme) throw new Error("expected Pi to supply a theme");
+    const backgroundAnsi = theme.getBgAnsi(background);
+    const lines = component.render(80);
+    expect(lines.some((line) => line.includes(backgroundAnsi))).toBe(true);
+    return lines;
+  };
+  const lines = render(result, "toolSuccessBg");
+  expect(plainLines(lines)).toEqual(["   Merged · Delta", "   main · abc1234 · CI passed", "   Updated the notes."]);
+  const metadataLine = lines.find((line) => line.includes("CI passed"));
+  expect(metadataLine).toContain(`\x1b]8;;${branch}\x1b\\`);
+  expect(metadataLine).toContain(`\x1b]8;;${commit}\x1b\\`);
+  expect(metadataLine).toContain("\x1b[4mmain\x1b[24m");
+  expect(metadataLine).toContain("\x1b[4mabc1234\x1b[24m");
+  expect(metadataLine).not.toContain("file://");
+  expect(result.content).toBe("[Delta] Landing result\n\nMerged\nmain abc1234 CI passed\n\nUpdated the **notes**.");
+
+  const failed = remoteMessageEntry({
+    tag: "land_result",
+    id: "failed",
+    author: { name: null, userId: null },
+    text: "Merge Failed\nThe branch moved.",
+    metadata: [],
+  });
+  expect(plainLines(render(failed, "toolErrorBg"))).toEqual(["   Merge Failed · Delta", "   The branch moved."]);
+});
+
+test("remote tools use Pi's numbered diff and expandable output without changing model context", () => {
+  initTheme("dark", false);
+  const patch = "@@ -4,1 +7,1 @@\n-before\n+after";
+  const output = Array.from({ length: 12 }, (_, index) => `Output ${index + 1}`).join("\n");
+  const tool = remoteMessageEntry({
+    tag: "tool_output",
+    id: "tool",
+    author: { name: "Ada", userId: "user-ada" },
+    kind: "tool_call",
+    title: "Edit",
+    status: "completed",
+    blocks: [
+      { tag: "diff", text: patch },
+      { tag: "text", text: output },
+    ],
+  });
+  const component = new CustomMessageComponent(
+    { ...tool, role: "custom", timestamp: 0 },
+    renderRemoteMessage,
+    undefined,
+    2,
+  );
+  const preview = plainLines(component.render(80));
+  expect(preview[0]).toBe("   Edit · Ada");
+  expect(preview).toContain("   -4 before");
+  expect(preview).toContain("   +7 after");
+  expect(preview.at(-1)).toContain("to expand");
+  expect(preview).not.toContain("   Output 12");
+  component.setExpanded(true);
+  expect(plainLines(component.render(80))).toContain("   Output 12");
+  expect(tool.content).toBe(`[Delta] Tool: Edit (completed) (Ada)\n\n${patch}\n\n${output}`);
+});
+
+function plainLines(lines: readonly string[]): string[] {
+  return lines
+    .map(stripVTControlCharacters)
+    .map((line) => line.trimEnd())
+    .filter(Boolean);
+}
 
 describe("Delta Pi status bar and failure copy", () => {
   test("pins audience after Delta and avoids flicker across backoff and retry", () => {
@@ -286,13 +482,13 @@ describe("Delta Pi status bar and failure copy", () => {
       expected: "● Delta · Starting repository sync",
     },
     {
-      mount: { tag: "mounted", opId: opId(2), worktreeCount: 1 },
+      mount: { tag: "mounted", opId: opId(2), worktrees: [{ reference: worktreeRef("w"), directory: "/repo" }] },
       publication: { organizationId: "org_1", visibility: "organization" },
       worktrees: null,
       expected: "● Delta · Organization · Syncing",
     },
     {
-      mount: { tag: "mounted", opId: opId(2), worktreeCount: 0 },
+      mount: { tag: "mounted", opId: opId(2), worktrees: [] },
       publication: { organizationId: "org_1", visibility: "private" },
       worktrees: [],
       expected: "● Delta · Private · Syncing (conversation)",

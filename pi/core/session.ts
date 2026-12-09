@@ -1,6 +1,7 @@
 import { matchesWorktreeRef, opId, producerId, threadId, worktreeRef } from "./ids.ts";
 import type { OpId, ProducerId, ThreadId, WorktreeRef } from "./ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "./json.ts";
+import type { LandMetadataField } from "./land-result.ts";
 
 export type SavedSessionState =
   | {
@@ -92,9 +93,11 @@ export type ReadyMounts =
   | { tag: "checkouts"; publication: Publication; checkouts: Record<string, CheckoutState> }
   | { tag: "thread"; owner: string; state: ThreadMountState };
 
+export type MountedCheckout = { reference: WorktreeRef; directory: string };
+
 export type ThreadMountState =
   | { tag: "mounting"; opId: OpId; attempt: number }
-  | { tag: "mounted"; opId: OpId; worktreeCount: number }
+  | { tag: "mounted"; opId: OpId; worktrees: readonly MountedCheckout[] }
   | { tag: "backoff"; opId: OpId; attempt: number }
   | { tag: "blocked" };
 
@@ -114,10 +117,43 @@ export type WatchUpdate =
   | { tag: "worktrees"; worktrees: readonly WorktreeRef[] }
   | { tag: "remote_message"; message: RemoteMessage };
 
-export type RemoteMessage = { id: string; text: string } & (
-  | { tag: "recovery_fork" }
-  | ({ author: { name: string | null; userId: string | null }; agent: boolean } & (
-      { tag: "message" } | { tag: "comment"; path: string | null; quote: string | null }
+export type RemoteOutputBlock = { tag: "text" | "diff"; text: string };
+
+export type RemoteMessage = { id: string } & (
+  | { tag: "recovery_fork"; text: string }
+  | ({ author: { name: string | null; userId: string | null } } & (
+      | { tag: "message"; agent: boolean; text: string }
+      | {
+          tag: "comment";
+          agent: boolean;
+          chain: string | null;
+          afterId: string | null;
+          target:
+            | {
+                kind: "file";
+                worktree: WorktreeRef | null;
+                path: string;
+                lines: readonly { first: number; last: number }[];
+              }
+            | { kind: "transcript" }
+            | null;
+          quote: string | null;
+          text: string;
+        }
+      | {
+          tag: "transcript_item";
+          kind: "thinking" | "agent_note" | "external_edits";
+          label: string;
+          text: string;
+        }
+      | { tag: "land_result"; text: string; metadata: readonly LandMetadataField[] }
+      | {
+          tag: "tool_output";
+          kind: "tool_call" | "shell";
+          title: string;
+          status: string;
+          blocks: readonly RemoteOutputBlock[];
+        }
     ))
 );
 
@@ -205,7 +241,7 @@ export type SessionEvent =
   | { tag: "retry_checkout"; directory: string; opId: OpId }
   | { tag: "detach_checkout"; directory: string }
   | { tag: "detach_checkout_result"; directory: string; opId: OpId; result: Result<void, CommandError> }
-  | { tag: "mount_thread_result"; opId: OpId; result: Result<{ worktreeCount: number }, CommandError> }
+  | { tag: "mount_thread_result"; opId: OpId; result: Result<readonly MountedCheckout[], CommandError> }
   | { tag: "thread_mount_ended"; opId: OpId; error: CommandError }
   | { tag: "retry_thread_mount"; opId: OpId }
   | { tag: "pause" }
@@ -971,7 +1007,7 @@ export class Session {
         if (mounts.state.tag !== "mounting" || mounts.state.opId !== event.opId) break;
 
         if (event.result.ok) {
-          mounts.state = { tag: "mounted", opId: event.opId, worktreeCount: event.result.value.worktreeCount };
+          mounts.state = { tag: "mounted", opId: event.opId, worktrees: event.result.value };
         } else {
           this.#threadMountFailed(mounts.state.attempt, event.result.error, effects, notices);
         }

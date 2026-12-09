@@ -1,13 +1,29 @@
 import { stripVTControlCharacters } from "node:util";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { WorktreeRef } from "../core/ids.ts";
 import { isNonEmptyString, isRecord } from "../core/json.ts";
-import type { RemoteMessage } from "../core/session.ts";
+import type { LandMetadataField } from "../core/land-result.ts";
+import type { RemoteMessage, RemoteOutputBlock } from "../core/session.ts";
 
 export const REMOTE_MESSAGE_TYPE = "delta-remote-message";
 
-export type RemoteDisplay = { author: string; person: string; action: string; quote: string | null; text: string };
+export type RemoteDisplay = {
+  author: string;
+  person: string;
+  action: string;
+  quote: string | null;
+  text: string;
+  style?: "user" | "thinking";
+  output?: { failed: boolean; blocks: readonly RemoteOutputBlock[] };
+  landMetadata?: readonly LandMetadataField[];
+  file?: { path: string; worktree: WorktreeRef | null; range: string };
+  indent?: boolean;
+};
 
-export function remoteMessageEntry(message: RemoteMessage): {
+export function remoteMessageEntry(
+  message: RemoteMessage,
+  context?: { branch: readonly SessionEntry[]; idle: boolean },
+): {
   customType: typeof REMOTE_MESSAGE_TYPE;
   content: string;
   display: boolean;
@@ -24,19 +40,101 @@ export function remoteMessageEntry(message: RemoteMessage): {
   }
 
   const name = oneLine(message.author.name ?? "");
-  const author = name || (message.agent ? "Delta agent" : "Someone in Delta");
+  const person = message.author.userId ?? `name:${name}`;
+  if (message.tag === "land_result") {
+    const text = stripVTControlCharacters(message.text);
+    return {
+      customType: REMOTE_MESSAGE_TYPE,
+      content: `[Delta] Landing result${name ? ` (${name})` : ""}\n\n${text}`,
+      display: true,
+      details: {
+        key: `transcript_item:${message.id}`,
+        display: {
+          author: name || "Delta",
+          person,
+          action: "Landing result",
+          quote: null,
+          text,
+          landMetadata: message.metadata,
+        },
+      },
+    };
+  }
+
+  if (message.tag === "tool_output" || message.tag === "transcript_item") {
+    let label: string;
+    let text: string;
+    const display: RemoteDisplay = { author: name || "Delta", person, action: "", quote: null, text: "" };
+    if (message.tag === "tool_output") {
+      const category = message.kind === "tool_call" ? "Tool" : "Shell";
+      const title = oneLine(message.title);
+      const status = oneLine(message.status).replaceAll("_", " ");
+      const failed = status === "failed" || status === "cancelled";
+      const blocks = message.blocks.map((block) => ({ ...block, text: stripVTControlCharacters(block.text) }));
+      label = `${category}${title ? `: ${title}` : ""}${status ? ` (${status})` : ""}`;
+      text = blocks.map((block) => block.text).join("\n\n");
+      display.action = `${title || category}${failed ? ` (${status})` : ""}`;
+      display.output = { failed, blocks };
+    } else {
+      label = oneLine(message.label);
+      text = stripVTControlCharacters(message.text);
+      display.action = label;
+      display.text =
+        message.kind === "agent_note"
+          ? text.replace(/^[^\n]*\n<(agent|session)-message\b[^>]*>\n([\s\S]*)\n<\/\1-message>\s*$/, "$2")
+          : text;
+      if (message.kind === "thinking") {
+        display.style = "thinking";
+      }
+    }
+    return {
+      customType: REMOTE_MESSAGE_TYPE,
+      content: `[Delta] ${label}${name ? ` (${name})` : ""}${text ? `\n\n${text}` : ""}`,
+      display: true,
+      details: { key: `transcript_item:${message.id}`, display },
+    };
+  }
+
   const text = stripVTControlCharacters(message.text);
-  const path = message.tag === "comment" && message.path !== null ? oneLine(message.path) : null;
+  const author = name || (message.agent ? "Delta agent" : "Someone in Delta");
+  const target = message.tag === "comment" ? message.target : null;
+  const path = target?.kind === "file" ? oneLine(target.path) : null;
   const quote = message.tag === "comment" && message.quote !== null ? stripVTControlCharacters(message.quote) : null;
   let heading = "wrote";
   let action = message.agent ? "(agent)" : "(person)";
+  let file: RemoteDisplay["file"];
+  let indent = false;
   if (message.tag === "comment") {
-    if (message.agent) {
-      heading = "replied to a comment";
-      action = "(agent) replied";
+    const chain = message.chain !== message.id ? message.chain : null;
+    if (chain !== null || message.agent) {
+      heading = message.agent ? "replied to a comment" : "commented";
+      const verb = message.agent ? "(agent) replied" : "replied";
+      const preceding = context?.branch.at(-1);
+      indent =
+        context?.idle === true &&
+        message.afterId !== null &&
+        remoteMessageKey(preceding) === `comment:${message.afterId}`;
+      const root =
+        chain !== null && !indent
+          ? context?.branch.findLast((entry) => remoteMessageKey(entry) === `comment:${chain}`)
+          : undefined;
+      const display = root?.type === "custom_message" && isRecord(root.details) ? root.details.display : null;
+      if (isRecord(display) && typeof display.author === "string" && typeof display.text === "string") {
+        const excerpt = Array.from(oneLine(display.text));
+        const preview = excerpt.length <= 48 ? excerpt.join("") : `${excerpt.slice(0, 47).join("")}…`;
+        action = `${verb} to ${oneLine(display.author)}: “${preview}”`;
+      } else {
+        action = indent ? verb : `${verb} to a comment`;
+      }
     } else {
       heading = path === null ? "commented" : `commented on ${path}`;
-      action = path === null && quote !== null ? "commented on" : heading;
+      if (target?.kind === "file") {
+        const lines = target.lines.map(({ first, last }) => (first === last ? `${first}` : `${first}–${last}`));
+        action = "commented on";
+        file = { path: target.path, worktree: target.worktree, range: lines.length ? `:${lines.join(", ")}` : "" };
+      } else {
+        action = target?.kind === "transcript" ? "commented on a message" : heading;
+      }
     }
   }
 
@@ -53,7 +151,16 @@ export function remoteMessageEntry(message: RemoteMessage): {
     display: true,
     details: {
       key: `${message.tag}:${message.id}`,
-      display: { author, person: message.author.userId ?? `name:${name}`, action, quote, text },
+      display: {
+        author,
+        person,
+        action,
+        quote,
+        text,
+        file,
+        indent,
+        style: message.tag === "message" && !message.agent ? "user" : undefined,
+      },
     },
   };
 }
@@ -61,16 +168,21 @@ export function remoteMessageEntry(message: RemoteMessage): {
 export function remoteMessageKeys(entries: readonly SessionEntry[]): Set<string> {
   const keys = new Set<string>();
   for (const entry of entries) {
-    if (
-      entry.type === "custom_message" &&
-      entry.customType === REMOTE_MESSAGE_TYPE &&
-      isRecord(entry.details) &&
-      isNonEmptyString(entry.details.key)
-    ) {
-      keys.add(entry.details.key);
+    const key = remoteMessageKey(entry);
+    if (key !== null) {
+      keys.add(key);
     }
   }
   return keys;
+}
+
+function remoteMessageKey(entry: SessionEntry | undefined): string | null {
+  return entry?.type === "custom_message" &&
+    entry.customType === REMOTE_MESSAGE_TYPE &&
+    isRecord(entry.details) &&
+    isNonEmptyString(entry.details.key)
+    ? entry.details.key
+    : null;
 }
 
 function oneLine(text: string): string {

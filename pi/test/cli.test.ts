@@ -142,6 +142,7 @@ describe("DeltaCli.watchThread", () => {
         const reply = { ...message, id: "a", kind: "agent_message", content: { text: "Hello to you too" } };
         const comment = {
           id: "c",
+          chain: "c",
           agent: false,
           text: "Why?",
           author: { name: "Ada", user_id: "user-ada" },
@@ -154,12 +155,29 @@ describe("DeltaCli.watchThread", () => {
           { type: "upload", upload: { state: "future-state" } },
           { type: "item", item: { ...reply, open: true, content: { text: "Hello to" } } },
           { type: "item.append", id: reply.id, text: " you too" },
-          { type: "item", item: { ...message, kind: "agent_thought" } },
           { type: "item", item: { ...message, content: { ...message.content, routed_to: "child" } } },
           { type: "item", item: message },
           { type: "item", item: reply },
           { type: "comment", comment: { ...comment, routed_to: "child" } },
           { type: "comment", comment },
+          {
+            type: "comment",
+            comment: {
+              ...comment,
+              id: "file",
+              chain: "file",
+              target: {
+                kind: "file",
+                path: "note.txt",
+                worktree: "worktree#t=timeline",
+                regions: [{ first_line: 42, last_line: 43, text: "Before" }],
+              },
+            },
+          },
+          {
+            type: "comment",
+            comment: { ...comment, id: "reply", chain: "file", after_id: "file", target: null, agent: true },
+          },
           { type: "live" },
           { type: "presence", users: [{ user_id: "user", name: null }] },
           { type: "turn", state: "running", user: { name: "Ada" } },
@@ -206,9 +224,39 @@ describe("DeltaCli.watchThread", () => {
           id: "c",
           author: { name: "Ada", userId: "user-ada" },
           agent: false,
+          chain: "c",
+          afterId: null,
           text: "Why?",
-          path: null,
+          target: { kind: "transcript" },
           quote: "Hello",
+        },
+      },
+      {
+        tag: "remote_message",
+        message: {
+          tag: "comment",
+          id: "file",
+          author: { name: "Ada", userId: "user-ada" },
+          agent: false,
+          chain: "file",
+          afterId: null,
+          text: "Why?",
+          target: { kind: "file", path: "note.txt", worktree: "worktree#t=timeline", lines: [{ first: 42, last: 43 }] },
+          quote: "Before",
+        },
+      },
+      {
+        tag: "remote_message",
+        message: {
+          tag: "comment",
+          id: "reply",
+          author: { name: "Ada", userId: "user-ada" },
+          agent: true,
+          chain: "file",
+          afterId: "file",
+          text: "Why?",
+          target: null,
+          quote: null,
         },
       },
       { tag: "live" },
@@ -219,6 +267,135 @@ describe("DeltaCli.watchThread", () => {
       { tag: "turn_superseded", sequence: 10 },
     ]);
     expect(error).toEqual({ code: "not_visible", reason: "Access changed", retryable: false });
+  });
+
+  test("delivers completed tool results and conversation context, but not Delta-only events", async () => {
+    const cli = new DeltaCli({
+      source: "pi",
+      producerName: "Pi",
+      runProcess: () => {
+        throw new Error("expected streaming CLI");
+      },
+    });
+    const hiddenKinds = [
+      "compaction",
+      "runner_activity",
+      "checkout_preparation",
+      "change_guide",
+      "change_guide_rejected",
+      "harness_notice",
+      "subthread_event",
+      "worktrees_updated",
+      "model_changed",
+      "future_kind",
+    ];
+    const updates: WatchUpdate[] = [];
+    const tool = {
+      id: "tool",
+      kind: "tool_call",
+      open: false,
+      content: {
+        title: "Edit note.txt",
+        status: "completed",
+        rawInput: { ignored: "internal input" },
+        rawOutput: "duplicate output",
+        content: [
+          { type: "content", content: { type: "text", text: "Edited note.txt" } },
+          { type: "diff", patch: { format: "git_patch", text: "-before\n+after" } },
+          { type: "content", content: { type: "image", data: "embedded bytes" } },
+          { type: "terminal", terminalId: "term" },
+        ],
+      },
+    };
+    const items = [
+      ...hiddenKinds.map((kind) => ({ id: kind, kind, content: { text: "Delta-only activity" } })),
+      { id: "thought", kind: "agent_thought", content: { text: "Read the notes first." } },
+      { id: "review", kind: "cross_agent_message", content: { sender: "Review thread", text: "No blockers found." } },
+      {
+        id: "session",
+        kind: "session_message",
+        content: { peer: "Review thread", direction: "sent", text: "Check the notes." },
+      },
+      { id: "edits", kind: "external_edits", content: { text: "A collaborator changed note.txt." } },
+      {
+        id: "landed",
+        kind: "land_result",
+        content: {
+          text: "Merged\nmain\nPublished the update.",
+          metadata: [{ text: "main", url: "https://example.test/tree/main" }],
+        },
+      },
+      { id: "shell", kind: "shell", content: { status: "exited", text: "Tests passed." } },
+    ];
+    await cli.watchThread(
+      THREAD,
+      PRODUCER,
+      (_argv, { onLine }) => {
+        for (const frame of [
+          { type: "ready", thread_id: THREAD },
+          ...items.map((item) => ({ type: "item", item: { ...item, open: false } })),
+          { type: "item", item: { ...tool, open: true } },
+          { type: "item", item: tool },
+        ]) {
+          onLine?.(JSON.stringify(frame));
+        }
+        return { firstLine: Promise.resolve(""), exited: Promise.resolve({ tag: "aborted" }) };
+      },
+      new AbortController().signal,
+      (update) => updates.push(update),
+    );
+
+    const author = { name: null, userId: null };
+    expect(updates).toEqual([
+      ...[
+        ["thought", "thinking", "Thinking", "Read the notes first."],
+        ["review", "agent_note", 'Message from "Review thread"', "No blockers found."],
+        ["session", "agent_note", 'Message to "Review thread"', "Check the notes."],
+        ["edits", "external_edits", "External edits", "A collaborator changed note.txt."],
+      ].map(([id, kind, label, text]) => ({
+        tag: "remote_message",
+        message: { tag: "transcript_item", id, author, kind, label, text },
+      })),
+      {
+        tag: "remote_message",
+        message: {
+          tag: "land_result",
+          id: "landed",
+          author,
+          text: "Merged\nmain\nPublished the update.",
+          metadata: [{ text: "main", url: "https://example.test/tree/main" }],
+        },
+      },
+      {
+        tag: "remote_message",
+        message: {
+          tag: "tool_output",
+          id: "shell",
+          author,
+          kind: "shell",
+          title: "",
+          status: "exited",
+          blocks: [{ tag: "text", text: "Tests passed." }],
+        },
+      },
+      {
+        tag: "remote_message",
+        message: {
+          tag: "tool_output",
+          id: "tool",
+          author,
+          kind: "tool_call",
+          title: "Edit note.txt",
+          status: "completed",
+          blocks: [
+            { tag: "text", text: "Edited note.txt" },
+            { tag: "diff", text: "-before\n+after" },
+            { tag: "text", text: "[Image]" },
+            { tag: "text", text: "[Terminal session]" },
+          ],
+        },
+      },
+    ]);
   });
 
   test("keeps joined checkouts and passes --join only on explicit joins", async () => {
