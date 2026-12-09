@@ -24,6 +24,8 @@ Run `/delta-setup` in a Git repository to choose the organization and whether fu
 
 The status bar shows when people are in the thread in Delta or a Delta turn is running. Pi reconnects the activity stream in the background without interrupting chat or file sync. Collaborator messages, completed agent replies, and delivered comments appear in Pi's conversation and are available to the model on the next prompt. They don't start a turn or get sent back to Delta. Pi adds each message or comment once, even after reconnecting.
 
+Delta shows when a Pi turn is running. Starting a new turn in the same thread takes over its running turn once Delta receives the start. If someone stops or takes over Pi's turn in Delta, Pi stops that run. Edits already made aren't undone.
+
 If Delta saves a checkout's edits to a recovery fork, the thread shows where the edits went. Pi brings that event into the conversation without starting a turn, so you can ask the model to preview the saved edits.
 
 Delta uploads the thread in the background. `Delta: recording` means the app accepted the destination and can record messages locally, not that the thread is already available on the server.

@@ -120,6 +120,7 @@ describe("Delta Pi status bar and failure copy", () => {
       tag: "record_messages_result",
       opId: record1.opId,
       cursor: { entryId: null, sequence: 1 },
+      needsAnotherPass: false,
       result: { ok: false, error: { code: "remote", retryable: true, reason: "offline" } },
     }).effects;
     expect(renderStatusBar(session.state, plainTheme)).toEqual(["◌ Delta · Acme · Can't reach Delta, retrying"]);
@@ -134,6 +135,7 @@ describe("Delta Pi status bar and failure copy", () => {
       tag: "record_messages_result",
       opId: record2.opId,
       cursor: { entryId: null, sequence: 1 },
+      needsAnotherPass: false,
       result: { ok: true, value: undefined },
     });
     expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Acme · Syncing (conversation)"]);
@@ -173,6 +175,7 @@ describe("Delta Pi status bar and failure copy", () => {
       tag: "record_messages_result",
       opId: record.opId,
       cursor: { entryId: null, sequence: 1 },
+      needsAnotherPass: false,
       result: { ok: false, error: { code: "incompatible_app", retryable: false, reason: "old app" } },
     });
     expect(renderStatusBar(session.state, plainTheme)).toEqual([

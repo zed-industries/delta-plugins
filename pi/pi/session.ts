@@ -12,7 +12,8 @@ import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
 import { chooseDestination } from "./sharing.ts";
-import { advanceCursor, sequenceEntries, translateEntries } from "./transcript.ts";
+import { advanceCursor, readTurnEntry, sequenceEntries, translateEntries, TURN_ENTRY } from "./transcript.ts";
+import type { TurnEntry } from "./transcript.ts";
 import { createStatusBarComponent, notify, notifyNotice, renderStatusBar } from "./ui.ts";
 import type { StatusBarComponent } from "./ui.ts";
 
@@ -65,7 +66,8 @@ export class DeltaPiSession {
   #session: Session;
   #cli: DeltaCli;
   #statePath: string;
-  #sendMessage: ExtensionAPI["sendMessage"];
+  #pi: ExtensionAPI;
+  #liveTurnId: string | null = null;
   #remoteKeys: Set<string>;
   #handles = new Map<OpId, () => void>();
   #statusBar: StatusBarComponent | null = null;
@@ -75,25 +77,15 @@ export class DeltaPiSession {
   #lastSaveSucceeded = true;
   #closed = false;
 
-  private constructor(
-    session: Session,
-    cli: DeltaCli,
-    statePath: string,
-    sendMessage: ExtensionAPI["sendMessage"],
-    remoteKeys: Set<string>,
-  ) {
+  private constructor(session: Session, cli: DeltaCli, statePath: string, pi: ExtensionAPI, remoteKeys: Set<string>) {
     this.#session = session;
     this.#cli = cli;
     this.#statePath = statePath;
-    this.#sendMessage = sendMessage;
+    this.#pi = pi;
     this.#remoteKeys = remoteKeys;
   }
 
-  static async start(
-    cli: DeltaCli,
-    sendMessage: ExtensionAPI["sendMessage"],
-    ctx: ExtensionContext,
-  ): Promise<DeltaPiSession> {
+  static async start(cli: DeltaCli, pi: ExtensionAPI, ctx: ExtensionContext): Promise<DeltaPiSession> {
     // TODO: Acquire an adapter-owned per-session lock so two Pi processes on the same session file can't write to Delta concurrently.
     // TODO: Detect Delta-managed checkouts on startup and offer to continue the session as a subthread.
     const clock = { now: () => Date.now() };
@@ -101,10 +93,16 @@ export class DeltaPiSession {
     const restored = await restoreSession(statePath, clock, ctx);
 
     const keys = remoteMessageKeys(ctx.sessionManager.getEntries());
-    const instance = new DeltaPiSession(restored?.session ?? new Session(clock), cli, statePath, sendMessage, keys);
+    const instance = new DeltaPiSession(restored?.session ?? new Session(clock), cli, statePath, pi, keys);
     instance.#updateStatusBar(ctx);
 
     if (restored !== null) {
+      // The old Pi run cannot finish a turn after this session is reopened.
+      const last = ctx.sessionManager.getEntries().findLast((entry) => readTurnEntry(entry) !== null);
+      const turn = last === undefined ? null : readTurnEntry(last);
+      if (turn?.tag === "start") {
+        instance.#writeTurn({ tag: "finish", id: turn.id, aborted: true }, ctx);
+      }
       void instance.#runEffects(restored.effects, ctx);
       if (instance.#initialMountReady !== null) {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -120,6 +118,38 @@ export class DeltaPiSession {
     }
 
     return instance;
+  }
+
+  startTurn(ctx: ExtensionContext): void {
+    if (this.#closed || this.#liveTurnId !== null || this.#session.state.tag !== "active") return;
+    const id = randomUUID();
+    if (this.#writeTurn({ tag: "start", id }, ctx)) {
+      this.#liveTurnId = id;
+      this.dispatch({ tag: "check_messages" }, ctx);
+    }
+  }
+
+  finishTurn(aborted: boolean, ctx: ExtensionContext): void {
+    this.#endTurn(aborted, ctx);
+    this.dispatch({ tag: "check_messages" }, ctx);
+  }
+
+  #endTurn(aborted: boolean, ctx: ExtensionContext): void {
+    const id = this.#liveTurnId;
+    if (id !== null) {
+      this.#liveTurnId = null;
+      this.#writeTurn({ tag: "finish", id, aborted }, ctx);
+    }
+  }
+
+  #writeTurn(entry: TurnEntry, ctx: ExtensionContext): boolean {
+    try {
+      this.#pi.appendEntry(TURN_ENTRY, entry);
+      return true;
+    } catch (error: unknown) {
+      notify(`Couldn't save Delta's turn marker: ${errorMessage(error)}`, "warning", ctx);
+      return false;
+    }
   }
 
   planShare(explicitDestination: boolean): ReturnType<Session["planShare"]> {
@@ -283,12 +313,36 @@ export class DeltaPiSession {
           const controller = new AbortController();
           this.#handles.set(effect.opId, () => controller.abort());
 
-          void this.#recordMessages(effect, ctx, controller.signal).then(({ cursor, result }) => {
+          void this.#recordMessages(effect, ctx, controller.signal).then((outcome) => {
             this.#handles.delete(effect.opId);
-            this.dispatch({ tag: "record_messages_result", opId: effect.opId, cursor, result }, ctx);
+            this.dispatch({ tag: "record_messages_result", opId: effect.opId, ...outcome }, ctx);
           });
           break;
         }
+
+        case "end_turn_recording":
+          this.#endTurn(true, ctx);
+          break;
+
+        case "finish_recorded_turn": {
+          const controller = new AbortController();
+          this.#handles.set(effect.opId, () => controller.abort());
+          // Resume replays this prefix from the saved cursor; Delta deduplicates it.
+          void this.#recordMessages(effect, ctx, controller.signal).then(({ result }) => {
+            this.#handles.delete(effect.opId);
+            if (!result.ok && !this.#closed && this.#session.state.tag === "paused") {
+              notify(`Delta may still show Pi running: ${result.error.reason}`, "warning", ctx);
+            }
+          });
+          break;
+        }
+
+        case "abort_turn":
+          if (this.#liveTurnId === effect.id && !ctx.signal?.aborted) {
+            ctx.abort();
+            notify("Turn was stopped by another collaborator", "info", ctx);
+          }
+          break;
 
         case "connect_checkout":
           void this.#connectCheckout(effect, ctx);
@@ -329,7 +383,7 @@ export class DeltaPiSession {
           // Pi can queue the message until a safe turn boundary. Keep its key
           // in memory now and recover it from the message itself on restart.
           try {
-            this.#sendMessage(entry, { triggerTurn: false });
+            this.#pi.sendMessage(entry, { triggerTurn: false });
             this.#remoteKeys.add(key);
           } catch (error: unknown) {
             notify(`Couldn't deliver a message from Delta (${errorMessage(error)}).`, "warning", ctx);
@@ -461,7 +515,7 @@ export class DeltaPiSession {
 
   // TODO: Handle Pi /tree branch switches cleanly and record subagent sessions.
   async #recordMessages(
-    effect: Extract<Effect, { tag: "record_messages" }>,
+    effect: Extract<Effect, { tag: "record_messages" | "finish_recorded_turn" }>,
     ctx: ExtensionContext,
     signal: AbortSignal,
   ): Promise<Omit<Extract<SessionEvent, { tag: "record_messages_result" }>, "tag" | "opId">> {
@@ -476,6 +530,7 @@ export class DeltaPiSession {
       if (entryId !== null && index === -1) {
         return {
           cursor,
+          needsAnotherPass: false,
           result: {
             ok: false,
             error: { code: "history_missing", retryable: false, reason: "saved message is missing from Pi history" },
@@ -483,14 +538,27 @@ export class DeltaPiSession {
         };
       }
 
-      const translated = translateEntries(entries, index + 1, ctx.cwd);
+      let end = entries.length;
+      if (effect.tag === "finish_recorded_turn") {
+        // Include only entries saved before pause, never later local prompts.
+        const finish = entries.findIndex((entry, i) => {
+          if (i <= index) return false;
+          const turn = readTurnEntry(entry);
+          return turn?.tag === "finish" && turn.id === cursor.turn?.id;
+        });
+        if (finish < 0) return { cursor, needsAnotherPass: false, result: { ok: true, value: undefined } };
+        end = finish + 1;
+      }
+      const translated = translateEntries(entries.slice(0, end), index + 1, ctx.cwd);
       if (translated.length === 0) {
-        return { cursor, result: { ok: true, value: undefined } };
+        return { cursor, needsAnotherPass: false, result: { ok: true, value: undefined } };
       }
 
-      if (!ctx.sessionManager.getSessionFile()) {
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      if (!sessionFile) {
         return {
           cursor,
+          needsAnotherPass: false,
           result: {
             ok: false,
             error: { code: "session_not_saved", retryable: false, reason: "Pi session history is not saved" },
@@ -498,17 +566,55 @@ export class DeltaPiSession {
         };
       }
 
-      const records = sequenceEntries(translated, cursor.sequence);
+      if (cursor.turn?.sequence === cursor.sequence) {
+        // A crash or retry must not change the meaning of this sequence.
+        await this.#saving;
+        if (!this.#lastSaveSucceeded) {
+          return {
+            cursor,
+            needsAnotherPass: false,
+            result: {
+              ok: false,
+              error: { code: "session_not_saved", retryable: true, reason: "Pi couldn't save the Delta turn claim" },
+            },
+          };
+        }
+      }
+      // Pi buffers entries until the first message has been saved on disk.
+      if (index < 0) {
+        try {
+          await access(sessionFile);
+        } catch {
+          return { cursor, needsAnotherPass: false, result: { ok: true, value: undefined } };
+        }
+      }
+      if (signal.aborted) return { cursor, needsAnotherPass: false, result: { ok: true, value: undefined } };
+
+      const { records, claim, needsAnotherPass } = sequenceEntries(
+        translated,
+        cursor,
+        effect.tag === "record_messages" ? this.#liveTurnId : null,
+      );
+      if (claim !== undefined) return { cursor: claim, needsAnotherPass, result: { ok: true, value: undefined } };
       const outcome = await this.#cli.appendRecords(effect.threadId, effect.producerId, records, signal);
       cursor = advanceCursor(cursor, records, outcome.acknowledged);
 
       if (outcome.error !== null) {
-        return { cursor, result: { ok: false, error: outcome.error } };
+        return {
+          cursor,
+          needsAnotherPass: false,
+          fencedTurns: outcome.fencedTurns,
+          result: { ok: false, error: outcome.error },
+        };
       }
 
-      return { cursor, result: { ok: true, value: undefined } };
+      return { cursor, needsAnotherPass, fencedTurns: outcome.fencedTurns, result: { ok: true, value: undefined } };
     } catch (error: unknown) {
-      return { cursor, result: { ok: false, error: { code: null, retryable: true, reason: errorMessage(error) } } };
+      return {
+        cursor,
+        needsAnotherPass: false,
+        result: { ok: false, error: { code: null, retryable: true, reason: errorMessage(error) } },
+      };
     }
   }
 }

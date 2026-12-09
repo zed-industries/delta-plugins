@@ -426,6 +426,80 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     }
   });
 
+  it("takes over an active Delta turn, shows Pi running, and stops Pi when Delta stops the thread", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-live-turn-"));
+    tempDirs.push(dir);
+    const pi = await startPi({ dir, env: delta.env });
+    try {
+      const { sessionId } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
+      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+
+      const prior = "other-producer";
+      execFileSync(
+        delta.env.DELTA_CLI!,
+        ["--json", "thread", "append", threadId, "--source", "pi", "--external-id", prior, "--acknowledge", "local"],
+        {
+          env: { ...process.env, ...delta.env },
+          input: `${JSON.stringify({
+            schemaVersion: 1,
+            sequence: 1,
+            turnSequence: 1,
+            update: { sessionUpdate: "state_update", state: "running" },
+          })}\n`,
+        },
+      );
+      expect(threadStatus(delta, threadId, prior).producer?.turn?.status).toBe("running");
+
+      const pending = pi.client.promptAndWait("wait for Delta to stop this turn", undefined, 15_000);
+      try {
+        await waitUntil(
+          () => threadStatus(delta, threadId, sessionId).producer?.turn?.status === "running",
+          "Pi's turn to be running before any reply",
+        );
+        expect(threadStatus(delta, threadId, prior).producer?.turn?.status).toBe("superseded");
+        expect(delta.runJson(["thread", "stop", threadId])).toMatchObject({ stopped: true });
+        await waitUntil(
+          () => pi.notices().includes("Delta · Turn was stopped by another collaborator"),
+          "Pi to observe and act on the stop",
+        );
+        await pending;
+      } finally {
+        await pi.client.abort();
+        await pending.catch(() => {});
+      }
+
+      expect(transcript(delta, threadId)).not.toContain("This reply should not be recorded.");
+      await pi.client.promptAndWait("next turn after stop");
+      await waitUntil(
+        () =>
+          transcript(delta, threadId).includes("Echo: next turn after stop") &&
+          threadStatus(delta, threadId, sessionId).producer?.turn?.status === "finished",
+        "the next turn to record and finish",
+      );
+
+      const pausedRun = pi.client.promptAndWait("wait for Delta to stop this turn");
+      try {
+        await waitUntil(
+          () => threadStatus(delta, threadId, sessionId).producer?.turn?.status === "running",
+          "the turn to be running before pause",
+        );
+        await pi.client.prompt("/delta-pause");
+        await waitUntil(
+          () => threadStatus(delta, threadId, sessionId).producer?.turn?.status === "finished",
+          "pause to clear Pi's running indicator without stopping the local run",
+        );
+        expect((await pi.client.getState()).isStreaming).toBe(true);
+      } finally {
+        await pi.client.abort();
+        await pausedRun;
+      }
+    } finally {
+      await pi.stop();
+    }
+  });
+
   it("reconnects the watch and catches up on collaborator and agent messages without echoing them", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-watch-"));
     tempDirs.push(dir);
@@ -1360,7 +1434,7 @@ async function expectPublication(
 function threadStatus(delta: DeltaHandle, threadId: string, sessionId: string) {
   return delta.runJson(["thread", "status", threadId, "--source", "pi", "--external-id", sessionId]) as {
     thread_id: string;
-    producer: { source: string; external_id: string; next_sequence: number } | null;
+    producer: { source: string; external_id: string; next_sequence: number; turn: { status: string } | null } | null;
     worktrees: { items?: { reference: string }[] };
     upload: { organization_id: string; state: string } | null;
     visibility: string | null;

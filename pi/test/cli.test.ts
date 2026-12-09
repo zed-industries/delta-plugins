@@ -148,7 +148,7 @@ describe("DeltaCli.watchThread", () => {
           target: { kind: "transcript", quote: "Hello" },
         };
         const frames = [
-          { type: "ready", thread_id: THREAD },
+          { type: "ready", thread_id: THREAD, producer: { turn: { status: "superseded", sequence: 7 } } },
           { type: "url", url: null },
           { type: "upload", upload: { state: "failed", error: { code: "failed", message: "Upload was refused" } } },
           { type: "upload", upload: { state: "future-state" } },
@@ -165,6 +165,8 @@ describe("DeltaCli.watchThread", () => {
           { type: "turn", state: "running", user: { name: "Ada" } },
           { type: "turn", state: "running" },
           { type: "turn", state: "idle" },
+          { type: "producer.turn", status: "running", sequence: 10 },
+          { type: "producer.turn", status: "superseded", sequence: 10 },
           { error: { code: "not_visible", message: "Access changed", retryable: false } },
         ];
         for (const frame of frames) {
@@ -177,6 +179,7 @@ describe("DeltaCli.watchThread", () => {
       (update) => updates.push(update),
     );
     expect(updates).toEqual([
+      { tag: "turn_superseded", sequence: 7 },
       { tag: "url", url: null },
       {
         tag: "upload",
@@ -213,6 +216,7 @@ describe("DeltaCli.watchThread", () => {
       { tag: "turn", turn: { user: "Ada" } },
       { tag: "turn", turn: { user: null } },
       { tag: "turn", turn: null },
+      { tag: "turn_superseded", sequence: 10 },
     ]);
     expect(error).toEqual({ code: "not_visible", reason: "Access changed", retryable: false });
   });
@@ -295,6 +299,36 @@ describe("DeltaCli.watchThread", () => {
 });
 
 describe("DeltaCli.appendRecords", () => {
+  test("acknowledges fenced records only for the matching turn sequence", async () => {
+    const records = [{ ...textRecord(2, "late output"), turnSequence: 1 }];
+    const append = (turnSequence: number) => {
+      const cli = new DeltaCli({
+        source: "pi",
+        producerName: "Pi",
+        runProcess: async (_argv, { stdin }) => {
+          expect(stdin).toContain('"turnSequence":1');
+          return {
+            tag: "exited",
+            exitCode: 0,
+            stdout: JSON.stringify({
+              operation: "appended",
+              thread_id: THREAD,
+              sequence: 2,
+              next_sequence: 3,
+              disposition: "fenced",
+              turn_sequence: turnSequence,
+            }),
+            stderr: "",
+          };
+        },
+      });
+      return cli.appendRecords(THREAD, PRODUCER, records, new AbortController().signal);
+    };
+
+    expect(await append(1)).toEqual({ acknowledged: 1, fencedTurns: [1], error: null });
+    expect(await append(5)).toMatchObject({ acknowledged: 0, error: { retryable: true } });
+  });
+
   test("batches multiple records into one CLI call and forwards --producer-name", async () => {
     const calls: { argv: string[]; stdin: string | undefined }[] = [];
     const cli = new DeltaCli({

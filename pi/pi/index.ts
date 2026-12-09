@@ -43,7 +43,7 @@ export default function delta(pi: ExtensionAPI): void {
   pi.on("session_start", async (event, ctx) => {
     pendingAutomaticShare = null;
     await active?.close(ctx);
-    const session = await DeltaPiSession.start(cli, pi.sendMessage.bind(pi), ctx);
+    const session = await DeltaPiSession.start(cli, pi, ctx);
     active = session;
 
     const { reason } = event;
@@ -94,7 +94,7 @@ export default function delta(pi: ExtensionAPI): void {
     active = null;
   });
 
-  // TODO: Wire live turn start/end and abort hooks for streaming status, turn fencing, and _meta.delta live-turn telemetry.
+  // TODO: Include _meta.delta live-turn telemetry.
   // TODO: Call delta thread capture start/stop around editing tools (bash/edit/write) once worktree mounts exist, and generate post-turn search summaries.
   // Read saved history; message_end runs before Pi saves the final message.
   const recordSavedMessages = (_event: unknown, ctx: ExtensionContext): void => {
@@ -104,7 +104,8 @@ export default function delta(pi: ExtensionAPI): void {
   pi.on("context", recordSavedMessages);
   pi.on("tool_execution_start", recordSavedMessages);
   pi.on("turn_end", recordSavedMessages);
-  pi.on("agent_settled", recordSavedMessages);
+  pi.on("agent_start", (_event, ctx) => active?.startTurn(ctx));
+  pi.on("agent_settled", (event, ctx) => active?.finishTurn(event.aborted, ctx));
   pi.on("session_info_changed", recordSavedMessages);
 
   // TODO: Add /delta-unshare, /delta-invite, /delta-org, and /delta-update.

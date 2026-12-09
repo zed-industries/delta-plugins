@@ -107,6 +107,7 @@ export type WatchUpdate =
   | { tag: "live" }
   | { tag: "presence"; count: number }
   | { tag: "turn"; turn: { user: string | null } | null }
+  | { tag: "turn_superseded"; sequence: number }
   | { tag: "url"; url: string | null }
   | { tag: "upload"; upload: UploadState }
   | { tag: "publication"; publication: WatchedPublication | null }
@@ -142,14 +143,18 @@ type CheckoutState =
 
 type SavedCheckout = { reference: WorktreeRef | null } | { reference: WorktreeRef; detach: true };
 
-// TODO: Track live turn_start/turn_end signals and abort the local turn when Delta returns a fenced receipt.
 type RecordingState =
   | { tag: "idle" }
   | { tag: "recording"; opId: OpId; attempt: number; dirty: boolean; lastError: Failure | null }
   | { tag: "backoff"; opId: OpId; attempt: number; error: Failure }
   | { tag: "blocked"; error: Failure };
 
-export type RecordingCursor = { readonly entryId: string | null; readonly sequence: number };
+export type RecordingCursor = {
+  readonly entryId: string | null;
+  readonly sequence: number;
+  // Saved before sending running; kept until the matching idle record is acknowledged.
+  readonly turn?: { readonly id: string; readonly sequence: number };
+};
 
 type SharedRecordingSession = Omit<
   Extract<SavedSessionState, { tag: "active"; mode: "shared" }>,
@@ -182,7 +187,14 @@ export type SessionEvent =
   | { tag: "create_thread_result"; opId: OpId; result: Result<ThreadId, CommandError> }
   | { tag: "retry_create_thread"; opId: OpId }
   | { tag: "check_messages" }
-  | { tag: "record_messages_result"; opId: OpId; cursor: RecordingCursor; result: Result<void, CommandError> }
+  | {
+      tag: "record_messages_result";
+      opId: OpId;
+      cursor: RecordingCursor;
+      result: Result<void, CommandError>;
+      needsAnotherPass: boolean;
+      fencedTurns?: readonly number[];
+    }
   | { tag: "retry_record_messages"; opId: OpId }
   | { tag: "thread_watch_update"; opId: OpId; update: WatchUpdate }
   | { tag: "thread_watch_ended"; opId: OpId; error: CommandError }
@@ -204,6 +216,9 @@ export type Effect =
   | { tag: "choose_destination"; opId: OpId; args: string; findCheckout: boolean }
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; publication: Publication; binding: ThreadBinding }
   | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
+  | { tag: "end_turn_recording" }
+  | { tag: "finish_recorded_turn"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
+  | { tag: "abort_turn"; id: string }
   | { tag: "watch_thread"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
   | { tag: "deliver_remote_message"; message: RemoteMessage }
   | {
@@ -569,12 +584,16 @@ export class Session {
         const recording = this.#state.thread.recording;
         if (recording.tag !== "recording" || recording.opId !== event.opId) break;
 
+        const { turn } = this.#state.cursor;
+        if (turn !== undefined && event.fencedTurns?.includes(turn.sequence)) {
+          effects.push({ tag: "abort_turn", id: turn.id });
+        }
         this.#state.cursor = event.cursor;
 
         if (event.result.ok) {
           this.#state.thread.recording = { tag: "idle" };
 
-          if (recording.dirty) {
+          if (recording.dirty || event.needsAnotherPass) {
             this.#startRecordingPass(1, null, effects);
           }
         } else if (event.result.error.retryable) {
@@ -643,6 +662,14 @@ export class Session {
               watch.turn = update.turn;
             }
             break;
+
+          case "turn_superseded": {
+            const { turn } = this.#state.cursor;
+            if (turn?.sequence === update.sequence) {
+              effects.push({ tag: "abort_turn", id: turn.id });
+            }
+            break;
+          }
 
           case "url":
             if (thread.url !== update.url) {
@@ -1011,14 +1038,26 @@ export class Session {
           break;
         }
 
+        effects.push({ tag: "end_turn_recording" });
+
         if (this.#state.thread.tag === "creating" || this.#state.thread.tag === "backoff") {
           effects.push({ tag: "cancel", opId: this.#state.thread.opId });
         }
 
         if (this.#state.thread.tag === "ready") {
           const { recording, watch, mounts } = this.#state.thread;
+          const { cursor, producerId } = this.#state;
           if (recording.tag === "recording" || recording.tag === "backoff") {
             effects.push({ tag: "cancel", opId: recording.opId });
+          }
+          if (cursor.turn !== undefined && cursor.turn.sequence < cursor.sequence) {
+            effects.push({
+              tag: "finish_recorded_turn",
+              opId: this.#allocOp(),
+              threadId: this.#state.thread.threadId,
+              producerId,
+              cursor,
+            });
           }
           cancelWatch(watch, effects);
           if (mounts.tag === "checkouts") {
@@ -1643,10 +1682,13 @@ function parseBinding(binding: unknown): Result<ThreadBinding, string> {
 
 function parseCursor(value: unknown): Result<RecordingCursor, string> {
   if (!isRecord(value) || !isPositiveSafeInt(value.sequence)) return err("invalid cursor.sequence");
-  if (value.sequence === 1 && value.entryId === null) return ok({ entryId: null, sequence: 1 });
-  if (value.sequence <= 1 || !isNonEmptyString(value.entryId)) return err("invalid cursor.entryId");
+  const { entryId, sequence, turn } = value;
+  if (sequence === 1 ? entryId !== null : !isNonEmptyString(entryId)) return err("invalid cursor.entryId");
+  if (turn === undefined) return ok({ entryId: entryId as string | null, sequence });
+  if (!isRecord(turn) || !isNonEmptyString(turn.id) || !isPositiveSafeInt(turn.sequence) || turn.sequence > sequence)
+    return err("invalid cursor.turn");
 
-  return ok({ entryId: value.entryId, sequence: value.sequence });
+  return ok({ entryId: entryId as string | null, sequence, turn: { id: turn.id, sequence: turn.sequence } });
 }
 
 function ok<T>(value: T): Result<T, never> {

@@ -4,7 +4,8 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { RecordingCursor } from "../core/session.ts";
-import { advanceCursor, sequenceEntries, translateEntries } from "../pi/transcript.ts";
+import { advanceCursor, sequenceEntries, translateEntries, TURN_ENTRY } from "../pi/transcript.ts";
+import type { TurnEntry } from "../pi/transcript.ts";
 
 type BashExecutionMessage = Extract<Extract<SessionEntry, { type: "message" }>["message"], { role: "bashExecution" }>;
 
@@ -308,6 +309,51 @@ describe("translateEntries", () => {
 });
 
 describe("sequenceEntries and advanceCursor", () => {
+  test("replays a saved claim with the same scope after losing a receipt, without claiming historical runs", () => {
+    const marker = (id: string, data: TurnEntry): SessionEntry => ({
+      ...baseEntry(id),
+      type: "custom",
+      customType: TURN_ENTRY,
+      data,
+    });
+    const entries = [
+      marker("old-start", { tag: "start", id: "old" }),
+      userEntry("old-prompt", "historical prompt"),
+      marker("old-finish", { tag: "finish", id: "old", aborted: false }),
+      marker("live-start", { tag: "start", id: "live" }),
+      userEntry("live-prompt", "live prompt"),
+      marker("live-finish", { tag: "finish", id: "live", aborted: true }),
+      userEntry("next-prompt", "unscoped again"),
+    ];
+    const plan = (cursor: RecordingCursor, live: string | null) =>
+      sequenceEntries(
+        translateEntries(entries, entries.findIndex(({ id }) => id === cursor.entryId) + 1, CWD),
+        cursor,
+        live,
+      );
+    const initial: RecordingCursor = { entryId: null, sequence: 1 };
+    const first = plan(initial, "live");
+    expect(first.needsAnotherPass).toBe(true);
+    expect(first.records.map(({ sequence, turnSequence }) => [sequence, turnSequence])).toEqual([[1, undefined]]);
+    const pastHistory = advanceCursor(initial, first.records, 1);
+    const { claim, needsAnotherPass } = plan(pastHistory, "live");
+    if (claim === undefined) throw new Error("expected a live turn claim");
+    expect(needsAnotherPass).toBe(true);
+
+    const { records: original, needsAnotherPass: afterClaim } = plan(claim, "live");
+    expect(afterClaim).toBe(false);
+    expect(original.map(({ sequence, turnSequence }) => [sequence, turnSequence])).toEqual([
+      [2, 2],
+      [3, 2],
+      [4, 2],
+      [5, undefined],
+    ]);
+    expect(plan(structuredClone(claim), null).records).toEqual(original);
+    for (let count = 0; count <= original.length; count++) {
+      expect(plan(advanceCursor(claim, original, count), null).records).toEqual(original.slice(count));
+    }
+  });
+
   test("converges to the exact deterministic record stream across arbitrary partial batch failures", () => {
     const entryArb = fc.record({
       kind: fc.constantFrom("empty", "user", "assistant"),
@@ -351,7 +397,7 @@ describe("sequenceEntries and advanceCursor", () => {
 
           function append(persistedLimit: number, receiptLimit: number): void {
             const startIndex = entries.findIndex((entry) => entry.id === cursor.entryId) + 1;
-            const records = sequenceEntries(translateEntries(entries, startIndex, CWD), cursor.sequence);
+            const { records } = sequenceEntries(translateEntries(entries, startIndex, CWD), cursor);
             const persisted = records.slice(0, persistedLimit);
 
             for (const { sequence, update } of persisted) {

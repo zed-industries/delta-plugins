@@ -14,9 +14,13 @@ import type {
 import type { RecordingCursor } from "../core/session.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 
+export const TURN_ENTRY = "delta-turn";
+export type TurnEntry = { id: string } & ({ tag: "start" } | { tag: "finish"; aborted: boolean });
+
 export type EntryRecords = {
   readonly entryId: string;
   readonly updates: RecordingUpdate[];
+  readonly turn?: TurnEntry;
 };
 
 export type SequencedRecord = AppendRecord & {
@@ -28,6 +32,11 @@ export function translateEntries(entries: readonly SessionEntry[], startIndex: n
   const result: EntryRecords[] = [];
   for (let i = Math.max(0, startIndex); i < entries.length; i++) {
     const entry = entries[i]!;
+    const turn = readTurnEntry(entry);
+    if (turn !== null) {
+      result.push({ entryId: entry.id, updates: [], turn });
+      continue;
+    }
     const updates = translateEntry(entry, cwd);
     if (updates.length > 0) {
       result.push({ entryId: entry.id, updates });
@@ -37,23 +46,60 @@ export function translateEntries(entries: readonly SessionEntry[], startIndex: n
   return result;
 }
 
-export function sequenceEntries(entries: readonly EntryRecords[], startSequence: number): SequencedRecord[] {
+export function sequenceEntries(
+  entries: readonly EntryRecords[],
+  cursor: RecordingCursor,
+  liveTurnId: string | null = null,
+): { records: SequencedRecord[]; claim?: RecordingCursor; needsAnotherPass: boolean } {
   const records: SequencedRecord[] = [];
-  let sequence = startSequence;
+  let sequence = cursor.sequence;
+  let scope = cursor.turn;
 
   for (const entry of entries) {
-    const lastIndex = entry.updates.length - 1;
+    const turn = entry.turn;
+    if (turn?.tag === "start" && scope?.id !== turn.id && liveTurnId === turn.id) {
+      // Only a live run claims the thread. Commit the choice separately so a
+      // retry can never reuse the start's sequence for a different record.
+      if (records.length > 0) return { records, needsAnotherPass: true };
+      return { records, claim: { ...cursor, turn: { id: turn.id, sequence } }, needsAnotherPass: true };
+    }
+    if (turn !== undefined && scope?.id !== turn.id) continue;
+
+    const updates: readonly RecordingUpdate[] =
+      turn?.tag === "start"
+        ? [{ sessionUpdate: "state_update", state: "running" }]
+        : turn?.tag === "finish"
+          ? [{ sessionUpdate: "state_update", state: "idle", stopReason: turn.aborted ? "cancelled" : "end_turn" }]
+          : entry.updates;
+    const lastIndex = updates.length - 1;
     for (let i = 0; i <= lastIndex; i++) {
+      const update = updates[i]!;
       records.push({
         sequence,
-        update: entry.updates[i]!,
+        ...(scope !== undefined && update.sessionUpdate !== "session_info_update"
+          ? { turnSequence: scope.sequence }
+          : {}),
+        update,
         completesEntryId: i === lastIndex ? entry.entryId : null,
       });
       sequence += 1;
     }
+    if (turn?.tag === "finish") {
+      scope = undefined;
+    }
   }
 
-  return records;
+  return { records, needsAnotherPass: false };
+}
+
+export function readTurnEntry(entry: SessionEntry): TurnEntry | null {
+  if (entry.type !== "custom" || entry.customType !== TURN_ENTRY) return null;
+  const data: unknown = entry.data;
+  if (!isRecord(data) || !isNonEmptyString(data.id)) return null;
+  if (data.tag === "start") return { tag: "start", id: data.id };
+  if (data.tag === "finish" && typeof data.aborted === "boolean")
+    return { tag: "finish", id: data.id, aborted: data.aborted };
+  return null;
 }
 
 export function advanceCursor(
@@ -67,7 +113,12 @@ export function advanceCursor(
   for (let i = 0; i < limit; i++) {
     const record = records[i]!;
     if (record.completesEntryId !== null) {
-      next = { entryId: record.completesEntryId, sequence: record.sequence + 1 };
+      const finished = record.update.sessionUpdate === "state_update" && record.update.state === "idle";
+      next = {
+        entryId: record.completesEntryId,
+        sequence: record.sequence + 1,
+        ...(!finished && next.turn !== undefined ? { turn: next.turn } : {}),
+      };
     }
   }
 

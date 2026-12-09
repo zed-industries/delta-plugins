@@ -31,7 +31,7 @@ export default function fauxModel(pi: ExtensionAPI): void {
   });
 }
 
-const respond: FauxResponseFactory = (context) => {
+const respond: FauxResponseFactory = async (context, options) => {
   const last = context.messages.at(-1);
   if (last?.role === "toolResult") {
     if (last.toolName === "bash") {
@@ -48,6 +48,18 @@ const respond: FauxResponseFactory = (context) => {
   }
 
   const text = extractText(last && "content" in last ? last.content : undefined).trim();
+  if (text === "wait for Delta to stop this turn") {
+    const signal = options?.signal;
+    await new Promise<void>((resolve) => {
+      if (!signal || signal.aborted) {
+        resolve();
+      } else {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      }
+    });
+    return fauxAssistantMessage("This reply should not be recorded.");
+  }
+
   if (text === "read Delta context") {
     const remote = context.messages
       .filter((message) => message.role === "user")

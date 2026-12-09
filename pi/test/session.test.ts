@@ -96,6 +96,54 @@ function statePublication(state: SessionState) {
 }
 
 describe("Session lifecycle", () => {
+  test.each([3, 4])("pause ends local turn recording before flushing an acknowledged start (cursor %i)", (sequence) => {
+    const cursor = { entryId: "entry", sequence, turn: { id: "local-run", sequence: 3 } };
+    const restored = Session.restore(
+      { tag: "active", mode: "joined", producerId: "pi", threadId: "t", url: null, owner: "owner", cursor },
+      { now: () => 0 },
+    );
+    if (!restored.ok) throw new Error(restored.error);
+
+    const { session } = restored.value;
+    const { effects } = session.step({ tag: "pause" });
+    const [end, finish, ...remaining] = effects.filter((effect) => effect.tag !== "cancel");
+    expect(end).toEqual({ tag: "end_turn_recording" });
+    if (sequence === 4) {
+      expect(finish).toMatchObject({ tag: "finish_recorded_turn", threadId: "t", producerId: "pi", cursor });
+    } else {
+      expect(finish).toBeUndefined();
+    }
+    expect(remaining).toEqual([]);
+  });
+
+  test("a superseded turn or fenced append targets only the matching Pi run", () => {
+    const cursor = { entryId: "start", sequence: 4, turn: { id: "local-run", sequence: 3 } };
+    const restored = Session.restore(
+      { tag: "active", mode: "joined", producerId: "pi", threadId: "t", url: null, owner: "owner", cursor },
+      { now: () => 0 },
+    );
+    if (!restored.ok) throw new Error(restored.error);
+    const { session, effects } = restored.value;
+    const watch = effects.find((effect) => effect.tag === "watch_thread");
+    const recording = effects.find((effect) => effect.tag === "record_messages");
+    if (!watch || !recording) throw new Error("expected a watch and a recording pass");
+    const superseded = (sequence: number) =>
+      session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "turn_superseded", sequence } });
+    expect(superseded(2).effects).toEqual([]);
+    expect(superseded(3).effects).toEqual([{ tag: "abort_turn", id: "local-run" }]);
+    expect(
+      session.step({
+        tag: "record_messages_result",
+        opId: recording.opId,
+        cursor: { entryId: "finish", sequence: 6 },
+        needsAnotherPass: false,
+        fencedTurns: [3],
+        result: { ok: true, value: undefined },
+      }).effects,
+    ).toEqual([{ tag: "abort_turn", id: "local-run" }]);
+    expect(superseded(3).effects).toEqual([]);
+  });
+
   test("pausing share preparation preserves the saved state and ignores the cancelled result", () => {
     const saved = {
       tag: "paused",
@@ -376,7 +424,12 @@ describe("Session lifecycle", () => {
                 break;
 
               case "deliver_remote_message":
+              case "end_turn_recording":
                 break;
+
+              case "finish_recorded_turn":
+              case "abort_turn":
+                throw new Error("the recorder did not claim a turn");
 
               case "connect_checkout": {
                 const state = runtime.session.state;
@@ -621,6 +674,7 @@ describe("Session lifecycle", () => {
             tag: "record_messages_result",
             opId: effect.opId,
             cursor: { entryId: history[acknowledged - 1] ?? null, sequence: acknowledged + 1 },
+            needsAnotherPass: false,
             result: failed
               ? { ok: false, error: { code: "app_unavailable", retryable: true, reason: "lost acknowledgment" } }
               : { ok: true, value: undefined },
@@ -1050,10 +1104,15 @@ describe("Session lifecycle", () => {
               case "record_messages":
               case "watch_thread":
               case "deliver_remote_message":
+              case "end_turn_recording":
                 break;
 
               case "release_thread_checkouts":
                 throw new Error("joined session should only release checkouts on clean close");
+
+              case "finish_recorded_turn":
+              case "abort_turn":
+                throw new Error("the recorder did not claim a turn");
             }
           }
         };

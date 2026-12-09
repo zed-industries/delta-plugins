@@ -239,7 +239,10 @@ export class DeltaCli {
         if (isRecord(frame?.error)) {
           error = parseErrorEnvelope(frame.error);
           stop.abort();
-        } else if (!ready) {
+          return;
+        }
+
+        if (!ready) {
           ready = frame?.type === "ready" && frame.thread_id === thread;
           if (!ready) {
             error = {
@@ -248,12 +251,15 @@ export class DeltaCli {
               reason: "Delta didn't open the requested activity stream.",
             };
             stop.abort();
+            return;
           }
-        } else if (frame !== null) {
-          const update = parseWatchUpdate(frame);
-          if (update !== null) {
-            onUpdate(update);
-          }
+        } else if (frame?.type === "ready") {
+          return;
+        }
+
+        const update = frame === null ? null : parseWatchUpdate(frame);
+        if (update !== null) {
+          onUpdate(update);
         }
       },
     });
@@ -269,7 +275,7 @@ export class DeltaCli {
     };
   }
 
-  // TODO: Support turn signals (state_update with turnSequence and _meta.delta telemetry), turn/thread search summary envelopes, and compactions in delta thread append.
+  // TODO: Support turn/thread search summary envelopes and compactions in delta thread append.
   async appendRecords(
     thread: ThreadId,
     producer: ProducerId,
@@ -293,22 +299,31 @@ export class DeltaCli {
     ];
 
     let acknowledged = 0;
+    const fencedTurns = new Set<number>();
+    const resultFor = (error: CommandError | null): AppendBatchResult => ({
+      acknowledged,
+      ...(fencedTurns.size > 0 ? { fencedTurns: [...fencedTurns] } : {}),
+      error,
+    });
 
     for (const batch of batchRecords(records)) {
       if (signal.aborted) {
-        return { acknowledged, error: processError({ tag: "aborted" }) };
+        return resultFor(processError({ tag: "aborted" }));
       }
 
       const output = await this.#run(argv, signal, batch.stdin);
       const result = parseAppendOutput(output, thread, batch.records);
       acknowledged += result.acknowledged;
+      for (const turn of result.fencedTurns ?? []) {
+        fencedTurns.add(turn);
+      }
 
       if (result.error !== null) {
-        return { acknowledged, error: result.error };
+        return resultFor(result.error);
       }
     }
 
-    return { acknowledged, error: null };
+    return resultFor(null);
   }
 
   #run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
@@ -393,15 +408,19 @@ export type RecordingUpdate =
       content?: ToolCallContent[];
       locations?: ToolLocation[];
     }
-  | { sessionUpdate: "session_info_update"; title: string };
+  | { sessionUpdate: "session_info_update"; title: string }
+  | { sessionUpdate: "state_update"; state: "running" }
+  | { sessionUpdate: "state_update"; state: "idle"; stopReason: "end_turn" | "cancelled" };
 
 export type AppendRecord = {
   readonly sequence: number;
+  readonly turnSequence?: number;
   readonly update: RecordingUpdate;
 };
 
 type AppendBatchResult = {
   readonly acknowledged: number;
+  readonly fencedTurns?: readonly number[];
   readonly error: CommandError | null;
 };
 
@@ -448,14 +467,15 @@ function* batchRecords(records: readonly AppendRecord[]): Generator<{ records: A
 }
 
 function serializeRecord(record: AppendRecord): string {
-  const line = formatRecordLine(record.sequence, record.update);
+  const { sequence, turnSequence, update } = record;
+  const line = formatRecordLine(sequence, update, turnSequence);
   if (utf8ByteLength(line) <= MAX_RECORD_BYTES) return line;
 
-  return formatRecordLine(record.sequence, shrinkUpdate(record.sequence, record.update));
+  return formatRecordLine(sequence, shrinkUpdate(sequence, update), turnSequence);
 }
 
-function formatRecordLine(sequence: number, update: RecordingUpdate): string {
-  return `${JSON.stringify({ schemaVersion: 1, sequence, update })}\n`;
+function formatRecordLine(sequence: number, update: RecordingUpdate, turnSequence?: number): string {
+  return `${JSON.stringify({ schemaVersion: 1, sequence, turnSequence, update })}\n`;
 }
 
 function fitsRecord(sequence: number, update: RecordingUpdate): boolean {
@@ -468,6 +488,9 @@ function withoutImage(block: ContentBlock): Extract<ContentBlock, { type: "text"
 
 function shrinkUpdate(sequence: number, update: RecordingUpdate): RecordingUpdate {
   switch (update.sessionUpdate) {
+    case "state_update":
+      return update;
+
     case "session_info_update":
       return fitText(sequence, update.title, (title) => ({ sessionUpdate: "session_info_update", title }));
 
@@ -554,31 +577,45 @@ function parseAppendOutput(
   if (output.tag !== "exited") return { acknowledged: 0, error: processError(output) };
 
   let acknowledged = 0;
+  const fencedTurns = new Set<number>();
+  const resultFor = (error: CommandError | null): AppendBatchResult => ({
+    acknowledged,
+    fencedTurns: [...fencedTurns],
+    error,
+  });
   for (const line of output.stdout.split("\n")) {
     if (!line.trim()) continue;
 
     const parsed = tryParseJson(line);
-    if (isRecord(parsed) && isRecord(parsed.error)) return { acknowledged, error: parseErrorEnvelope(parsed.error) };
+    if (isRecord(parsed) && isRecord(parsed.error)) return resultFor(parseErrorEnvelope(parsed.error));
 
     const expected = records[acknowledged];
-    if (!isRecord(parsed) || expected === undefined || !isAppendReceipt(parsed, thread, expected.sequence)) {
-      return { acknowledged, error: missingReceipt(output) };
+    if (!isRecord(parsed) || expected === undefined || !isAppendReceipt(parsed, thread, expected)) {
+      return resultFor(missingReceipt(output));
+    }
+    if (parsed.disposition === "fenced" && expected.turnSequence !== undefined) {
+      fencedTurns.add(expected.turnSequence);
     }
     acknowledged += 1;
   }
 
   const complete = output.exitCode === 0 && acknowledged === records.length;
-  return { acknowledged, error: complete ? null : missingReceipt(output) };
+  return resultFor(complete ? null : missingReceipt(output));
 }
 
-function isAppendReceipt(value: Record<string, unknown>, thread: ThreadId, sequence: number): boolean {
+function isAppendReceipt(
+  value: Record<string, unknown>,
+  thread: ThreadId,
+  { sequence, turnSequence }: AppendRecord,
+): boolean {
   return (
     value.operation === "appended" &&
     value.thread_id === thread &&
     value.sequence === sequence &&
     isPositiveSafeInt(value.next_sequence) &&
     value.next_sequence > sequence &&
-    (value.disposition === "recorded" || value.disposition === "duplicate")
+    (value.turn_sequence ?? null) === (turnSequence ?? null) &&
+    (value.disposition === "recorded" || value.disposition === "duplicate" || value.disposition === "fenced")
   );
 }
 
@@ -601,6 +638,16 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       if (value.state === "idle") return { tag: "turn", turn: null };
       if (value.state === "running") return { tag: "turn", turn: { user: watchAuthor(value.user).name } };
       return null;
+
+    case "ready":
+    case "producer.turn": {
+      // Reconnecting may be the first time Pi learns its turn was superseded.
+      const { producer } = value;
+      const turn = value.type === "ready" ? (isRecord(producer) ? producer.turn : null) : value;
+      return isRecord(turn) && turn.status === "superseded" && isPositiveSafeInt(turn.sequence)
+        ? { tag: "turn_superseded", sequence: turn.sequence }
+        : null;
+    }
 
     case "url":
       return value.url === null || isNonEmptyString(value.url) ? { tag: "url", url: value.url } : null;
