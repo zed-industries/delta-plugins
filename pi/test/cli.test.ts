@@ -217,7 +217,7 @@ describe("DeltaCli.watchThread", () => {
     expect(error).toEqual({ code: "not_visible", reason: "Access changed", retryable: false });
   });
 
-  test("mounts a joined thread and passes --join only on explicit joins", async () => {
+  test("keeps joined checkouts and passes --join only on explicit joins", async () => {
     const cli = new DeltaCli({
       source: "pi",
       producerName: "Pi",
@@ -247,7 +247,17 @@ describe("DeltaCli.watchThread", () => {
     );
 
     expect(calls).toEqual([
-      ["delta", "--json", "thread", "mount", "https://delta.dev/join/thread_abc", "--owner", "owner-1", "--join"],
+      [
+        "delta",
+        "--json",
+        "thread",
+        "mount",
+        "https://delta.dev/join/thread_abc",
+        "--owner",
+        "owner-1",
+        "--join",
+        "--keep-checkouts",
+      ],
     ]);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -277,7 +287,9 @@ describe("DeltaCli.watchThread", () => {
       },
       new AbortController().signal,
     );
-    expect(remountCalls).toEqual([["delta", "--json", "thread", "mount", "thread-1", "--owner", "owner-1"]]);
+    expect(remountCalls).toEqual([
+      ["delta", "--json", "thread", "mount", "thread-1", "--owner", "owner-1", "--keep-checkouts"],
+    ]);
     expect(failed).toEqual({ ok: false, error: { code: "not_visible", reason: "No access", retryable: false } });
   });
 });

@@ -16,9 +16,8 @@ import { advanceCursor, sequenceEntries, translateEntries } from "./transcript.t
 import { createStatusBarComponent, notify, notifyNotice, renderStatusBar } from "./ui.ts";
 import type { StatusBarComponent } from "./ui.ts";
 
-// Keep a pre-mounted checkout alive long enough for Pi's session_start to attach its own mount connection.
-const RESUME_BRIDGE_MS = 15_000;
 const INITIAL_MOUNT_WAIT_MS = 2_000;
+const RELEASE_REQUEST_MS = 750;
 
 export async function prepareJoinedResume(
   cli: DeltaCli,
@@ -56,14 +55,10 @@ export async function prepareJoinedResume(
   const result = await cli
     .mountThread(saved.value.threadId, saved.value.owner, { join: false }, startCliStream, controller.signal)
     .catch(checkoutProcessFailure);
+  controller.abort();
   if (!result.ok) {
-    controller.abort();
     notify(`Couldn't restore the joined checkout before resuming (${result.error.reason}).`, "warning", ctx);
-    return;
   }
-
-  const timer = setTimeout(() => controller.abort(), RESUME_BRIDGE_MS);
-  timer.unref();
 }
 
 export class DeltaPiSession {
@@ -110,7 +105,7 @@ export class DeltaPiSession {
     instance.#updateStatusBar(ctx);
 
     if (restored !== null) {
-      instance.#runEffects(restored.effects, ctx);
+      void instance.#runEffects(restored.effects, ctx);
       if (instance.#initialMountReady !== null) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
@@ -168,7 +163,7 @@ export class DeltaPiSession {
       notifyNotice(notice, ctx);
     }
 
-    this.#runEffects(effects, ctx);
+    void this.#runEffects(effects, ctx);
   }
 
   async close(ctx: ExtensionContext): Promise<void> {
@@ -176,14 +171,18 @@ export class DeltaPiSession {
 
     this.#closed = true;
 
-    for (const cancel of this.#handles.values()) {
-      cancel();
-    }
-    this.#handles.clear();
+    try {
+      await this.#runEffects(this.#session.step({ tag: "close" }).effects, ctx);
+    } finally {
+      for (const cancel of this.#handles.values()) {
+        cancel();
+      }
+      this.#handles.clear();
 
-    this.#statusBar = null;
-    ctx.ui.setWidget("delta", undefined);
-    await this.#saving;
+      this.#statusBar = null;
+      ctx.ui.setWidget("delta", undefined);
+      await this.#saving;
+    }
   }
 
   #updateStatusBar(ctx: ExtensionContext): void {
@@ -251,7 +250,8 @@ export class DeltaPiSession {
     })();
   }
 
-  #runEffects(effects: Effect[], ctx: ExtensionContext): void {
+  #runEffects(effects: Effect[], ctx: ExtensionContext): Promise<void> | undefined {
+    let release: Promise<void> | undefined;
     for (const effect of effects) {
       switch (effect.tag) {
         case "choose_destination": {
@@ -300,6 +300,10 @@ export class DeltaPiSession {
 
         case "mount_thread":
           void this.#mountThread(effect, ctx);
+          break;
+
+        case "release_thread_checkouts":
+          release = releaseJoinedCheckouts(this.#cli, effect.threadId, effect.owner, ctx);
           break;
 
         case "watch_thread": {
@@ -358,6 +362,7 @@ export class DeltaPiSession {
         }
       }
     }
+    return release;
   }
 
   async #connectCheckout(effect: Extract<Effect, { tag: "connect_checkout" }>, ctx: ExtensionContext): Promise<void> {
@@ -590,6 +595,20 @@ function errorMessage(error: unknown): string {
 
 function processFailure(error: unknown): CommandError {
   return { code: null, reason: errorMessage(error), retryable: true };
+}
+
+export async function releaseJoinedCheckouts(
+  cli: DeltaCli,
+  threadId: ThreadId,
+  owner: string,
+  ctx: ExtensionContext,
+): Promise<void> {
+  const result = await cli
+    .releaseThreadCheckouts(threadId, owner, AbortSignal.timeout(RELEASE_REQUEST_MS))
+    .catch(checkoutProcessFailure);
+  if (!result.ok) {
+    notify(`Couldn't schedule joined checkout cleanup (${result.error.reason}).`, "warning", ctx);
+  }
 }
 
 function checkoutProcessFailure(error: unknown) {

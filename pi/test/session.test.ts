@@ -409,6 +409,7 @@ describe("Session lifecycle", () => {
 
               case "choose_destination":
               case "mount_thread":
+              case "release_thread_checkouts":
                 throw new Error(`unexpected effect in the shared session property: ${effect.tag}`);
 
               case "cancel":
@@ -1050,8 +1051,21 @@ describe("Session lifecycle", () => {
               case "watch_thread":
               case "deliver_remote_message":
                 break;
+
+              case "release_thread_checkouts":
+                throw new Error("joined session should only release checkouts on clean close");
             }
           }
+        };
+
+        const checkCleanClose = () => {
+          const before = runtime.session.toSavedState();
+          const mounted = [...runtime.liveMounts.values()].includes("mounted");
+          expect(runtime.session.step({ tag: "close" })).toEqual({
+            effects: mounted ? [{ tag: "release_thread_checkouts", threadId: id, owner: "owner-1" }] : [],
+            notices: [],
+          });
+          expect(runtime.session.toSavedState()).toEqual(before);
         };
 
         const dispatch = (event: SessionEvent) => {
@@ -1072,9 +1086,11 @@ describe("Session lifecycle", () => {
               mount.tag === "mounting" || mount.tag === "mounted" ? new Map([[mount.opId, mount.tag]]) : new Map();
             expect(runtime.liveMounts).toEqual(expectedLive);
           }
+          checkCleanClose();
         };
 
         apply(runtime.initialEffects);
+        checkCleanClose();
 
         for (const action of actions) {
           switch (action.tag) {

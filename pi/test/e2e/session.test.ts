@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   chmodSync,
@@ -1191,13 +1191,14 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     }
   });
 
-  it("resumes a joined session via switchSession after Pi exits and Delta cleans up its checkout", async () => {
+  it("reopens a paused joined checkout, recovers diverged edits on resume, and cleans up on active exit", async () => {
     const dirA = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-join-resume-a-")));
     const dirB = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-join-resume-b-")));
     tempDirs.push(dirA, dirB);
     const repo = makeCheckout(dirA);
 
     const first = await startPi({ dir: repo, env: delta.env });
+    const originalNote = join(repo, "note.txt");
     let joinedSessionFile: string;
     let joinedCwd: string;
     let threadId: string;
@@ -1214,25 +1215,67 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         const joined = await second.client.getState();
         joinedSessionFile = joined.sessionFile!;
         joinedCwd = (JSON.parse(readFileSync(joinedSessionFile, "utf8").split("\n", 1)[0]!) as { cwd: string }).cwd;
-        expect(existsSync(joinedCwd)).toBe(true);
+        const joinedNote = join(joinedCwd, "note.txt");
+        expect(readFileSync(joinedNote, "utf8")).toBe("initial content\n");
+        await second.client.prompt("/delta-pause");
+        await second.waitForWidget([/^○ Delta · Paused(?: · https?:\/\/\S+)?$/]);
+
+        await waitUntil(() => {
+          // Probe the mount before editing so a still-active actor can't capture the paused edit.
+          const { stdout } = spawnSync(delta.env.DELTA_CLI!, ["--json", "add", joinedNote], {
+            env: { ...process.env, ...delta.env },
+            encoding: "utf8",
+          });
+          return (JSON.parse(stdout) as { error?: { code: string } }).error?.code === "worktree_checkout_inactive";
+        }, "Delta to stop the joined checkout while Pi is still running");
+        await second.client.promptAndWait("working while paused");
+        expect(await second.client.getLastAssistantText()).toBe("Echo: working while paused");
+
+        writeFileSync(joinedNote, "local edit while paused\n");
+        writeFileSync(originalNote, "shared edit while paused\n");
+        delta.runJson(["add", originalNote]);
+        expect(readFileSync(joinedNote, "utf8")).toBe("local edit while paused\n");
       } finally {
         await second.stop();
       }
 
-      // Remove the temporary checkout folder if cleanup hasn't finished yet, simulating post-exit cleanup.
-      rmSync(joinedCwd, { recursive: true, force: true });
-      expect(existsSync(joinedCwd)).toBe(false);
-
+      const joinedNote = join(joinedCwd, "note.txt");
       const third = await startPi({ dir: dirB, env: delta.env });
       try {
         const switched = await third.client.switchSession(joinedSessionFile);
         expect(switched.cancelled).toBe(false);
-        expect(existsSync(joinedCwd)).toBe(true);
+        await third.waitForWidget([/^○ Delta · Paused(?: · https?:\/\/\S+)?$/]);
+        expect(readFileSync(joinedNote, "utf8")).toBe("local edit while paused\n");
+        await third.client.prompt("/delta-resume");
         await third.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+        expect(readFileSync(joinedNote, "utf8")).toBe("shared edit while paused\n");
+        await waitUntil(
+          () => fullThread(delta, threadId).buffer.includes("<local-changes-forked "),
+          "Delta to report the joined checkout's recovery fork",
+        );
+        await waitUntil(
+          () => readFileSync(joinedSessionFile, "utf8").includes("<local-changes-forked "),
+          "joined Pi to receive the recovery report",
+        );
         await third.client.promptAndWait("resumed joined turn");
-        await waitUntil(() => transcript(delta, threadId).length === 2, "resumed joined turn recorded");
+        await waitUntil(
+          () => transcript(delta, threadId).includes("Echo: resumed joined turn"),
+          "resumed joined turn recorded",
+        );
+        writeFileSync(joinedNote, "last edit before exit\n");
       } finally {
         await third.stop();
+      }
+      await waitUntil(() => !existsSync(joinedCwd), "Delta to clean up the joined checkout after active exit");
+      expect(readFileSync(originalNote, "utf8")).toBe("last edit before exit\n");
+
+      const fourth = await startPi({ dir: dirB, env: delta.env });
+      try {
+        expect((await fourth.client.switchSession(joinedSessionFile)).cancelled).toBe(false);
+        await fourth.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+        expect(readFileSync(joinedNote, "utf8")).toBe("last edit before exit\n");
+      } finally {
+        await fourth.stop();
       }
     } finally {
       await first.stop();

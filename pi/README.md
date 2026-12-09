@@ -14,6 +14,8 @@ Run `/delta-share` to sync the conversation and the Git repository Pi started in
 
 Run `/delta-join <link-or-thread-id>` to join an existing shared Delta thread in a new Pi session. Delta mounts the thread's worktrees into isolated checkouts, Pi switches into the mounted directory (leaving your previous session resumable), replays the thread's conversation history, and syncs new turns and file edits back to the thread.
 
+Run `/delta-pause` to stop syncing while keeping the checkout in place. `/delta-resume` resumes in the same directory; if both copies changed, Delta saves your local edits to a recovery fork before restoring the shared files. Leaving an active joined session normally asks Delta to upload and remove its temporary checkouts in the background. Paused sessions, crashes, and failed uploads leave the files on disk.
+
 Run `/delta-attach <path>` after sharing to add another Git repository to the same thread. Relative paths resolve from Pi's working directory; this doesn't change that directory. Each repository needs a commit and a Git remote. If its `.delta/settings.json` names an organization, it must match the thread's destination. Pi reconnects interrupted mounts independently. Pausing or exiting releases Pi's mounts without deleting your files. Outside Git, or when a repository can't sync, Pi still syncs the conversation.
 
 Run `/delta-detach <name-or-path>` to stop syncing a checkout and remove it from the thread. This also works for the starting checkout. Local files stay in place, and chat keeps syncing even after the last checkout is detached. Run `/delta-detach` without arguments to list the session's checkouts. If two checkouts have the same folder name, use a path.

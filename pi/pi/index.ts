@@ -7,10 +7,16 @@ import { copyToClipboard, SessionManager } from "@earendil-works/pi-coding-agent
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../core/ids.ts";
 import { DeltaCli } from "../core/runtime/cli.ts";
-import type { ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
+import type { MountedThread, ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
-import { DeltaPiSession, prepareJoinedResume, sessionStatePath, writeSessionState } from "./session.ts";
+import {
+  DeltaPiSession,
+  prepareJoinedResume,
+  releaseJoinedCheckouts,
+  sessionStatePath,
+  writeSessionState,
+} from "./session.ts";
 import { repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
 import { formatFailure, notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
 
@@ -159,12 +165,16 @@ export default function delta(pi: ExtensionAPI): void {
       const controller = new AbortController();
       let sessionFile: string | null = null;
       let statePath: string | null = null;
+      let unusedMount: MountedThread | null = null;
       let switched = false;
 
       try {
         notify("Joining Delta thread...", "info", ctx);
         const owner = randomUUID();
         const mounted = await cli.mountThread(target, owner, { join: true }, startCliStream, controller.signal);
+        if (mounted.ok) {
+          unusedMount = mounted.value;
+        }
         if (active !== session) return;
 
         if (!mounted.ok) {
@@ -210,8 +220,11 @@ export default function delta(pi: ExtensionAPI): void {
           reportError(ctx, error);
         }
       } finally {
-        joining = false;
+        if (!switched && unusedMount !== null && (sessionFile === null || active === session)) {
+          await releaseJoinedCheckouts(cli, unusedMount.threadId, unusedMount.owner, ctx);
+        }
         controller.abort();
+        joining = false;
         if (!switched) {
           await Promise.allSettled([
             ...(sessionFile === null ? [] : [unlink(sessionFile)]),

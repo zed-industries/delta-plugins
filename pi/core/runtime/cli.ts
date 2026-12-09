@@ -153,6 +153,7 @@ export class DeltaCli {
     if (options.join) {
       argv.push("--join");
     }
+    argv.push("--keep-checkouts");
 
     const process = startProcess(argv, { env: { DELTA_CLI_INTEGRATION: this.#source }, signal });
     const value = tryParseJson(await process.firstLine);
@@ -188,6 +189,19 @@ export class DeltaCli {
     }
 
     return { ok: false, error: mountExitError(await process.exited) };
+  }
+
+  async releaseThreadCheckouts(
+    thread: ThreadId,
+    owner: string,
+    signal: AbortSignal,
+  ): Promise<Result<void, CommandError>> {
+    const output = await this.#run(["thread", "release-checkouts", thread, "--owner", owner], signal);
+    return parseOutput(output, (value) =>
+      value.operation === "checkouts_released" && value.thread_id === thread && value.owner === owner
+        ? { ok: true, value: undefined }
+        : null,
+    );
   }
 
   async watchThread(

@@ -197,7 +197,8 @@ export type SessionEvent =
   | { tag: "thread_mount_ended"; opId: OpId; error: CommandError }
   | { tag: "retry_thread_mount"; opId: OpId }
   | { tag: "pause" }
-  | { tag: "resume" };
+  | { tag: "resume" }
+  | { tag: "close" };
 
 export type Effect =
   | { tag: "choose_destination"; opId: OpId; args: string; findCheckout: boolean }
@@ -216,6 +217,8 @@ export type Effect =
     }
   | { tag: "detach_checkout"; opId: OpId; threadId: ThreadId; directory: string; reference: WorktreeRef }
   | { tag: "mount_thread"; opId: OpId; threadId: ThreadId; owner: string }
+  /** Await the bounded request before stopping the mount on clean close. */
+  | { tag: "release_thread_checkouts"; threadId: ThreadId; owner: string }
   | { tag: "schedule_timer"; opId: OpId; at: number; event: SessionEvent }
   | { tag: "cancel"; opId: OpId };
 
@@ -976,6 +979,17 @@ export class Session {
         const { mounts } = this.#state.thread;
         if (mounts.state.tag === "backoff" && mounts.state.opId === event.opId) {
           this.#startThreadMount(mounts.state.attempt + 1, effects);
+        }
+        break;
+      }
+
+      case "close": {
+        const state = this.#state;
+        if (state.tag === "active" && state.thread.tag === "ready" && state.thread.mounts.tag === "thread") {
+          const { threadId, mounts } = state.thread;
+          if (mounts.state.tag === "mounted") {
+            effects.push({ tag: "release_thread_checkouts", threadId, owner: mounts.owner });
+          }
         }
         break;
       }
