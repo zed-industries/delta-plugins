@@ -113,12 +113,12 @@ export type WatchUpdate =
   | { tag: "worktrees"; worktrees: readonly WorktreeRef[] }
   | { tag: "remote_message"; message: RemoteMessage };
 
-export type RemoteMessage = {
-  id: string;
-  author: { name: string | null; userId: string | null };
-  agent: boolean;
-  text: string;
-} & ({ tag: "message" } | { tag: "comment"; path: string | null; quote: string | null });
+export type RemoteMessage = { id: string; text: string } & (
+  | { tag: "recovery_fork" }
+  | ({ author: { name: string | null; userId: string | null }; agent: boolean } & (
+      { tag: "message" } | { tag: "comment"; path: string | null; quote: string | null }
+    ))
+);
 
 type WatchState =
   | { tag: "unavailable" }
@@ -231,7 +231,7 @@ export type Notice =
   | { tag: "thread_mount_failed"; error: Failure }
   | ShareRefusal
   | LinkUnavailable
-  | { tag: "resume_no_destination" | "pause_unshared" | "sync_paused" }
+  | { tag: "resume_no_destination" | "pause_unshared" | "sync_paused" | "sync_resuming" }
   | { tag: "already_paused"; retry: "share" | "resume" }
   | {
       tag:
@@ -1032,15 +1032,15 @@ export class Session {
           case "paused": {
             if (this.#state.mode === "joined") {
               this.#enterJoined(this.#state, effects);
-              break;
-            }
-            if (this.#state.publication === null) {
+            } else if (this.#state.publication !== null) {
+              const { producerId, publication, binding, cursor, checkouts } = this.#state;
+              this.#resumeShared({ producerId, publication, cursor, checkouts }, binding, effects);
+            } else {
               notices.push({ tag: "resume_no_destination" });
               break;
             }
 
-            const { producerId, publication, binding, cursor, checkouts } = this.#state;
-            this.#resumeShared({ producerId, publication, cursor, checkouts }, binding, effects);
+            notices.push({ tag: "sync_resuming" });
             break;
           }
 

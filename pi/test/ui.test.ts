@@ -24,7 +24,7 @@ const privatePub: Publication = { organizationId: "org_1", organizationName: "Ac
 const orgPub: Publication = { organizationId: "org_1", organizationName: "Acme", visibility: "organization" };
 const unnamedOrgPub: Publication = { organizationId: "org_1", organizationName: null, visibility: "organization" };
 
-test("Pi draws Delta messages under their author with a dim quote gutter for comments", () => {
+test("Pi draws messages and comments under their author, and recovery as a short explanation", () => {
   initTheme("dark", false);
   const author = { name: "Ada", userId: "user-ada" };
   const message = remoteMessageEntry({ tag: "message", id: "m", author, agent: false, text: "No **thanks**" });
@@ -65,6 +65,25 @@ test("Pi draws Delta messages under their author with a dim quote gutter for com
   const narrow = render(comment, 32);
   expect(narrow.filter((line) => line.includes("│"))).toEqual(["  │ The original passage is..."]);
   expect(narrow.every((line) => visibleWidth(line) <= 32)).toBe(true);
+
+  const recovery = remoteMessageEntry({
+    tag: "recovery_fork",
+    id: "f",
+    text: [
+      "Saved changes to a fork",
+      '<local-changes-forked directory="C:\\projects\\sales &amp; ops" fork="fork">',
+      "Run `delta worktree merge fork --into parent --version saved`.",
+      "</local-changes-forked>",
+    ].join("\n"),
+  });
+  expect(
+    render(recovery, 80)
+      .map((line) => line.trim())
+      .join(" "),
+  ).toBe(
+    "Delta: Both the local checkout “sales & ops” and the shared worktree changed. Delta kept the shared changes and saved the local edits separately. You can ask the agent to show you the saved edits or merge them into the worktree.",
+  );
+  expect(recovery.content).toContain("delta worktree merge fork --into parent --version saved");
 });
 
 describe("Delta Pi status bar and failure copy", () => {

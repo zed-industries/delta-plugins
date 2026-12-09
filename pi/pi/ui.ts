@@ -7,6 +7,7 @@ import {
   hyperlink,
   Markdown,
   styleTextWithAnsi,
+  Text,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -15,6 +16,7 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 import { isRecord } from "../core/json.ts";
 import { threadUrlOf } from "../core/session.ts";
 import type { Failure, Notice, Publication, SessionState, ThreadMountState, ThreadState } from "../core/session.ts";
+import type { RemoteDisplay } from "./remote.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;
 export type RetryCommand = "/delta-share" | "/delta-join" | "/delta-resume" | "/delta-setup" | "/delta-attach";
@@ -285,6 +287,32 @@ function stateAudience(state: Readonly<SessionState>): string | null {
 
 export const renderRemoteMessage: MessageRenderer = (message, { outputPad }, theme) => {
   const box = new Box(outputPad, 0);
+  if (
+    typeof message.content === "string" &&
+    isRecord(message.details) &&
+    typeof message.details.key === "string" &&
+    message.details.key.startsWith("recovery_fork:")
+  ) {
+    const directory = /^<local-changes-forked directory="([^"]*)"/m.exec(message.content)?.[1];
+    const escapes: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+    const checkout = directory
+      ?.split(/[\\/]+/)
+      .filter(Boolean)
+      .at(-1)
+      ?.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => escapes[name]!)
+      .replace(/\s+/g, " ")
+      .trim();
+    const folder = checkout ? `the local checkout “${checkout}”` : "a local checkout";
+    box.addChild(
+      new Text(
+        `${theme.bold("Delta:")} Both ${folder} and the shared worktree changed. Delta kept the shared changes and saved the local edits separately. You can ask the agent to show you the saved edits or merge them into the worktree.`,
+        0,
+        0,
+      ),
+    );
+    return box;
+  }
+
   const display =
     readRemoteDisplay(message.details) ??
     (typeof message.content === "string" ? readRemoteDisplayFromText(message.content) : null);
@@ -305,8 +333,6 @@ export const renderRemoteMessage: MessageRenderer = (message, { outputPad }, the
   box.addChild(new Markdown(display.text, 0, 0, getMarkdownTheme()));
   return box;
 };
-
-type RemoteDisplay = { author: string; person: string; action: string; quote: string | null; text: string };
 
 function readRemoteDisplay(details: unknown): RemoteDisplay | null {
   if (!isRecord(details) || !isRecord(details.display)) return null;
@@ -389,6 +415,7 @@ const NOTICE_LEVEL = {
   pause_unshared: "info",
   already_paused: "info",
   sync_paused: "info",
+  sync_resuming: "info",
   attach_unshared: "info",
   attach_paused: "info",
   attach_connecting: "info",
@@ -469,6 +496,9 @@ export function formatNotice(notice: Notice): string {
 
     case "sync_paused":
       return "Syncing paused. Run /delta-resume when you want to continue.";
+
+    case "sync_resuming":
+      return "Resuming…";
 
     case "attach_unshared":
       return "Run /delta-share before attaching this repository.";

@@ -1,7 +1,7 @@
 import { matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
 import type { ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
-import type { CommandError, Publication, RemoteMessage, Result, WatchUpdate } from "../session.ts";
+import type { CommandError, Publication, Result, WatchUpdate } from "../session.ts";
 
 // TODO: Check delta thread contract version and add thread capture, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
@@ -108,12 +108,22 @@ export class DeltaCli {
   }
 
   async mountExistingCheckout(
-    { reference, directory }: { reference: WorktreeRef; directory: string },
+    { reference, directory, threadId }: { reference: WorktreeRef; directory: string; threadId: ThreadId },
     startProcess: StartCliStream,
     signal: AbortSignal,
   ): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> }, CommandError>> {
     const process = startProcess(
-      [this.#executable, "--json", "worktree", "mount", reference, directory, "--existing-checkout"],
+      [
+        this.#executable,
+        "--json",
+        "worktree",
+        "mount",
+        reference,
+        directory,
+        "--existing-checkout",
+        "--thread",
+        threadId,
+      ],
       { env: { DELTA_CLI_INTEGRATION: this.#source }, signal },
     );
     const value = tryParseJson(await process.firstLine);
@@ -632,7 +642,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       const { item } = value;
       if (
         !isRecord(item) ||
-        (item.kind !== "user_message" && item.kind !== "agent_message") ||
+        (item.kind !== "user_message" && item.kind !== "agent_message" && item.kind !== "local_changes_forked") ||
         item.open !== false ||
         !isRecord(item.content)
       ) {
@@ -647,7 +657,10 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
 
       return {
         tag: "remote_message",
-        message: { tag: "message", id, author: watchAuthor(author), agent: item.kind === "agent_message", text },
+        message:
+          item.kind === "local_changes_forked"
+            ? { tag: "recovery_fork", id, text }
+            : { tag: "message", id, text, author: watchAuthor(author), agent: item.kind === "agent_message" },
       };
     }
 
@@ -686,7 +699,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
   }
 }
 
-function watchAuthor(author: unknown): RemoteMessage["author"] {
+function watchAuthor(author: unknown) {
   const person = isRecord(author) ? author : null;
   return {
     name: isNonEmptyString(person?.name) ? person.name : null,

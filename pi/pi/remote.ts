@@ -5,7 +5,24 @@ import type { RemoteMessage } from "../core/session.ts";
 
 export const REMOTE_MESSAGE_TYPE = "delta-remote-message";
 
-export function remoteMessageEntry(message: RemoteMessage) {
+export type RemoteDisplay = { author: string; person: string; action: string; quote: string | null; text: string };
+
+export function remoteMessageEntry(message: RemoteMessage): {
+  customType: typeof REMOTE_MESSAGE_TYPE;
+  content: string;
+  display: boolean;
+  details: { key: string; display?: RemoteDisplay };
+} {
+  if (message.tag === "recovery_fork") {
+    const text = stripVTControlCharacters(message.text);
+    return {
+      customType: REMOTE_MESSAGE_TYPE,
+      content: `[Delta] ${text}`,
+      display: true,
+      details: { key: `${message.tag}:${message.id}` },
+    };
+  }
+
   const name = oneLine(message.author.name ?? "");
   const author = name || (message.agent ? "Delta agent" : "Someone in Delta");
   const text = stripVTControlCharacters(message.text);

@@ -43,7 +43,11 @@ export async function mountWorktree(
   const timer = setTimeout(() => deadline.abort(), 60_000);
   timer.unref();
   const mounted = await cli
-    .mountExistingCheckout({ directory, reference }, startCliStream, AbortSignal.any([signal, deadline.signal]))
+    .mountExistingCheckout(
+      { directory, reference, threadId },
+      startCliStream,
+      AbortSignal.any([signal, deadline.signal]),
+    )
     .finally(() => clearTimeout(timer));
   if (deadline.signal.aborted) {
     return {

@@ -144,6 +144,17 @@ describe("Pi + Delta E2E", () => {
       await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
       await waitUntil(() => transcript(delta, threadId).length >= 2, "paused messages in Delta");
       expect(transcript(delta, threadId)).toEqual(["while paused", "Echo: while paused"]);
+
+      await pi.client.prompt("/delta-resume");
+      await pi.client.prompt("/delta-pause");
+      await pi.waitForWidget(["○ Delta · Organization · Paused"]);
+      expect(
+        pi.notices().filter((notice) => notice === "Delta · Resuming…" || notice.startsWith("Delta · Syncing paused.")),
+      ).toEqual([
+        "Delta · Syncing paused. Run /delta-resume when you want to continue.",
+        "Delta · Resuming…",
+        "Delta · Syncing paused. Run /delta-resume when you want to continue.",
+      ]);
     } finally {
       await pi.stop();
     }
@@ -839,6 +850,129 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       expect(threadStatus(delta, threadId, sessionId).worktrees.items).toMatchObject([{ reference }]);
     } finally {
       await resumed.stop();
+    }
+  });
+
+  it("delivers a saved recovery from the Delta transcript once, without a status call", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-recovery-fork-")));
+    tempDirs.push(dir);
+    const repo = makeCheckout(dir);
+    const watchPid = join(dir, "watch.pid");
+    const wrapper = join(dir, "delta-wrapper.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+case "$2:$3" in
+  thread:status) exit 1 ;;
+  thread:watch) echo $$ > ${shellQuote(watchPid)} ;;
+esac
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const env = { ...delta.env, DELTA_CLI: wrapper };
+    const syncing = [withUploadProgress("● Delta · Organization · Syncing")];
+    const recoveryEntries = (sessionFile: string) =>
+      readFileSync(sessionFile, "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { type: string; customType?: string; content?: string })
+        .filter(
+          (entry) => entry.customType === "delta-remote-message" && entry.content?.includes("<local-changes-forked "),
+        );
+    const checkout = () => {
+      const { worktrees } = delta.runJson(["worktree", "list"]) as {
+        worktrees: { reference: string; directories: { directory: string; state: string }[] }[];
+      };
+      return worktrees
+        .flatMap(({ reference, directories }) => directories.map((directory) => ({ reference, ...directory })))
+        .find(({ directory }) => directory === repo);
+    };
+    const withMount = async (reference: string, directory: string, check: (note: string) => void) => {
+      const mount = spawn(delta.env.DELTA_CLI!, ["--json", "worktree", "mount", reference, directory], {
+        env: { ...process.env, ...delta.env },
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      const closed = once(mount, "close");
+      try {
+        const note = join(directory, "note.txt");
+        await waitUntil(() => existsSync(note), `worktree ${reference} to materialize`);
+        check(note);
+      } finally {
+        mount.kill();
+        await closed;
+      }
+    };
+
+    const pi = await startPi({ dir: repo, env });
+    let sessionFile: string;
+    let threadId: string;
+    try {
+      const state = await pi.client.getState();
+      sessionFile = state.sessionFile!;
+      await pi.client.promptAndWait("keep working in Pi");
+      await pi.client.prompt(share);
+      await pi.waitForWidget(syncing);
+
+      threadId = delta.listThreads().find((thread) => thread.external_id === state.sessionId)!.id;
+      const { reference } = checkout()!;
+      await waitUntil(() => transcript(delta, threadId).length === 2, "the initial Pi turn to be recorded");
+
+      await pi.client.prompt("/delta-pause");
+      await waitUntil(() => checkout()?.state === "inactive", "Delta to finish releasing the original checkout");
+      const localEdit = "saved from the paused checkout\n";
+      const sharedEdit = "changed in the shared worktree\n";
+      writeFileSync(join(repo, "note.txt"), localEdit);
+      execFileSync(
+        "git",
+        ["-c", "user.name=Pi Test", "-c", "user.email=pi-test@example.invalid", "commit", "-qam", "Local edit"],
+        {
+          cwd: repo,
+        },
+      );
+
+      await withMount(reference, join(dir, "mirror"), (note) => {
+        writeFileSync(note, sharedEdit);
+        delta.runJson(["add", note]);
+      });
+      await pi.client.prompt("/delta-resume");
+      await pi.waitForWidget(syncing);
+      expect(readFileSync(join(repo, "note.txt"), "utf8")).toBe(sharedEdit);
+      await waitUntil(() => recoveryEntries(sessionFile).length > 0, "Pi to receive the recovery event");
+
+      expect(fullThread(delta, threadId).buffer.match(/<local-changes-forked\b/g)).toHaveLength(1);
+      const [entry] = recoveryEntries(sessionFile);
+      const fork = entry?.content?.match(/<local-changes-forked[^>]*\bfork="([^"]+)"/)?.[1];
+      expect(fork).toBeTruthy();
+      await withMount(fork!, join(dir, "recovered"), (note) => {
+        expect(readFileSync(note, "utf8")).toBe(localEdit);
+      });
+
+      process.kill(Number(readFileSync(watchPid, "utf8")), "SIGTERM");
+      await pi.waitForWidget([withUploadProgress("● Delta · Organization · Syncing", " · Activity retrying")]);
+      await pi.waitForWidget(syncing);
+      expect(recoveryEntries(sessionFile)).toEqual([entry]);
+    } finally {
+      await pi.stop();
+    }
+
+    const reopened = await startPi({ dir: repo, env, sessionFile });
+    try {
+      await reopened.waitForWidget(syncing);
+      await reopened.client.promptAndWait("keep working after reopening");
+      await waitUntil(
+        () => transcript(delta, threadId).includes("Echo: keep working after reopening"),
+        "recording to continue after reopening",
+      );
+      expect(fullThread(delta, threadId).buffer.match(/<local-changes-forked\b/g)).toHaveLength(1);
+      await reopened.client.promptAndWait("read Delta context");
+      const context = JSON.parse((await reopened.client.getLastAssistantText())!) as string[];
+      expect(context.filter((message) => message.includes("<local-changes-forked "))).toEqual([
+        expect.stringMatching(/delta worktree diff .* --merge .* --version /),
+      ]);
+    } finally {
+      await reopened.stop();
     }
   });
 
