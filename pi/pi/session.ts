@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { OpId } from "../core/ids.ts";
+import type { OpId, ThreadId } from "../core/ids.ts";
+import { isNonEmptyString, isRecord } from "../core/json.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
-import { Session } from "../core/session.ts";
+import { parseSavedSessionState, Session } from "../core/session.ts";
 import type { CommandError, Effect, SavedSessionState, SessionEvent } from "../core/session.ts";
 import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
@@ -13,6 +14,56 @@ import { remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
 import { advanceCursor, sequenceEntries, translateEntries } from "./transcript.ts";
 import { createStatusBarComponent, notify, notifyNotice, renderStatusBar } from "./ui.ts";
 import type { StatusBarComponent } from "./ui.ts";
+
+// Keep a pre-mounted checkout alive long enough for Pi's session_start to attach its own mount connection.
+const RESUME_BRIDGE_MS = 15_000;
+const INITIAL_MOUNT_WAIT_MS = 2_000;
+
+export async function prepareJoinedResume(
+  cli: DeltaCli,
+  targetSessionFile: string,
+  ctx: ExtensionContext,
+): Promise<void> {
+  const header = await readSessionHeader(targetSessionFile);
+  if (header === null) return;
+
+  try {
+    await access(header.cwd);
+    return;
+  } catch {
+    // Delta removes temporary joined checkouts after exit; remount before Pi validates cwd.
+  }
+
+  let raw: string;
+  try {
+    raw = await readFile(sessionStatePath(header.id), "utf8");
+  } catch {
+    return;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+
+  const saved = parseSavedSessionState(parsed);
+  if (!saved.ok || saved.value.mode !== "joined" || saved.value.tag !== "active") return;
+
+  const controller = new AbortController();
+  const result = await cli
+    .mountThread(saved.value.threadId, saved.value.owner, { join: false }, startCliStream, controller.signal)
+    .catch(checkoutProcessFailure);
+  if (!result.ok) {
+    controller.abort();
+    notify(`Couldn't restore the joined checkout before resuming (${result.error.reason}).`, "warning", ctx);
+    return;
+  }
+
+  const timer = setTimeout(() => controller.abort(), RESUME_BRIDGE_MS);
+  timer.unref();
+}
 
 export class DeltaPiSession {
   #session: Session;
@@ -24,6 +75,7 @@ export class DeltaPiSession {
   #statusBar: StatusBarComponent | null = null;
   #pendingSave: { state: SavedSessionState; ctx: ExtensionContext } | null = null;
   #saving: Promise<void> | null = null;
+  #initialMountReady: Promise<void> | null = null;
   #lastSaveSucceeded = true;
   #closed = false;
 
@@ -58,6 +110,17 @@ export class DeltaPiSession {
 
     if (restored !== null) {
       instance.#runEffects(restored.effects, ctx);
+      if (instance.#initialMountReady !== null) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          instance.#initialMountReady,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, INITIAL_MOUNT_WAIT_MS);
+            timer.unref();
+          }),
+        ]);
+        clearTimeout(timer);
+      }
     }
 
     return instance;
@@ -71,10 +134,25 @@ export class DeltaPiSession {
     return this.#session.threadLink();
   }
 
+  joinedThread(): { threadId: ThreadId; url: string | null } | null {
+    const state = this.#session.state;
+    if (state.tag === "paused" && state.mode === "joined") {
+      return { threadId: state.threadId, url: state.url };
+    }
+    if (state.tag === "active" && state.thread.tag === "ready" && state.thread.mounts.tag === "thread") {
+      return { threadId: state.thread.threadId, url: state.thread.url };
+    }
+    return null;
+  }
+
   checkoutDirectories(): string[] {
     const state = this.#session.state;
     if (state.tag === "unbound") return [];
-    return Object.keys(state.tag === "active" ? state.thread.checkouts : state.checkouts);
+    if (state.tag === "paused") return state.mode === "shared" ? Object.keys(state.checkouts) : [];
+    if (state.thread.tag === "ready") {
+      return state.thread.mounts.tag === "checkouts" ? Object.keys(state.thread.mounts.checkouts) : [];
+    }
+    return Object.keys(state.thread.checkouts);
   }
 
   dispatch(event: SessionEvent, ctx: ExtensionContext): void {
@@ -206,6 +284,10 @@ export class DeltaPiSession {
           void this.#detachCheckout(effect, ctx);
           break;
 
+        case "mount_thread":
+          void this.#mountThread(effect, ctx);
+          break;
+
         case "watch_thread": {
           const controller = new AbortController();
           this.#handles.set(effect.opId, () => controller.abort());
@@ -322,6 +404,42 @@ export class DeltaPiSession {
     }
   }
 
+  async #mountThread(effect: Extract<Effect, { tag: "mount_thread" }>, ctx: ExtensionContext): Promise<void> {
+    const { opId, threadId, owner } = effect;
+    const controller = new AbortController();
+    this.#handles.set(opId, () => controller.abort());
+    let resolveReady!: () => void;
+    if (this.#initialMountReady === null) {
+      this.#initialMountReady = new Promise<void>((resolve) => {
+        resolveReady = resolve;
+      });
+    } else {
+      resolveReady = () => {};
+    }
+
+    try {
+      const result = await this.#cli
+        .mountThread(threadId, owner, { join: false }, startCliStream, controller.signal)
+        .catch(checkoutProcessFailure);
+      resolveReady();
+      this.dispatch(
+        {
+          tag: "mount_thread_result",
+          opId,
+          result: result.ok ? { ok: true, value: { worktreeCount: result.value.worktrees.length } } : result,
+        },
+        ctx,
+      );
+      if (result.ok) {
+        this.dispatch({ tag: "thread_mount_ended", opId, error: await result.value.ended }, ctx);
+      }
+    } finally {
+      resolveReady();
+      this.#handles.delete(opId);
+      controller.abort();
+    }
+  }
+
   // TODO: Handle Pi /tree branch switches cleanly and record subagent sessions.
   async #recordMessages(
     effect: Extract<Effect, { tag: "record_messages" }>,
@@ -376,8 +494,29 @@ export class DeltaPiSession {
   }
 }
 
-function sessionStatePath(sessionId: string): string {
+export function sessionStatePath(sessionId: string): string {
   return join(getAgentDir(), "delta", "sessions", `${encodeURIComponent(sessionId)}.json`);
+}
+
+async function readSessionHeader(path: string): Promise<{ id: string; cwd: string } | null> {
+  let handle;
+  try {
+    handle = await open(path, "r");
+    const buffer = Buffer.alloc(16 * 1024);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const firstLine = buffer.toString("utf8", 0, bytesRead).split("\n", 1)[0];
+    if (!firstLine) return null;
+
+    const header: unknown = JSON.parse(firstLine);
+    if (isRecord(header) && header.type === "session" && isNonEmptyString(header.id) && isNonEmptyString(header.cwd)) {
+      return { id: header.id, cwd: header.cwd };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }
 
 async function restoreSession(
@@ -417,7 +556,7 @@ function restoreFailedNotice(detail: string): string {
   return `Couldn't restore this session's previous Delta sync state (${detail}). Your Pi conversation is unaffected; run /delta-share if you want to reconnect it.`;
 }
 
-async function writeSessionState(path: string, state: SavedSessionState): Promise<void> {
+export async function writeSessionState(path: string, state: SavedSessionState): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const tempPath = `${path}.${randomUUID()}.tmp`;
   await writeFile(tempPath, `${JSON.stringify(state)}\n`, { mode: 0o600 });

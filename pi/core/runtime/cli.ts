@@ -132,6 +132,54 @@ export class DeltaCli {
     return { ok: false, error: mountExitError(await process.exited) };
   }
 
+  async mountThread(
+    locator: string,
+    owner: string,
+    options: { join: boolean },
+    startProcess: StartCliStream,
+    signal: AbortSignal,
+  ): Promise<Result<MountedThread, CommandError>> {
+    const argv = [this.#executable, "--json", "thread", "mount", locator, "--owner", owner];
+    if (options.join) {
+      argv.push("--join");
+    }
+
+    const process = startProcess(argv, { env: { DELTA_CLI_INTEGRATION: this.#source }, signal });
+    const value = tryParseJson(await process.firstLine);
+    if (
+      isRecord(value) &&
+      value.operation === "mounted" &&
+      isNonEmptyString(value.thread_id) &&
+      value.owner === owner &&
+      isNonEmptyString(value.directory) &&
+      Array.isArray(value.worktrees)
+    ) {
+      const worktrees: MountedThread["worktrees"] = [];
+      let valid = true;
+      for (const item of value.worktrees as unknown[]) {
+        if (
+          !isRecord(item) ||
+          !isNonEmptyString(item.reference) ||
+          !isNonEmptyString(item.name) ||
+          !isNonEmptyString(item.directory)
+        ) {
+          valid = false;
+          break;
+        }
+        worktrees.push({ reference: worktreeRef(item.reference), name: item.name, directory: item.directory });
+      }
+      if (valid) {
+        const ended = process.exited.then((output) => mountExitError(output));
+        return {
+          ok: true,
+          value: { threadId: threadId(value.thread_id), owner, directory: value.directory, worktrees, ended },
+        };
+      }
+    }
+
+    return { ok: false, error: mountExitError(await process.exited) };
+  }
+
   async watchThread(
     thread: ThreadId,
     producer: ProducerId,
@@ -248,6 +296,14 @@ export class DeltaCli {
     });
   }
 }
+
+export type MountedThread = {
+  threadId: ThreadId;
+  owner: string;
+  directory: string;
+  worktrees: { reference: WorktreeRef; name: string; directory: string }[];
+  ended: Promise<CommandError>;
+};
 
 export type DeltaCliOptions = {
   source: ProducerSource;

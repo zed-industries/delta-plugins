@@ -80,10 +80,17 @@ function stateThreadId(state: SessionState): ThreadId | null {
     case "active":
       return state.thread.tag === "ready" ? state.thread.threadId : state.thread.binding.threadId;
     case "paused":
-      return state.binding.threadId;
+      return state.mode === "joined" ? state.threadId : state.binding.threadId;
     case "unbound":
       return null;
   }
+}
+
+function statePublication(state: SessionState) {
+  if (state.tag === "unbound") return null;
+  if (state.tag === "paused") return state.mode === "shared" ? state.publication : null;
+  if (state.thread.tag !== "ready") return state.thread.publication;
+  return state.thread.mounts.tag === "checkouts" ? state.thread.mounts.publication : null;
 }
 
 describe("Session lifecycle", () => {
@@ -91,6 +98,7 @@ describe("Session lifecycle", () => {
     const restored = Session.restore(
       {
         tag: "paused",
+        mode: "shared",
         producerId: "session",
         publication: null,
         binding: { tag: "pending", threadId: "thread" },
@@ -134,6 +142,7 @@ describe("Session lifecycle", () => {
     const restored = Session.restore(
       {
         tag: "active",
+        mode: "shared",
         producerId: "session",
         publication: { organizationId: "org", organizationName: null, visibility: "private" },
         binding: { tag: "accepted", threadId: "thread", url: "https://delta.dev/join/thread" },
@@ -165,6 +174,7 @@ describe("Session lifecycle", () => {
     const restored = Session.restore(
       {
         tag: "active",
+        mode: "shared",
         producerId: "session",
         publication: { organizationId: "org", organizationName: null, visibility: "private" },
         binding: { tag: "accepted", threadId: "thread", url: null },
@@ -225,6 +235,7 @@ describe("Session lifecycle", () => {
     const restored = Session.restore(
       {
         tag: "active",
+        mode: "shared",
         producerId: "session",
         binding: { tag: "accepted", threadId: "thread", url: null },
         publication: { organizationId: "org", organizationName: null, visibility: "private" },
@@ -245,6 +256,7 @@ describe("Session lifecycle", () => {
     ]);
     expect(session.toSavedState()).toEqual({
       tag: "active",
+      mode: "shared",
       producerId: "session",
       publication: { organizationId: "org", organizationName: null, visibility: "private" },
       binding: { tag: "accepted", threadId: "thread", url: null },
@@ -328,11 +340,16 @@ describe("Session lifecycle", () => {
 
               case "connect_checkout": {
                 const state = runtime.session.state;
-                if (state.tag !== "active" || state.thread.tag !== "ready" || state.thread.watch.tag !== "live") {
+                if (
+                  state.tag !== "active" ||
+                  state.thread.tag !== "ready" ||
+                  state.thread.watch.tag !== "live" ||
+                  state.thread.mounts.tag !== "checkouts"
+                ) {
                   throw new Error("checkout started without a live watch");
                 }
                 const { watch } = state.thread;
-                expect(effect.publication).toEqual(state.publication);
+                expect(effect.publication).toEqual(state.thread.mounts.publication);
                 expect(watch.publication).toMatchObject({
                   organizationId: effect.publication.organizationId,
                   visibility: effect.publication.visibility,
@@ -349,6 +366,9 @@ describe("Session lifecycle", () => {
                 runtime.emittedDetaches.push(effect);
                 runtime.pendingDetaches.set(effect.opId, effect);
                 break;
+
+              case "mount_thread":
+                throw new Error("shared session should not emit mount_thread");
 
               case "cancel":
                 runtime.pendingCreates.delete(effect.opId);
@@ -391,7 +411,12 @@ describe("Session lifecycle", () => {
             expect(runtime.checkouts.size).toBe(0);
           }
 
-          if (event.tag === "share" && before.tag === "unbound" && after.tag === "active") {
+          if (
+            event.tag === "share" &&
+            before.tag === "unbound" &&
+            after.tag === "active" &&
+            after.thread.tag === "creating"
+          ) {
             expect(Object.keys(after.thread.checkouts)).toEqual([...new Set(event.checkoutDirectories ?? [])]);
           }
 
@@ -401,7 +426,8 @@ describe("Session lifecycle", () => {
             expect(stateThreadId(after)).toBe(beforeThreadId);
           }
 
-          if (before.tag !== "unbound" && before.publication !== null) {
+          const beforePublication = statePublication(before);
+          if (beforePublication !== null) {
             const rejectedDestination =
               before.tag === "active" &&
               before.thread.tag === "creating" &&
@@ -410,9 +436,7 @@ describe("Session lifecycle", () => {
               before.thread.opId === event.opId &&
               !event.result.ok &&
               !event.result.error.retryable;
-            expect(after.tag !== "unbound" && after.publication).toEqual(
-              rejectedDestination ? null : before.publication,
-            );
+            expect(statePublication(after)).toEqual(rejectedDestination ? null : beforePublication);
           }
 
           // Invariant 3: stale opId completions and stale timers are silently ignored.
@@ -503,15 +527,17 @@ describe("Session lifecycle", () => {
             }
           }
           const checkouts =
-            after.tag === "active" && after.thread.tag === "ready" ? Object.values(after.thread.checkouts) : [];
+            after.tag === "active" && after.thread.tag === "ready" && after.thread.mounts.tag === "checkouts"
+              ? Object.values(after.thread.mounts.checkouts)
+              : [];
           if (after.tag === "active" && checkouts.some((checkout) => checkout.tag === "opening")) {
             const { thread } = after;
-            if (thread.tag !== "ready" || thread.watch.tag !== "live") {
+            if (thread.tag !== "ready" || thread.watch.tag !== "live" || thread.mounts.tag !== "checkouts") {
               throw new Error("opening checkout lost its live watch");
             }
             expect(thread.watch.publication).toMatchObject({
-              organizationId: after.publication.organizationId,
-              visibility: after.publication.visibility,
+              organizationId: thread.mounts.publication.organizationId,
+              visibility: thread.mounts.publication.visibility,
             });
             expect(thread.watch.worktrees).not.toBeNull();
           }
@@ -605,10 +631,10 @@ describe("Session lifecycle", () => {
           if (!expected) {
             expect(after).toEqual(before);
           } else {
-            if (after.tag !== "active" || after.thread.tag !== "ready") {
+            if (after.tag !== "active" || after.thread.tag !== "ready" || after.thread.mounts.tag !== "checkouts") {
               throw new Error("expected a live checkout to finish detaching");
             }
-            expect(after.thread.checkouts[directory]?.tag).toBe(
+            expect(after.thread.mounts.checkouts[directory]?.tag).toBe(
               outcome === "ok" ? undefined : outcome === "transient" ? "detach_backoff" : "detach_blocked",
             );
           }
@@ -711,12 +737,13 @@ describe("Session lifecycle", () => {
             }
 
             case "watch_checkout_metadata": {
-              const watches = runtime.emittedWatches;
-              const opId = watches[action.pickIndex % watches.length];
               const state = runtime.session.state;
-              if (opId === undefined || state.tag !== "active") break;
+              if (state.tag !== "active" || state.thread.tag !== "ready" || state.thread.mounts.tag !== "checkouts")
+                break;
+              const { publication } = state.thread.mounts;
+              const opId = runtime.emittedWatches[action.pickIndex % runtime.emittedWatches.length];
+              if (opId === undefined) break;
 
-              dispatch({ tag: "thread_watch_update", opId, update: { tag: "live" } });
               dispatch({
                 tag: "thread_watch_update",
                 opId,
@@ -729,11 +756,11 @@ describe("Session lifecycle", () => {
                           action.update === "unknown_publication"
                             ? null
                             : {
-                                organizationId: state.publication.organizationId,
+                                organizationId: publication.organizationId,
                                 visibility:
                                   action.update === "matching_publication"
-                                    ? state.publication.visibility
-                                    : state.publication.visibility === "private"
+                                    ? publication.visibility
+                                    : publication.visibility === "private"
                                       ? "organization"
                                       : "private",
                               },
@@ -851,11 +878,13 @@ describe("Session lifecycle", () => {
             if (watch.tag === "connecting" || watch.tag === "live") {
               const { opId } = watch;
               dispatch({ tag: "thread_watch_update", opId, update: { tag: "live" } });
-              dispatch({
-                tag: "thread_watch_update",
-                opId,
-                update: { tag: "publication", publication: state.publication },
-              });
+              if (state.thread.mounts.tag === "checkouts") {
+                dispatch({
+                  tag: "thread_watch_update",
+                  opId,
+                  update: { tag: "publication", publication: state.thread.mounts.publication },
+                });
+              }
               dispatch({ tag: "thread_watch_update", opId, update: { tag: "worktrees", worktrees: [] } });
             }
           }
@@ -881,10 +910,12 @@ describe("Session lifecycle", () => {
         const finalState = runtime.session.state;
         if (finalState.tag === "active") {
           const { thread } = finalState;
-          if (thread.tag !== "ready") throw new Error("expected the thread to be ready after recovery");
+          if (thread.tag !== "ready" || thread.mounts.tag !== "checkouts") {
+            throw new Error("expected the thread to be ready after recovery");
+          }
           expect(thread).toMatchObject({ threadId: id, recording: { tag: "idle" } });
           expect(recorded).toEqual(history);
-          for (const [directory, checkout] of Object.entries(thread.checkouts)) {
+          for (const [directory, checkout] of Object.entries(thread.mounts.checkouts)) {
             if (checkout.tag !== "blocked" && checkout.tag !== "detach_blocked") {
               expect(checkout).toMatchObject({ tag: "mounted", reference: `worktree:${directory}` });
             }
@@ -892,6 +923,224 @@ describe("Session lifecycle", () => {
         }
       }),
       { numRuns: 500 },
+    );
+  });
+
+  test("recovers joined thread mounts across crashes, pauses, stale results, and restarts", () => {
+    const joinedActionArb = fc.oneof(
+      { weight: 2, arbitrary: fc.record({ tag: fc.constant("pause") }) },
+      { weight: 2, arbitrary: fc.record({ tag: fc.constant("resume") }) },
+      { weight: 2, arbitrary: fc.record({ tag: fc.constant("restart") }) },
+      { weight: 3, arbitrary: fc.record({ tag: fc.constant("advance_clock"), deltaMs: deltaMsArb }) },
+      {
+        weight: 5,
+        arbitrary: fc.record({
+          tag: fc.constant("complete_mount"),
+          pickIndex: fc.nat(10),
+          outcome: outcomeArb,
+          worktreeCount: fc.nat(3),
+        }),
+      },
+      {
+        weight: 3,
+        arbitrary: fc.record({ tag: fc.constant("mount_ended"), pickIndex: fc.nat(10), retryable: fc.boolean() }),
+      },
+      { weight: 1, arbitrary: fc.record({ tag: fc.constant("attach_checkout"), directory: directoryArb }) },
+      { weight: 1, arbitrary: fc.record({ tag: fc.constant("detach_checkout"), directory: directoryArb }) },
+    );
+
+    fc.assert(
+      fc.property(fc.array(joinedActionArb, { maxLength: 40 }), (actions) => {
+        const id = threadId("joined-thread");
+        const producer = producerId("joined-session");
+        let now = 1_000;
+        const clock = { now: () => now };
+
+        type TimerEffect = Extract<Effect, { tag: "schedule_timer" }>;
+        let saved: unknown = {
+          tag: "active",
+          mode: "joined",
+          producerId: producer,
+          threadId: id,
+          url: null,
+          cursor: { entryId: null, sequence: 1 },
+          owner: "owner-1",
+        };
+
+        const boot = () => {
+          const restored = Session.restore(saved, clock);
+          if (!restored.ok) throw new Error(restored.error);
+          return {
+            session: restored.value.session,
+            initialEffects: restored.value.effects,
+            emittedMounts: [] as OpId[],
+            liveMounts: new Map<OpId, "mounting" | "mounted">(),
+            pendingTimers: new Map<OpId, TimerEffect>(),
+          };
+        };
+
+        let runtime = boot();
+        const apply = (effects: Effect[]) => {
+          for (const effect of effects) {
+            switch (effect.tag) {
+              case "mount_thread":
+                expect(effect.threadId).toBe(id);
+                expect(effect.owner).toBe("owner-1");
+                runtime.emittedMounts.push(effect.opId);
+                runtime.liveMounts.set(effect.opId, "mounting");
+                break;
+
+              case "schedule_timer":
+                runtime.pendingTimers.set(effect.opId, effect);
+                break;
+
+              case "cancel":
+                runtime.liveMounts.delete(effect.opId);
+                runtime.pendingTimers.delete(effect.opId);
+                break;
+
+              case "create_thread":
+              case "connect_checkout":
+              case "detach_checkout":
+                throw new Error(`joined session should not emit ${effect.tag}`);
+
+              case "record_messages":
+              case "watch_thread":
+              case "deliver_remote_message":
+                break;
+            }
+          }
+        };
+
+        const dispatch = (event: SessionEvent) => {
+          const result = runtime.session.step(event);
+          saved = structuredClone(runtime.session.toSavedState());
+          apply(result.effects);
+
+          const state = runtime.session.state;
+          if (event.tag === "attach_checkout" || event.tag === "detach_checkout") {
+            expect(result.notices).toEqual([{ tag: "joined_checkouts_managed" }]);
+          }
+          if (state.tag === "paused") {
+            expect(runtime.liveMounts.size).toBe(0);
+            expect(runtime.pendingTimers.size).toBe(0);
+          } else if (state.tag === "active" && state.thread.tag === "ready" && state.thread.mounts.tag === "thread") {
+            const mount = state.thread.mounts.state;
+            const expectedLive =
+              mount.tag === "mounting" || mount.tag === "mounted" ? new Map([[mount.opId, mount.tag]]) : new Map();
+            expect(runtime.liveMounts).toEqual(expectedLive);
+          }
+        };
+
+        apply(runtime.initialEffects);
+
+        for (const action of actions) {
+          switch (action.tag) {
+            case "pause":
+              dispatch({ tag: "pause" });
+              break;
+
+            case "resume":
+              dispatch({ tag: "resume" });
+              break;
+
+            case "restart": {
+              const next = boot();
+              runtime = next;
+              apply(next.initialEffects);
+              break;
+            }
+
+            case "advance_clock":
+              now += action.deltaMs;
+              for (const [opId, timer] of [...runtime.pendingTimers]) {
+                if (timer.at <= now && runtime.pendingTimers.has(opId)) {
+                  runtime.pendingTimers.delete(opId);
+                  dispatch(timer.event);
+                }
+              }
+              break;
+
+            case "complete_mount": {
+              const opId = runtime.emittedMounts[action.pickIndex % runtime.emittedMounts.length];
+              if (opId === undefined) break;
+              if (runtime.liveMounts.get(opId) === "mounting") {
+                if (action.outcome === "ok") {
+                  runtime.liveMounts.set(opId, "mounted");
+                } else {
+                  runtime.liveMounts.delete(opId);
+                }
+              }
+              dispatch({
+                tag: "mount_thread_result",
+                opId,
+                result:
+                  action.outcome === "ok"
+                    ? { ok: true, value: { worktreeCount: action.worktreeCount } }
+                    : { ok: false, error: { code: "sync", retryable: action.outcome === "transient", reason: "err" } },
+              });
+              break;
+            }
+
+            case "mount_ended": {
+              const opId = runtime.emittedMounts[action.pickIndex % runtime.emittedMounts.length];
+              if (opId === undefined) break;
+              if (runtime.liveMounts.get(opId) === "mounted") {
+                runtime.liveMounts.delete(opId);
+              }
+              dispatch({
+                tag: "thread_mount_ended",
+                opId,
+                error: { code: "session_ended", retryable: action.retryable, reason: "ended" },
+              });
+              break;
+            }
+
+            case "attach_checkout":
+              dispatch({ tag: "attach_checkout", directory: action.directory });
+              break;
+
+            case "detach_checkout":
+              dispatch({ tag: "detach_checkout", directory: action.directory });
+              break;
+          }
+        }
+
+        // Heal transient mount faults and confirm convergence.
+        if (runtime.session.state.tag === "active") {
+          for (let i = 0; i < 10; i++) {
+            if (runtime.pendingTimers.size > 0) {
+              now = Math.max(now, ...[...runtime.pendingTimers.values()].map((timer) => timer.at));
+              for (const [opId, timer] of [...runtime.pendingTimers]) {
+                runtime.pendingTimers.delete(opId);
+                dispatch(timer.event);
+              }
+            }
+            for (const [opId, status] of [...runtime.liveMounts]) {
+              if (status === "mounting") {
+                runtime.liveMounts.set(opId, "mounted");
+                dispatch({ tag: "mount_thread_result", opId, result: { ok: true, value: { worktreeCount: 1 } } });
+              }
+            }
+            if (
+              runtime.pendingTimers.size === 0 &&
+              [...runtime.liveMounts.values()].every((tag) => tag === "mounted")
+            ) {
+              break;
+            }
+          }
+
+          const finalState = runtime.session.state;
+          if (
+            finalState.tag === "active" &&
+            finalState.thread.tag === "ready" &&
+            finalState.thread.mounts.tag === "thread"
+          ) {
+            expect(["mounted", "blocked"]).toContain(finalState.thread.mounts.state.tag);
+          }
+        }
+      }),
+      { numRuns: 300 },
     );
   });
 });

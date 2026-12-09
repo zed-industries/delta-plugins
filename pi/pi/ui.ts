@@ -14,10 +14,10 @@ import {
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { isRecord } from "../core/json.ts";
 import { threadUrlOf } from "../core/session.ts";
-import type { Failure, Notice, Publication, SessionState, ThreadState } from "../core/session.ts";
+import type { Failure, Notice, Publication, SessionState, ThreadMountState, ThreadState } from "../core/session.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;
-export type RetryCommand = "/delta-share" | "/delta-resume" | "/delta-setup" | "/delta-attach";
+export type RetryCommand = "/delta-share" | "/delta-join" | "/delta-resume" | "/delta-setup" | "/delta-attach";
 export type StatusBarOptions = { showUrl?: boolean };
 
 export type StatusBarComponent = Component & {
@@ -122,9 +122,9 @@ export function renderStatusBar(
       return undefined;
 
     case "paused": {
-      const audience = state.publication === null ? null : audienceLabel(state.publication);
+      const audience = stateAudience(state);
 
-      if (state.error !== null) {
+      if (state.mode === "shared" && state.error !== null) {
         const retry: RetryCommand = state.publication === null ? "/delta-share" : "/delta-resume";
         return [
           line(theme.fg("error", "✕"), audience, theme.fg("error", "Couldn't share")),
@@ -136,18 +136,25 @@ export function renderStatusBar(
     }
 
     case "active": {
-      const audience = audienceLabel(state.publication);
+      const audience = stateAudience(state);
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
-      const syncing = ({ upload, url, watch, checkouts }: Extract<ThreadState, { tag: "ready" }>): string[] => {
-        const checkout = checkoutStatus(checkouts, watch);
+      const syncing = ({ upload, url, watch, mounts }: Extract<ThreadState, { tag: "ready" }>): string[] => {
+        const mountStatus =
+          mounts.tag === "checkouts" ? checkoutStatus(mounts.checkouts, watch) : threadMountStatus(mounts.state);
         let status: string;
-        if (checkout !== null) {
+        if (mountStatus !== null) {
           const uploadError = upload?.tag === "failed" ? `${sep}${theme.fg("warning", "Upload failed")}` : "";
-          status = `${theme.fg(checkout.color, checkout.text)}${uploadError}`;
+          status = `${theme.fg(mountStatus.color, mountStatus.text)}${uploadError}`;
         } else if (upload?.tag === "failed") {
           status = theme.fg("warning", "Upload failed");
         } else {
-          const scope = Object.keys(checkouts).length === 0 ? " (conversation)" : "";
+          const conversationOnly =
+            mounts.tag === "checkouts"
+              ? Object.keys(mounts.checkouts).length === 0
+              : watch.tag === "live" && watch.worktrees !== null
+                ? watch.worktrees.length === 0
+                : mounts.state.tag === "mounted" && mounts.state.worktreeCount === 0;
+          const scope = conversationOnly ? " (conversation)" : "";
           const uploading = url === null && (upload?.tag === "queued" || upload?.tag === "uploading");
           status = uploading ? theme.fg("muted", `Uploading${scope}`) : theme.fg("success", `Syncing${scope}`);
         }
@@ -193,7 +200,7 @@ export function renderStatusBar(
 }
 
 function checkoutStatus(
-  checkouts: Extract<ThreadState, { tag: "ready" }>["checkouts"],
+  checkouts: Extract<Extract<ThreadState, { tag: "ready" }>["mounts"], { tag: "checkouts" }>["checkouts"],
   watch: Extract<ThreadState, { tag: "ready" }>["watch"],
 ): { color: "muted" | "warning"; text: string } | null {
   const entries = Object.entries(checkouts).map(([directory, checkout]) => ({
@@ -231,6 +238,44 @@ function checkoutStatus(
 
     case "opening":
       return { color: "muted", text: all ? "Starting repository sync" : `Starting ${names} sync` };
+  }
+}
+
+function threadMountStatus(state: ThreadMountState): { color: "muted" | "warning"; text: string } | null {
+  switch (state.tag) {
+    case "mounted":
+      return null;
+
+    case "mounting":
+      return { color: "muted", text: "Starting repository sync" };
+
+    case "backoff":
+      return { color: "warning", text: "Retrying repository sync" };
+
+    case "blocked":
+      return { color: "warning", text: "Repository not syncing" };
+  }
+}
+
+function stateAudience(state: Readonly<SessionState>): string | null {
+  switch (state.tag) {
+    case "unbound":
+      return null;
+
+    case "paused":
+      return state.mode === "shared" && state.publication !== null ? audienceLabel(state.publication) : null;
+
+    case "active":
+      if (state.thread.tag !== "ready") {
+        return audienceLabel(state.thread.publication);
+      }
+      if (state.thread.mounts.tag === "checkouts") {
+        return audienceLabel(state.thread.mounts.publication);
+      }
+      if (state.thread.watch.tag === "live" && state.thread.watch.publication !== null) {
+        return audienceLabel({ ...state.thread.watch.publication, organizationName: null });
+      }
+      return null;
   }
 }
 
@@ -328,6 +373,8 @@ const NOTICE_LEVEL = {
   checkout_detach_pending: "info",
   checkout_not_found: "info",
   detach_not_ready: "info",
+  thread_mount_failed: "warning",
+  joined_checkouts_managed: "info",
   session_unshared: "info",
   resume_no_destination: "error",
   already_syncing: "info",
@@ -376,6 +423,12 @@ export function formatNotice(notice: Notice): string {
 
     case "detach_not_ready":
       return "Start syncing this session before detaching a repository.";
+
+    case "thread_mount_failed":
+      return `Repository isn't syncing. ${formatFailure(notice.error, "/delta-resume")} Chat sync is unaffected.`;
+
+    case "joined_checkouts_managed":
+      return "This joined session's repositories are managed by Delta. Attach or detach repositories in Delta.";
 
     case "session_unshared":
       return "This session isn't syncing to Delta yet. Run /delta-share to start.";
@@ -447,6 +500,9 @@ export function formatFailure(error: Failure, retry: RetryCommand): string {
 
     case "not_visible":
       return "Delta can't access this session anymore. It may have been deleted or your access changed.";
+
+    case "invalid_reference":
+      return "That isn't a valid Delta thread link or ID.";
 
     case "not_shared":
       return "This session is no longer shared in Delta. Run /delta-share to share it again.";

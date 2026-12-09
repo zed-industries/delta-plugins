@@ -969,6 +969,140 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await pi.stop();
     }
   });
+
+  it("joins a shared thread into a mounted checkout, replays history, syncs edits, and recovers its mount", async () => {
+    const dirA = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-join-a-")));
+    const dirB = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-join-b-")));
+    tempDirs.push(dirA, dirB);
+    const repo = makeCheckout(dirA);
+    const mountPidFile = join(dirB, "mount.pid");
+    const wrapper = join(dirB, "delta-wrapper.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$2:$3" = "thread:mount" ] && [ "$7" != "--join" ]; then
+  echo $$ > ${shellQuote(mountPidFile)}
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const first = await startPi({ dir: repo, env: delta.env });
+    const second = await startPi({ dir: dirB, env: { ...delta.env, DELTA_CLI: wrapper } });
+    try {
+      const { sessionId: firstSessionId } = await first.client.getState();
+      await first.client.promptAndWait("Hello from session A");
+      await first.client.prompt(share);
+      await first.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      const threadId = delta.listThreads().find((thread) => thread.external_id === firstSessionId)!.id;
+      await waitUntil(() => transcript(delta, threadId).length === 2, "session A history recorded");
+
+      await second.client.promptAndWait("stay in previous session");
+      const beforeJoin = await second.client.getState();
+
+      await second.client.prompt(`/delta-join ${threadId}`);
+      await second.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+
+      const afterJoin = await second.client.getState();
+      expect(afterJoin.sessionId).not.toBe(beforeJoin.sessionId);
+      expect(afterJoin.sessionFile).toBeTruthy();
+
+      const header = JSON.parse(readFileSync(afterJoin.sessionFile!, "utf8").split("\n", 1)[0]!) as { cwd: string };
+      expect(realpathSync(header.cwd)).not.toBe(realpathSync(repo));
+      expect(readFileSync(join(header.cwd, "note.txt"), "utf8")).toBe("initial content\n");
+
+      await waitUntil(
+        () => readFileSync(afterJoin.sessionFile!, "utf8").includes("Hello from session A"),
+        "session A history replayed into joined session",
+      );
+
+      writeFileSync(join(header.cwd, "note.txt"), "edited in joined session\n");
+      await waitUntil(
+        () => readFileSync(join(repo, "note.txt"), "utf8") === "edited in joined session\n",
+        "joined checkout edit to sync back to session A",
+      );
+
+      await second.client.promptAndWait("Hello from joined session");
+      await waitUntil(() => transcript(delta, threadId).length === 4, "joined turn recorded without echoing history");
+      expect(transcript(delta, threadId)).toEqual([
+        "Hello from session A",
+        "Echo: Hello from session A",
+        "Hello from joined session",
+        "Echo: Hello from joined session",
+      ]);
+
+      await second.client.prompt("/delta-detach");
+      await waitUntil(
+        () =>
+          second
+            .notices()
+            .includes(
+              "Delta · This joined session's repositories are managed by Delta. Attach or detach repositories in Delta.",
+            ),
+        "joined detach notice",
+      );
+
+      await waitUntil(() => existsSync(mountPidFile), "joined mount pid recorded");
+      const beforePid = Number(readFileSync(mountPidFile, "utf8"));
+      process.kill(beforePid, "SIGTERM");
+      await second.waitForWidget([withUploadProgress("● Delta · Organization · Retrying repository sync")]);
+      await second.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      const afterPid = Number(readFileSync(mountPidFile, "utf8"));
+      expect(afterPid).not.toBe(beforePid);
+    } finally {
+      await second.stop();
+      await first.stop();
+    }
+  });
+
+  it("resumes a joined session via switchSession after Pi exits and Delta cleans up its checkout", async () => {
+    const dirA = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-join-resume-a-")));
+    const dirB = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-join-resume-b-")));
+    tempDirs.push(dirA, dirB);
+    const repo = makeCheckout(dirA);
+
+    const first = await startPi({ dir: repo, env: delta.env });
+    let joinedSessionFile: string;
+    let joinedCwd: string;
+    let threadId: string;
+    try {
+      const { sessionId: firstSessionId } = await first.client.getState();
+      await first.client.prompt(share);
+      await first.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      threadId = delta.listThreads().find((thread) => thread.external_id === firstSessionId)!.id;
+
+      const second = await startPi({ dir: dirB, env: delta.env });
+      try {
+        await second.client.prompt(`/delta-join ${threadId}`);
+        await second.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+        const joined = await second.client.getState();
+        joinedSessionFile = joined.sessionFile!;
+        joinedCwd = (JSON.parse(readFileSync(joinedSessionFile, "utf8").split("\n", 1)[0]!) as { cwd: string }).cwd;
+        expect(existsSync(joinedCwd)).toBe(true);
+      } finally {
+        await second.stop();
+      }
+
+      // Remove the temporary checkout folder if cleanup hasn't finished yet, simulating post-exit cleanup.
+      rmSync(joinedCwd, { recursive: true, force: true });
+      expect(existsSync(joinedCwd)).toBe(false);
+
+      const third = await startPi({ dir: dirB, env: delta.env });
+      try {
+        const switched = await third.client.switchSession(joinedSessionFile);
+        expect(switched.cancelled).toBe(false);
+        expect(existsSync(joinedCwd)).toBe(true);
+        await third.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+        await third.client.promptAndWait("resumed joined turn");
+        await waitUntil(() => transcript(delta, threadId).length === 2, "resumed joined turn recorded");
+      } finally {
+        await third.stop();
+      }
+    } finally {
+      await first.stop();
+    }
+  });
 });
 
 function makeCheckout(dir: string, name = "repo"): string {

@@ -216,6 +216,70 @@ describe("DeltaCli.watchThread", () => {
     ]);
     expect(error).toEqual({ code: "not_visible", reason: "Access changed", retryable: false });
   });
+
+  test("mounts a joined thread and passes --join only on explicit joins", async () => {
+    const cli = new DeltaCli({
+      source: "pi",
+      producerName: "Pi",
+      runProcess: async () => ({ tag: "exited", exitCode: 0, stdout: "", stderr: "" }),
+    });
+    const calls: string[][] = [];
+    const result = await cli.mountThread(
+      "https://delta.dev/join/thread_abc",
+      "owner-1",
+      { join: true },
+      (argv) => {
+        calls.push(argv);
+        return {
+          firstLine: Promise.resolve(
+            JSON.stringify({
+              operation: "mounted",
+              thread_id: "thread-1",
+              owner: "owner-1",
+              directory: "/mounts/thread-1",
+              worktrees: [{ reference: "w1#t=t1", name: "repo", directory: "/mounts/thread-1/repo", state: "mounted" }],
+            }),
+          ),
+          exited: Promise.resolve({ tag: "exited", exitCode: 1, stdout: "", stderr: "Delta restarted" }),
+        };
+      },
+      new AbortController().signal,
+    );
+
+    expect(calls).toEqual([
+      ["delta", "--json", "thread", "mount", "https://delta.dev/join/thread_abc", "--owner", "owner-1", "--join"],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.threadId).toBe("thread-1");
+    expect(result.value.directory).toBe("/mounts/thread-1");
+    expect(result.value.worktrees).toEqual([
+      { reference: "w1#t=t1", name: "repo", directory: "/mounts/thread-1/repo" },
+    ]);
+    expect(await result.value.ended).toEqual({
+      code: "checkout_disconnected",
+      retryable: true,
+      reason: "Delta restarted",
+    });
+
+    const remountCalls: string[][] = [];
+    const failed = await cli.mountThread(
+      "thread-1",
+      "owner-1",
+      { join: false },
+      (argv) => {
+        remountCalls.push(argv);
+        const stdout = JSON.stringify({ error: { code: "not_visible", message: "No access", retryable: false } });
+        return {
+          firstLine: Promise.resolve(stdout),
+          exited: Promise.resolve({ tag: "exited", exitCode: 1, stdout, stderr: "" }),
+        };
+      },
+      new AbortController().signal,
+    );
+    expect(remountCalls).toEqual([["delta", "--json", "thread", "mount", "thread-1", "--owner", "owner-1"]]);
+    expect(failed).toEqual({ ok: false, error: { code: "not_visible", reason: "No access", retryable: false } });
+  });
 });
 
 describe("DeltaCli.appendRecords", () => {

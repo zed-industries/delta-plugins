@@ -3,7 +3,7 @@ import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-age
 import { hyperlink, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "vitest";
 import { opId, producerId, Session, threadId } from "../core/index.ts";
-import type { Failure, Publication, ThreadState } from "../core/index.ts";
+import type { Failure, Publication, ReadyMounts, ThreadMountState } from "../core/index.ts";
 import { worktreeRef } from "../core/ids.ts";
 import { remoteMessageEntry } from "../pi/remote.ts";
 import {
@@ -166,7 +166,7 @@ describe("Delta Pi status bar and failure copy", () => {
     expect(renderStatusBar(session.state, plainTheme)).toEqual(["● Delta · Organization · Syncing (conversation)"]);
   });
 
-  test.each<{ checkouts: Extract<ThreadState, { tag: "ready" }>["checkouts"]; status: string }>([
+  test.each<{ checkouts: Extract<ReadyMounts, { tag: "checkouts" }>["checkouts"]; status: string }>([
     {
       checkouts: { "/repo": { tag: "waiting", reference: null, attempt: 1 } },
       status: "Starting repository sync",
@@ -235,7 +235,6 @@ describe("Delta Pi status bar and failure copy", () => {
       {
         tag: "active",
         producerId: producerId("p1"),
-        publication: orgPub,
         thread: {
           tag: "ready",
           threadId: threadId("t1"),
@@ -243,13 +242,70 @@ describe("Delta Pi status bar and failure copy", () => {
           url: null,
           watch: { tag: "live", count: 0, turn: null, opId: opId(1), publication: null, worktrees: null },
           upload: null,
-          checkouts,
+          mounts: { tag: "checkouts", publication: orgPub, checkouts },
         },
         cursor: { entryId: null, sequence: 1 },
       },
       plainTheme,
     );
     expect(lines).toEqual([`● Delta · Acme · ${status}`]);
+  });
+
+  test.each<{
+    mount: ThreadMountState;
+    publication: { organizationId: string; visibility: "private" | "organization" } | null;
+    worktrees: readonly ReturnType<typeof worktreeRef>[] | null;
+    expected: string;
+  }>([
+    {
+      mount: { tag: "mounting", opId: opId(2), attempt: 1 },
+      publication: null,
+      worktrees: null,
+      expected: "● Delta · Starting repository sync",
+    },
+    {
+      mount: { tag: "mounted", opId: opId(2), worktreeCount: 1 },
+      publication: { organizationId: "org_1", visibility: "organization" },
+      worktrees: null,
+      expected: "● Delta · Organization · Syncing",
+    },
+    {
+      mount: { tag: "mounted", opId: opId(2), worktreeCount: 0 },
+      publication: { organizationId: "org_1", visibility: "private" },
+      worktrees: [],
+      expected: "● Delta · Private · Syncing (conversation)",
+    },
+    {
+      mount: { tag: "backoff", opId: opId(2), attempt: 1 },
+      publication: null,
+      worktrees: null,
+      expected: "● Delta · Retrying repository sync",
+    },
+    {
+      mount: { tag: "blocked" },
+      publication: null,
+      worktrees: null,
+      expected: "● Delta · Repository not syncing",
+    },
+  ])("shows $expected for joined thread mount state", ({ mount, publication, worktrees, expected }) => {
+    const lines = renderStatusBar(
+      {
+        tag: "active",
+        producerId: producerId("p1"),
+        thread: {
+          tag: "ready",
+          threadId: threadId("t1"),
+          recording: { tag: "idle" },
+          url: null,
+          watch: { tag: "live", count: 0, turn: null, opId: opId(1), publication, worktrees },
+          upload: null,
+          mounts: { tag: "thread", owner: "owner-1", state: mount },
+        },
+        cursor: { entryId: null, sequence: 1 },
+      },
+      plainTheme,
+    );
+    expect(lines).toEqual([expected]);
   });
 
   test("uses the watched URL without hiding it when uploads fail", () => {
