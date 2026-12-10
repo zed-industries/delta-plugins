@@ -10,7 +10,7 @@ import type { CommandError, Effect, RemoteMessage, SavedThreadState, StepResult,
 import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { remoteDeliveryKey, remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
-import { readSessionState } from "./session-state.ts";
+import { readSessionState, tryLockSession } from "./session-state.ts";
 import { chooseDestination } from "./sharing.ts";
 import { advanceCursor, readTurnEntry, sequenceEntries, translateEntries, TURN_ENTRY } from "./transcript.ts";
 import type { TurnEntry } from "./transcript.ts";
@@ -48,16 +48,32 @@ export async function prepareJoinedResume(
   }
 
   const root = producerId(header.id);
-  const saved = (await readSessionState(root).catch(() => undefined))?.root;
-  if (saved?.mode !== "joined" || saved.tag !== "active") return;
+  try {
+    const lock = await tryLockSession(root);
+    if (lock === null) {
+      notify("Close the other Pi window before restoring this session's checkout.", "warning", ctx);
+      return;
+    }
 
-  const controller = new AbortController();
-  const result = await cli
-    .mountThread(saved.threadId, saved.owner, { join: false }, startCliStream, controller.signal)
-    .catch(checkoutProcessFailure);
-  controller.abort();
-  if (!result.ok) {
-    notify(`Couldn't restore the joined checkout before resuming (${result.error.reason}).`, "warning", ctx);
+    const controller = new AbortController();
+    try {
+      const saved = (await readSessionState(root))?.root;
+      if (saved?.mode !== "joined" || saved.tag !== "active") return;
+
+      const result = await cli.mountThread(
+        saved.threadId,
+        saved.owner,
+        { join: false },
+        startCliStream,
+        controller.signal,
+      );
+      if (!result.ok) throw new Error(result.error.reason);
+    } finally {
+      controller.abort();
+      await lock.close();
+    }
+  } catch (error: unknown) {
+    notify(`Couldn't restore the joined checkout before resuming (${errorMessage(error)}).`, "warning", ctx);
   }
 }
 

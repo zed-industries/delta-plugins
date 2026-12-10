@@ -1,6 +1,8 @@
 import { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { RpcClient } from "@earendil-works/pi-coding-agent";
 import type { RpcExtensionUIRequest, RpcExtensionUIResponse } from "@earendil-works/pi-coding-agent";
@@ -12,11 +14,12 @@ export type PiHandle = {
   widgetPlacement(key?: string): "aboveEditor" | "belowEditor" | undefined;
   notices(): string[];
   waitForWidget(expected: readonly (string | RegExp)[] | undefined, timeoutMs?: number): Promise<void>;
-  stop(): Promise<void>;
+  stop(signal?: "SIGKILL"): Promise<void>;
 };
 
 export type StartPiOptions = {
   dir: string;
+  home?: string;
   env?: Record<string, string>;
   sessionFile?: string;
   forkFrom?: string;
@@ -51,6 +54,8 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
     args,
     env: {
       ...options.env,
+      NODE_OPTIONS: `${options.env?.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ""} --import=${ISOLATED_HOME_URL}`,
+      PI_TEST_HOME: options.home ?? options.dir,
       PI_CODING_AGENT_DIR: agentDir,
       PI_OFFLINE: "1",
     },
@@ -97,7 +102,16 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
     },
-    stop: () => client.stop(),
+    async stop(signal) {
+      if (signal === undefined) {
+        await client.stop();
+      } else {
+        const child = rpcProcess(client);
+        const exited = once(child, "exit");
+        child.kill(signal);
+        await exited;
+      }
+    },
   };
 }
 
@@ -105,21 +119,13 @@ const REPO_ROOT = join(import.meta.dirname, "..", "..");
 const PI_CLI_PATH = join(REPO_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 const EXTENSION_PATH = join(REPO_ROOT, "pi", "index.ts");
 const FAUX_MODEL_PATH = join(import.meta.dirname, "faux-model.ts");
+const ISOLATED_HOME_URL = pathToFileURL(join(import.meta.dirname, "fixtures", "isolated-home.mjs")).href;
 
 async function promptWithSelections(client: RpcClient, prompt: string, selections: readonly string[]): Promise<void> {
   // The pinned RpcClient emits dialog requests but doesn't expose a way to send replies.
-  const transport: unknown = client;
-  if (
-    typeof transport !== "object" ||
-    transport === null ||
-    !("process" in transport) ||
-    !(transport.process instanceof ChildProcess) ||
-    !transport.process.stdin?.writable
-  ) {
-    throw new Error("Cannot write UI replies to Pi RPC");
-  }
+  const input = rpcProcess(client).stdin;
+  if (!input?.writable) throw new Error("Cannot write UI replies to Pi RPC");
 
-  const input = transport.process.stdin;
   let index = 0;
   let problem: string | undefined;
   let finishSelections!: () => void;
@@ -164,6 +170,14 @@ async function promptWithSelections(client: RpcClient, prompt: string, selection
   if (index !== selections.length) {
     throw new Error(`Pi only showed ${index} of ${selections.length} expected dialogs for ${prompt}`);
   }
+}
+
+function rpcProcess(client: RpcClient): ChildProcess {
+  const transport: unknown = client;
+  if (typeof transport === "object" && transport !== null && "process" in transport) {
+    if (transport.process instanceof ChildProcess) return transport.process;
+  }
+  throw new Error("Pi RPC process is not available");
 }
 
 function asExtensionUiRequest(event: unknown): RpcExtensionUIRequest | null {

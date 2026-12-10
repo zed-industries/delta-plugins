@@ -18,6 +18,8 @@ Run `/delta-join <link-or-thread-id>` to join an existing shared Delta thread in
 
 In a synced session, selecting an earlier point with `/tree` doesn't create a Delta fork until you submit a new prompt. Returning to an existing branch tip continues its thread. `/fork` and `/clone` create a Delta subthread as soon as the new Pi session opens, once the fork point is available in Delta. Forking changes the conversation, not the files in your checkout. If there's no Delta item to fork after, the new branch stays in Pi.
 
+Only one local Pi process can sync a saved session at a time. Use `/clone` or `pi --fork <session>` before prompting in a second window if you want it to sync separately. If the first window has closed, reopen the original session to resume syncing.
+
 Run `/delta-pause` to stop syncing while keeping the checkout in place. `/delta-resume` resumes in the same directory; if both copies changed, Delta saves your local edits to a recovery fork before restoring the shared files. Leaving an active joined session normally asks Delta to upload and remove its temporary checkouts in the background. Paused sessions, crashes, and failed uploads leave the files on disk.
 
 Run `/delta-attach <path>` after sharing to add another Git repository to the same thread. Relative paths resolve from Pi's working directory; this doesn't change that directory. Each repository needs a commit and a Git remote. If its `.delta/settings.json` names an organization, it must match the thread's destination. Pi reconnects interrupted mounts independently. Pausing or exiting releases Pi's mounts without deleting your files. Outside Git, or when a repository can't sync, Pi still syncs the conversation.

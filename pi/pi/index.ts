@@ -46,7 +46,7 @@ export default function delta(pi: ExtensionAPI): void {
     session = null;
     const forked = event.reason === "fork" || (event.reason === "startup" && process.argv.includes("--fork"));
     session = await DeltaPiSession.start(cli, pi, ctx, forked);
-    const thread = session.current;
+    const thread = currentThread();
 
     const { reason } = event;
     if (thread === null || forked || (reason !== "new" && reason !== "startup")) return;
@@ -200,9 +200,6 @@ export default function delta(pi: ExtensionAPI): void {
           return;
         }
 
-        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-        await writeFile(path, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
-        sessionFile = path;
         const root = producerId(newSessionId);
         statePath = sessionStatePath(root);
         await writeSessionState(root, {
@@ -218,6 +215,9 @@ export default function delta(pi: ExtensionAPI): void {
             owner,
           },
         });
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+        await writeFile(path, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
+        sessionFile = path;
 
         // Keep this initial mount open while Pi switches; session_start opens its own mount connection before returning.
         const { cancelled } = await ctx.switchSession(sessionFile);

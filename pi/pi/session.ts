@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { parseSessionEntries, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { entryId, producerId } from "../core/ids.ts";
@@ -10,7 +11,7 @@ import type { BranchRef, SavedSessionState } from "../core/session.ts";
 import type { ForkOrigin, ForkPoint } from "../core/thread.ts";
 import { HistoryIndex, ROOT } from "./history.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
-import { readSessionState, writeSessionState } from "./session-state.ts";
+import { readSessionState, tryLockSession, writeSessionState } from "./session-state.ts";
 import { boundThreadId, DeltaPiThread } from "./thread.ts";
 import { translateEntries } from "./transcript.ts";
 import { notify } from "./ui.ts";
@@ -42,17 +43,32 @@ export class DeltaPiSession {
     private readonly cli: DeltaCli,
     private readonly pi: ExtensionAPI,
     private readonly session: Session,
+    private readonly lock: FileHandle | null,
   ) {
     this.#history = new HistoryIndex(session.external?.copiedThrough ?? null);
   }
 
-  static async start(cli: DeltaCli, pi: ExtensionAPI, ctx: ExtensionContext, forked: boolean): Promise<DeltaPiSession> {
+  static async start(
+    cli: DeltaCli,
+    pi: ExtensionAPI,
+    ctx: ExtensionContext,
+    forked: boolean,
+  ): Promise<DeltaPiSession | null> {
     const root = producerId(ctx.sessionManager.getSessionId());
-    let saved: SavedSessionState | undefined;
+    let lock: FileHandle | null = null;
+    let session: DeltaPiSession | null = null;
     try {
-      saved = await readSessionState(root);
+      if (ctx.sessionManager.getSessionFile()) {
+        lock = await tryLockSession(root);
+        if (lock === null) {
+          notify("This session is open in another Pi window. Use /clone to sync separately.", "warning", ctx);
+          return null;
+        }
+      }
+
+      let saved = lock === null ? undefined : await readSessionState(root);
       const parentFile = ctx.sessionManager.getHeader()?.parentSession;
-      if (saved === undefined && forked && parentFile !== undefined) {
+      if (lock !== null && saved === undefined && forked && parentFile !== undefined) {
         const parent = await readPiFile(parentFile);
         const copiedThrough = ctx.sessionManager.getLeafId();
         const split = ctx.sessionManager.getBranch().findLast(({ id }) => parent.getEntry(id) !== undefined);
@@ -76,24 +92,28 @@ export class DeltaPiSession {
           }
         }
       }
-    } catch (error: unknown) {
-      warn(error, ctx);
-      throw error;
-    }
 
-    // TODO: Acquire an adapter-owned per-session lock so two Pi processes on the same session file can't write to Delta concurrently.
-    // TODO: Detect Delta-managed checkouts on startup and offer to continue the session as a subthread.
-    const clock = { now: () => Date.now() };
-    const restored = saved === undefined ? null : Session.restore(root, clock, saved);
-    const session = new DeltaPiSession(cli, pi, restored?.session ?? new Session(root, clock));
-    session.#history.update(ctx.sessionManager.getEntries());
-    session.#getOrCreateThreadAdapter(ROOT, root, ctx);
-    for (const { branch, producerId, result } of restored?.effects ?? []) {
-      await session.#getOrCreateThreadAdapter(branch, producerId, ctx).runRestoredEffects(result, ctx);
+      // TODO: Detect Delta-managed checkouts on startup and offer to continue the session as a subthread.
+      const clock = { now: () => Date.now() };
+      const restored = saved === undefined ? null : Session.restore(root, clock, saved);
+      session = new DeltaPiSession(cli, pi, restored?.session ?? new Session(root, clock), lock);
+      session.#history.update(ctx.sessionManager.getEntries());
+      session.#getOrCreateThreadAdapter(ROOT, root, ctx);
+      for (const { branch, producerId, result } of restored?.effects ?? []) {
+        await session.#getOrCreateThreadAdapter(branch, producerId, ctx).runRestoredEffects(result, ctx);
+      }
+      session.select(ctx);
+      session.#discoverForks(ctx);
+      return session;
+    } catch (error: unknown) {
+      if (session === null) {
+        await lock?.close();
+      } else {
+        await session.close(ctx);
+      }
+      warn(error, ctx);
+      return null;
     }
-    session.select(ctx);
-    session.#discoverForks(ctx);
-    return session;
   }
 
   get current(): DeltaPiThread | null {
@@ -171,14 +191,25 @@ export class DeltaPiSession {
   }
 
   async close(ctx: ExtensionContext): Promise<void> {
+    if (this.#closed) return;
+
     this.#closed = true;
     if (this.#retry !== null) {
       clearTimeout(this.#retry);
     }
-    await Promise.all([...this.#threadAdapters.values()].map((adapter) => adapter.close(ctx)));
-    await this.#syncing;
-    await this.#saving;
-    ctx.ui.setWidget("delta", undefined);
+    try {
+      const closed = await Promise.allSettled([...this.#threadAdapters.values()].map((adapter) => adapter.close(ctx)));
+      await this.#syncing;
+      await this.#saving;
+      for (const result of closed) {
+        if (result.status === "rejected") {
+          warn(result.reason, ctx);
+        }
+      }
+      ctx.ui.setWidget("delta", undefined);
+    } finally {
+      await this.lock?.close();
+    }
   }
 
   #observeHistory(ctx: ExtensionContext, leaf = ctx.sessionManager.getLeafId(), previousLeaf?: string | null): void {

@@ -54,7 +54,6 @@ export type ForkOrigin = {
 
 export type ThreadOrigin = { tag: "root"; publication: Publication } | { tag: "fork"; fork: ForkOrigin };
 
-// TODO: Add exclusive session ownership state so concurrent processes on the same session don't race on recording, mounts, or watches.
 export type ThreadState =
   | { tag: "unbound" }
   | {

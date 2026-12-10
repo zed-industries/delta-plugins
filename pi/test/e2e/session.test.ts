@@ -20,6 +20,7 @@ import { parseSavedSessionState } from "../../core/session.ts";
 import { startDelta } from "./delta.ts";
 import type { DeltaHandle, DeltaOrganization } from "./delta.ts";
 import { startPi } from "./pi.ts";
+import type { PiHandle } from "./pi.ts";
 
 const CONVERSATION_ONLY = "Syncing (conversation)";
 
@@ -92,6 +93,78 @@ describe("Pi + Delta E2E", () => {
       await expectPublication(delta, threadId, sessionId, "organization");
     } finally {
       await pi.stop();
+    }
+  });
+
+  it.each(["clean exit", "crash"] as const)("keeps one Delta writer and recovers the lock after a %s", async (exit) => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-lock-"));
+    tempDirs.push(dir);
+    const calls = join(dir, "contender-calls");
+    const wrapper = join(dir, "contender-delta.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+printf '%s\\n' "$*" >> ${shellQuote(calls)}
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const handles = new Set<PiHandle>();
+    try {
+      const owner = await startPi({ dir, env: delta.env });
+      handles.add(owner);
+      await owner.client.promptAndWait("before sharing");
+      const { sessionFile, sessionId } = await owner.client.getState();
+      await owner.client.prompt(share);
+      const syncStatus = withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`);
+      await owner.waitForWidget([syncStatus]);
+      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      const original = ["before sharing", "Echo: before sharing"];
+      await waitUntil(() => transcript(delta, threadId).length === original.length, "the original transcript");
+
+      if (exit === "clean exit") {
+        await owner.client.prompt("/delta-pause");
+        await owner.waitForWidget(["○ Delta · Organization · Paused"]);
+      }
+
+      const contender = await startPi({
+        dir: exit === "clean exit" ? join(dir, "other-profile") : dir,
+        home: dir,
+        sessionFile,
+        env: { ...delta.env, DELTA_CLI: wrapper },
+      });
+      handles.add(contender);
+      const lockNotice = "Delta · This session is open in another Pi window. Use /clone to sync separately.";
+      await waitUntil(() => contender.notices().includes(lockNotice), "the second process's lock notice");
+      await contender.client.promptAndWait("saved locally");
+      expect(await contender.client.getLastAssistantText()).toBe("Echo: saved locally");
+
+      await owner.stop(exit === "crash" ? "SIGKILL" : undefined);
+      handles.delete(owner);
+      await contender.client.promptAndWait("still local after the owner exits");
+      expect(existsSync(calls)).toBe(false);
+      expect(transcript(delta, threadId)).toEqual(original);
+      await contender.stop();
+      handles.delete(contender);
+
+      const reopened = await startPi({ dir, sessionFile, env: delta.env });
+      handles.add(reopened);
+      if (exit === "clean exit") {
+        await reopened.waitForWidget(["○ Delta · Organization · Paused"]);
+        await reopened.client.prompt("/delta-resume");
+      }
+      const expected = [
+        ...original,
+        "saved locally",
+        "Echo: saved locally",
+        "still local after the owner exits",
+        "Echo: still local after the owner exits",
+      ];
+      await waitUntil(() => transcript(delta, threadId).length >= expected.length, "the reopened recording");
+      expect(transcript(delta, threadId)).toEqual(expected);
+    } finally {
+      await Promise.all([...handles].map((pi) => pi.stop()));
     }
   });
 
