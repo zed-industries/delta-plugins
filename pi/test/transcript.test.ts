@@ -3,8 +3,9 @@ import { describe, expect, test } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { RecordingUpdate } from "../core/runtime/cli.ts";
 import type { RecordingCursor } from "../core/thread.ts";
-import { advanceCursor, sequenceEntries, translateEntries, TURN_ENTRY } from "../pi/transcript.ts";
+import { advanceCursor, readTurnEntry, sequenceEntries, translateEntries, TURN_ENTRY } from "../pi/transcript.ts";
 import type { TurnEntry } from "../pi/transcript.ts";
 
 type BashExecutionMessage = Extract<Extract<SessionEntry, { type: "message" }>["message"], { role: "bashExecution" }>;
@@ -22,6 +23,10 @@ function userEntry(id: string, content: UserMessage["content"]): SessionEntry {
     type: "message",
     message: { role: "user", content, timestamp: 1 },
   };
+}
+
+function marker(id: string, data: TurnEntry): SessionEntry {
+  return { ...baseEntry(id), type: "custom", customType: TURN_ENTRY, data };
 }
 
 function assistantEntry(id: string, content: AssistantMessage["content"]): SessionEntry {
@@ -309,49 +314,150 @@ describe("translateEntries", () => {
 });
 
 describe("sequenceEntries and advanceCursor", () => {
-  test("replays a saved claim with the same scope after losing a receipt, without claiming historical runs", () => {
-    const marker = (id: string, data: TurnEntry): SessionEntry => ({
-      ...baseEntry(id),
-      type: "custom",
-      customType: TURN_ENTRY,
-      data,
-    });
+  test("claims each saved turn in order, even after it finished, and replays a claim the same way", () => {
     const entries = [
-      marker("old-start", { tag: "start", id: "old" }),
-      userEntry("old-prompt", "historical prompt"),
-      marker("old-finish", { tag: "finish", id: "old", aborted: false }),
-      marker("live-start", { tag: "start", id: "live" }),
-      userEntry("live-prompt", "live prompt"),
-      marker("live-finish", { tag: "finish", id: "live", aborted: true }),
-      userEntry("next-prompt", "unscoped again"),
+      userEntry("before", "before any turn"),
+      marker("one-start", { tag: "start", id: "one" }),
+      userEntry("one-prompt", "first prompt"),
+      marker("one-finish", { tag: "finish", id: "one", aborted: false }),
+      marker("two-start", { tag: "start", id: "two" }),
+      userEntry("two-prompt", "second prompt"),
+      marker("two-finish", { tag: "finish", id: "two", aborted: true }),
+      userEntry("after", "unscoped again"),
     ];
-    const plan = (cursor: RecordingCursor, live: string | null) =>
+    const plan = (cursor: RecordingCursor) =>
       sequenceEntries(
         translateEntries(entries, entries.findIndex(({ id }) => id === cursor.entryId) + 1, CWD),
         cursor,
-        live,
+        true,
       );
     const initial: RecordingCursor = { entryId: null, sequence: 1 };
-    const first = plan(initial, "live");
+    const first = plan(initial);
     expect(first.needsAnotherPass).toBe(true);
     expect(first.records.map(({ sequence, turnSequence }) => [sequence, turnSequence])).toEqual([[1, undefined]]);
-    const pastHistory = advanceCursor(initial, first.records, 1);
-    const { claim, needsAnotherPass } = plan(pastHistory, "live");
-    if (claim === undefined) throw new Error("expected a live turn claim");
-    expect(needsAnotherPass).toBe(true);
+    const claimOne = plan(advanceCursor(initial, first.records, 1)).claim;
+    if (claimOne === undefined) throw new Error("expected the first turn's claim");
 
-    const { records: original, needsAnotherPass: afterClaim } = plan(claim, "live");
-    expect(afterClaim).toBe(false);
-    expect(original.map(({ sequence, turnSequence }) => [sequence, turnSequence])).toEqual([
+    const one = plan(claimOne);
+    expect(one.needsAnotherPass).toBe(true);
+    expect(one.records.map(({ sequence, turnSequence }) => [sequence, turnSequence])).toEqual([
       [2, 2],
       [3, 2],
       [4, 2],
-      [5, undefined],
     ]);
-    expect(plan(structuredClone(claim), null).records).toEqual(original);
-    for (let count = 0; count <= original.length; count++) {
-      expect(plan(advanceCursor(claim, original, count), null).records).toEqual(original.slice(count));
+    expect(plan(structuredClone(claimOne)).records).toEqual(one.records);
+    for (let count = 0; count < one.records.length; count++) {
+      expect(plan(advanceCursor(claimOne, one.records, count)).records).toEqual(one.records.slice(count));
     }
+
+    const claimTwo = plan(advanceCursor(claimOne, one.records, one.records.length)).claim;
+    if (claimTwo === undefined) throw new Error("expected the second turn's claim");
+    const two = plan(claimTwo);
+    expect(two.needsAnotherPass).toBe(false);
+    expect(two.records.map(({ sequence, turnSequence }) => [sequence, turnSequence])).toEqual([
+      [5, 5],
+      [6, 5],
+      [7, 5],
+      [8, undefined],
+    ]);
+  });
+
+  test("never claims a turn while finishing a recorded one", () => {
+    const entries = [
+      marker("start", { tag: "start", id: "turn" }),
+      userEntry("prompt", "prompt"),
+      marker("finish", { tag: "finish", id: "turn", aborted: false }),
+    ];
+    const { records, claim } = sequenceEntries(translateEntries(entries, 0, CWD), { entryId: null, sequence: 1 });
+    expect(claim).toBeUndefined();
+    expect(records.map(({ update }) => update.sessionUpdate)).toEqual(["user_message"]);
+  });
+
+  test("scopes every turn's records to that turn, however late or partially the recorder catches up", () => {
+    const turnArb = fc.record({ scoped: fc.boolean(), replies: fc.integer({ min: 0, max: 3 }) });
+    const passArb = fc.record({ saved: fc.nat(), acknowledged: fc.integer({ min: 0, max: 6 }) });
+
+    fc.assert(
+      fc.property(
+        fc.array(turnArb, { minLength: 1, maxLength: 6 }),
+        fc.array(passArb, { maxLength: 30 }),
+        (turns, passes) => {
+          // Each Pi run saves a start, its prompt and replies, then a finish; an
+          // unscoped turn models a prompt saved outside a run.
+          const entries: SessionEntry[] = [];
+          const expectedTurn = new Map<string, string | null>();
+          turns.forEach(({ scoped, replies }, t) => {
+            const id = `t${t}`;
+            const replyEntries = Array.from({ length: replies }, (_, r) => {
+              expectedTurn.set(`reply ${t}-${r}`, scoped ? id : null);
+              return assistantEntry(`${id}-reply${r}`, [{ type: "text", text: `reply ${t}-${r}` }]);
+            });
+            const run = [userEntry(`${id}-prompt`, `prompt ${t}`), ...replyEntries];
+            entries.push(
+              ...(scoped
+                ? [
+                    marker(`${id}-start`, { tag: "start", id }),
+                    ...run,
+                    marker(`${id}-finish`, { tag: "finish", id, aborted: false }),
+                  ]
+                : run),
+            );
+          });
+
+          const delivered = new Map<number, string>();
+          const startOf = new Map<number, string>();
+          let cursor: RecordingCursor = { entryId: null, sequence: 1 };
+          let saved = 0;
+
+          function pass(savedCount: number, acknowledged: number): void {
+            const visible = entries.slice(0, savedCount);
+            for (;;) {
+              const startIndex = visible.findIndex(({ id }) => id === cursor.entryId) + 1;
+              const { records, claim, needsAnotherPass } = sequenceEntries(
+                translateEntries(visible, startIndex, CWD),
+                cursor,
+                true,
+              );
+              if (claim !== undefined) {
+                const start = visible.slice(startIndex).find((entry) => readTurnEntry(entry)?.tag === "start");
+                startOf.set(claim.turn!.sequence, readTurnEntry(start!)!.id);
+                cursor = claim;
+                continue;
+              }
+              const sent = records.slice(0, acknowledged);
+              for (const record of sent) {
+                const payload = JSON.stringify([record.turnSequence, record.update]);
+                // Delta deduplicates a resent sequence, which must carry the same record.
+                expect(delivered.get(record.sequence) ?? payload).toBe(payload);
+                delivered.set(record.sequence, payload);
+              }
+              cursor = advanceCursor(cursor, records, sent.length);
+              // A partial receipt ends the pass; the next one retries from the cursor.
+              if (sent.length < records.length || !needsAnotherPass) return;
+            }
+          }
+
+          // The recorder runs at arbitrary points while Pi keeps saving, often
+          // after a run has already finished.
+          for (const { saved: more, acknowledged } of passes) {
+            saved = Math.min(entries.length, saved + (more % 4));
+            pass(saved, acknowledged);
+          }
+          pass(entries.length, Number.MAX_SAFE_INTEGER);
+
+          const replies = [...delivered.values()]
+            .map((payload) => JSON.parse(payload) as [number | null, RecordingUpdate])
+            .filter(([, update]) => update.sessionUpdate === "agent_message");
+          expect(replies).toHaveLength(expectedTurn.size);
+          for (const [turnSequence, update] of replies) {
+            const text = JSON.stringify(update);
+            const reply = [...expectedTurn.keys()].find((key) => text.includes(JSON.stringify(key)));
+            expect(reply).toBeDefined();
+            expect(turnSequence === null ? null : startOf.get(turnSequence)).toBe(expectedTurn.get(reply!));
+          }
+        },
+      ),
+    );
   });
 
   test("converges to the exact deterministic record stream across arbitrary partial batch failures", () => {

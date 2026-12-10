@@ -683,7 +683,7 @@ export class DeltaPiThread {
       const { records, claim, needsAnotherPass } = sequenceEntries(
         translated,
         cursor,
-        effect.tag === "record_messages" ? this.#liveTurnId : null,
+        effect.tag === "record_messages",
       );
       if (claim !== undefined) return { cursor: claim, needsAnotherPass, result: { ok: true, value: undefined } };
       const outcome = await this.#cli.appendRecords(effect.threadId, effect.producerId, records, signal);

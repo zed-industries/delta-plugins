@@ -467,6 +467,66 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     }
   });
 
+  it("records a turn that finishes while an earlier append is still in flight", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-late-turn-"));
+    tempDirs.push(dir);
+    const blocked = join(dir, "appends-blocked");
+    const appending = join(dir, "append-waiting");
+    const wrapper = join(dir, "delta-blocking-wrapper.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$2:$3" = "thread:append" ] && [ -f ${shellQuote(blocked)} ]; then
+  : > ${shellQuote(appending)}
+  while [ -f ${shellQuote(blocked)} ]; do sleep 0.05; done
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper } });
+
+    try {
+      await pi.client.promptAndWait("first");
+      const { sessionId } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await waitUntil(
+        () => delta.listThreads().some((thread) => thread.external_id === sessionId),
+        "the shared thread",
+      );
+      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await pi.client.promptAndWait("second");
+      await waitUntil(() => transcript(delta, threadId).includes("Echo: second"), "a recorded turn");
+
+      // The second turn's records are in flight when the third turn starts and finishes.
+      writeFileSync(blocked, "");
+      await pi.client.promptAndWait("third");
+      await waitUntil(() => existsSync(appending), "the blocked append");
+      await pi.client.promptAndWait("fourth");
+      rmSync(blocked);
+
+      const expected = [
+        "first",
+        "Echo: first",
+        "second",
+        "Echo: second",
+        "third",
+        "Echo: third",
+        "fourth",
+        "Echo: fourth",
+      ];
+      await waitUntil(
+        () =>
+          threadStatus(delta, threadId, sessionId).producer?.turn?.status === "finished" &&
+          transcript(delta, threadId).includes("fourth"),
+        "the late turns in Delta",
+      );
+      expect(transcript(delta, threadId)).toEqual(expected);
+    } finally {
+      await pi.stop();
+    }
+  });
+
   it("catches up a branch made while the Delta extension was inactive", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-offline-branch-"));
     tempDirs.push(dir);

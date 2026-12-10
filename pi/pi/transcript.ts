@@ -49,7 +49,7 @@ export function translateEntries(entries: readonly SessionEntry[], startIndex: n
 export function sequenceEntries(
   entries: readonly EntryRecords[],
   cursor: RecordingCursor,
-  liveTurnId: string | null = null,
+  claimTurns = false,
 ): { records: SequencedRecord[]; claim?: RecordingCursor; needsAnotherPass: boolean } {
   const records: SequencedRecord[] = [];
   let sequence = cursor.sequence;
@@ -57,9 +57,11 @@ export function sequenceEntries(
 
   for (const entry of entries) {
     const turn = entry.turn;
-    if (turn?.tag === "start" && scope?.id !== turn.id && liveTurnId === turn.id) {
-      // Only a live run claims the thread. Commit the choice separately so a
-      // retry can never reuse the start's sequence for a different record.
+    if (turn?.tag === "start" && scope?.id !== turn.id && claimTurns) {
+      // Pi saves a start marker only while syncing, so every one names a run
+      // to claim, even one that finished before the recorder reached it.
+      // Commit the choice separately so a retry can never reuse the start's
+      // sequence for a different record.
       if (records.length > 0) return { records, needsAnotherPass: true };
       return { records, claim: { ...cursor, turn: { id: turn.id, sequence } }, needsAnotherPass: true };
     }
