@@ -37,23 +37,26 @@ import type { RemoteDisplay } from "./remote.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;
 export type RetryCommand = "/delta-share" | "/delta-join" | "/delta-resume" | "/delta-setup" | "/delta-attach";
-export type StatusBarOptions = { showUrl?: boolean };
+export type StatusBarOptions = { showUrl?: boolean; browsingHistory?: boolean };
 
 export type StatusBarComponent = Component & {
-  update(state: Readonly<ThreadState>): void;
+  update(state: Readonly<ThreadState>, browsingHistory: boolean): void;
 };
 
 export function createStatusBarComponent(
   initialState: Readonly<ThreadState>,
   tui: Pick<TUI, "mode" | "requestRender">,
   theme: StatusBarTheme,
-  supportsHyperlinks: boolean = getCapabilities().hyperlinks,
+  options: { supportsHyperlinks?: boolean; browsingHistory?: boolean } = {},
 ): StatusBarComponent {
+  const supportsHyperlinks = options.supportsHyperlinks ?? getCapabilities().hyperlinks;
   let state = initialState;
+  let browsingHistory = options.browsingHistory ?? false;
 
   return {
-    update(next) {
+    update(next, nextBrowsingHistory) {
       state = next;
+      browsingHistory = nextBrowsingHistory;
       tui.requestRender();
     },
 
@@ -62,12 +65,12 @@ export function createStatusBarComponent(
       const url = threadUrlOf(state);
 
       if (tui.mode !== "fullscreen" && !supportsHyperlinks) {
-        const lines = renderStatusBar(state, theme, { showUrl: true });
+        const lines = renderStatusBar(state, theme, { showUrl: true, browsingHistory });
         if (lines === undefined) return [];
         return lines.flatMap((line) => wrapTextWithAnsi(line, innerWidth).map((wrapped) => ` ${wrapped}`));
       }
 
-      const lines = renderStatusBar(state, theme);
+      const lines = renderStatusBar(state, theme, { browsingHistory });
       if (lines === undefined) return [];
 
       const [firstLine = "", ...restLines] = lines;
@@ -125,9 +128,12 @@ export function renderStatusBar(
         }
       } else if (watch.tag === "unavailable") {
         parts.push(theme.fg("warning", "Activity unavailable"));
-      } else if (watch.tag === "backoff" || watch.attempt > 1) {
+      } else if (watch.tag === "backoff" || (watch.tag === "connecting" && watch.attempt > 1)) {
         parts.push(theme.fg("muted", "Activity retrying"));
       }
+    }
+    if (options?.browsingHistory) {
+      parts.push(theme.fg("muted", "Prompt here to fork"));
     }
     if (url !== null) {
       parts.push(theme.fg("accent", hyperlink(url, url)));
@@ -147,7 +153,7 @@ export function renderStatusBar(
       const audience = stateAudience(state);
 
       if (state.mode === "shared" && state.error !== null) {
-        const retry: RetryCommand = state.publication === null ? "/delta-share" : "/delta-resume";
+        const retry: RetryCommand = state.origin === null ? "/delta-share" : "/delta-resume";
         return [
           line(theme.fg("error", "✕"), audience, theme.fg("error", "Couldn't share")),
           theme.fg("muted", formatFailure(state.error, retry)),
@@ -286,14 +292,14 @@ function stateAudience(state: Readonly<ThreadState>): string | null {
       return null;
 
     case "paused":
-      return state.mode === "shared" && state.publication !== null ? audienceLabel(state.publication) : null;
+      return state.mode === "shared" && state.origin?.tag === "root" ? audienceLabel(state.origin.publication) : null;
 
     case "active":
       if (state.thread.tag !== "ready") {
-        return audienceLabel(state.thread.publication);
+        return state.thread.origin.tag === "root" ? audienceLabel(state.thread.origin.publication) : null;
       }
-      if (state.thread.mounts.tag === "checkouts") {
-        return audienceLabel(state.thread.mounts.publication);
+      if (state.thread.mounts.tag === "checkouts" && state.thread.mounts.origin.tag === "root") {
+        return audienceLabel(state.thread.mounts.origin.publication);
       }
       if (state.thread.watch.tag === "live" && state.thread.watch.publication !== null) {
         return audienceLabel({ ...state.thread.watch.publication, organizationName: null });

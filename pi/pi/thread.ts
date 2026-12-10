@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { OpId, ThreadId, WorktreeRef } from "../core/ids.ts";
+import { access, open } from "node:fs/promises";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { producerId } from "../core/ids.ts";
+import type { OpId, ProducerId, ThreadId, WorktreeRef } from "../core/ids.ts";
 import { isNonEmptyString, isRecord } from "../core/json.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
-import { parseSavedThreadState, Thread } from "../core/thread.ts";
-import type { CommandError, Effect, SavedThreadState, ThreadEvent } from "../core/thread.ts";
+import type { Session, SessionThreadEvent } from "../core/session.ts";
+import type { CommandError, Effect, RemoteMessage, SavedThreadState, StepResult, ThreadEvent } from "../core/thread.ts";
 import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
-import { remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
+import { remoteDeliveryKey, remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
+import { readSessionState } from "./session-state.ts";
 import { chooseDestination } from "./sharing.ts";
 import { advanceCursor, readTurnEntry, sequenceEntries, translateEntries, TURN_ENTRY } from "./transcript.ts";
 import type { TurnEntry } from "./transcript.ts";
@@ -19,6 +19,18 @@ import type { StatusBarComponent } from "./ui.ts";
 
 const INITIAL_MOUNT_WAIT_MS = 2_000;
 const RELEASE_REQUEST_MS = 750;
+
+type ThreadView = "hidden" | "history" | "live";
+
+type BranchThreadOptions = {
+  producerId: ProducerId;
+  session: Session;
+  entries: (ctx: ExtensionContext) => readonly SessionEntry[] | null;
+  progressed: (becameActive: boolean, ctx: ExtensionContext) => void;
+  confirmShare: (ctx: ExtensionContext, signal: AbortSignal) => Promise<boolean>;
+  scheduleSave: (ctx: ExtensionContext) => void;
+  flushSave: () => Promise<boolean>;
+};
 
 export async function prepareJoinedResume(
   cli: DeltaCli,
@@ -35,26 +47,13 @@ export async function prepareJoinedResume(
     // Delta removes temporary joined checkouts after exit; remount before Pi validates cwd.
   }
 
-  let raw: string;
-  try {
-    raw = await readFile(threadStatePath(header.id), "utf8");
-  } catch {
-    return;
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return;
-  }
-
-  const saved = parseSavedThreadState(parsed);
-  if (!saved.ok || saved.value.mode !== "joined" || saved.value.tag !== "active") return;
+  const root = producerId(header.id);
+  const saved = (await readSessionState(root).catch(() => undefined))?.root;
+  if (saved?.mode !== "joined" || saved.tag !== "active") return;
 
   const controller = new AbortController();
   const result = await cli
-    .mountThread(saved.value.threadId, saved.value.owner, { join: false }, startCliStream, controller.signal)
+    .mountThread(saved.threadId, saved.owner, { join: false }, startCliStream, controller.signal)
     .catch(checkoutProcessFailure);
   controller.abort();
   if (!result.ok) {
@@ -63,65 +62,74 @@ export async function prepareJoinedResume(
 }
 
 export class DeltaPiThread {
-  #thread: Thread;
   #cli: DeltaCli;
-  #statePath: string;
   #pi: ExtensionAPI;
   #liveTurnId: string | null = null;
   #remoteKeys: Set<string>;
+  #pendingRemote = new Map<string, RemoteMessage>();
   #handles = new Map<OpId, () => void>();
   #statusBar: StatusBarComponent | null = null;
-  #pendingSave: { state: SavedThreadState; ctx: ExtensionContext } | null = null;
-  #saving: Promise<void> | null = null;
   #initialMountReady: Promise<void> | null = null;
-  #lastSaveSucceeded = true;
   #closed = false;
+  #view: ThreadView = "hidden";
+  #branch: BranchThreadOptions;
 
-  private constructor(thread: Thread, cli: DeltaCli, statePath: string, pi: ExtensionAPI, remoteKeys: Set<string>) {
-    this.#thread = thread;
+  constructor(cli: DeltaCli, pi: ExtensionAPI, ctx: ExtensionContext, branch: BranchThreadOptions) {
     this.#cli = cli;
-    this.#statePath = statePath;
     this.#pi = pi;
-    this.#remoteKeys = remoteKeys;
+    this.#branch = branch;
+    this.#remoteKeys = remoteMessageKeys(branch.entries(ctx) ?? []);
   }
 
-  static async start(cli: DeltaCli, pi: ExtensionAPI, ctx: ExtensionContext): Promise<DeltaPiThread> {
-    // TODO: Acquire an adapter-owned per-session lock so two Pi processes on the same session file can't write to Delta concurrently.
-    // TODO: Detect Delta-managed checkouts on startup and offer to continue the session as a subthread.
-    const clock = { now: () => Date.now() };
-    const statePath = threadStatePath(ctx.sessionManager.getSessionId());
-    const restored = await restoreThread(statePath, clock, ctx);
-
-    const keys = remoteMessageKeys(ctx.sessionManager.getEntries());
-    const instance = new DeltaPiThread(restored?.thread ?? new Thread(clock), cli, statePath, pi, keys);
-    instance.#updateStatusBar(ctx);
-
-    if (restored !== null) {
-      // The old Pi run cannot finish a turn after this session is reopened.
-      const last = ctx.sessionManager.getEntries().findLast((entry) => readTurnEntry(entry) !== null);
-      const turn = last === undefined ? null : readTurnEntry(last);
-      if (turn?.tag === "start") {
-        instance.#writeTurn({ tag: "finish", id: turn.id, aborted: true }, ctx);
-      }
-      void instance.#runEffects(restored.effects, ctx);
-      if (instance.#initialMountReady !== null) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          instance.#initialMountReady,
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, INITIAL_MOUNT_WAIT_MS);
-            timer.unref();
-          }),
-        ]);
-        clearTimeout(timer);
-      }
+  async runRestoredEffects(effects: StepResult, ctx: ExtensionContext): Promise<void> {
+    // The old Pi run cannot finish a turn after this session is reopened.
+    const entries = this.#branch.entries(ctx) ?? [];
+    const last = entries.findLast((entry) => readTurnEntry(entry) !== null);
+    const turn = last === undefined ? null : readTurnEntry(last);
+    if (turn?.tag === "start" && entries.at(-1)?.id === ctx.sessionManager.getLeafId()) {
+      this.#writeTurn({ tag: "finish", id: turn.id, aborted: true }, ctx);
     }
 
-    return instance;
+    this.run(effects, ctx);
+    if (this.#initialMountReady !== null) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        this.#initialMountReady,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, INITIAL_MOUNT_WAIT_MS);
+          timer.unref();
+        }),
+      ]);
+      clearTimeout(timer);
+    }
+  }
+
+  get #state() {
+    return this.#branch.session.threadState(this.#branch.producerId);
+  }
+
+  savedState(): SavedThreadState | null {
+    return this.#branch.session.savedThreadState(this.#branch.producerId);
+  }
+
+  get acceptsMessages(): boolean {
+    return this.#view === "live";
+  }
+
+  setView(view: ThreadView, ctx: ExtensionContext): void {
+    if (this.#view === view) return;
+
+    this.#view = view;
+    if (view === "hidden") {
+      this.#statusBar = null;
+    } else {
+      this.#updateStatusBar(ctx);
+      this.#deliverPendingRemote(ctx);
+    }
   }
 
   startTurn(ctx: ExtensionContext): void {
-    if (this.#closed || this.#liveTurnId !== null || this.#thread.state.tag !== "active") return;
+    if (this.#closed || this.#liveTurnId !== null || this.#state.tag !== "active") return;
     const id = randomUUID();
     if (this.#writeTurn({ tag: "start", id }, ctx)) {
       this.#liveTurnId = id;
@@ -152,16 +160,16 @@ export class DeltaPiThread {
     }
   }
 
-  planShare(explicitDestination: boolean): ReturnType<Thread["planShare"]> {
-    return this.#thread.planShare(explicitDestination);
+  planShare(explicitDestination: boolean): ReturnType<Session["planShare"]> {
+    return this.#branch.session.planShare(this.#branch.producerId, explicitDestination);
   }
 
-  threadLink(): ReturnType<Thread["threadLink"]> {
-    return this.#thread.threadLink();
+  threadLink(): ReturnType<Session["threadLink"]> {
+    return this.#branch.session.threadLink(this.#branch.producerId);
   }
 
   joinedThread(): { threadId: ThreadId; url: string | null } | null {
-    const state = this.#thread.state;
+    const state = this.#state;
     if (state.tag === "paused" && state.mode === "joined") {
       return { threadId: state.threadId, url: state.url };
     }
@@ -172,7 +180,7 @@ export class DeltaPiThread {
   }
 
   checkoutDirectories(): string[] {
-    const current = this.#thread.state;
+    const current = this.#state;
     const state = current.tag === "choosing_destination" ? current.previous : current;
     if (state.tag === "unbound") return [];
     if (state.tag === "paused") return state.mode === "shared" ? Object.keys(state.checkouts) : [];
@@ -183,7 +191,7 @@ export class DeltaPiThread {
   }
 
   checkoutDirectory(reference: WorktreeRef): string | null {
-    const state = this.#thread.state;
+    const state = this.#state;
     if (this.#closed || state.tag !== "active" || state.thread.tag !== "ready") return null;
 
     const { mounts, watch } = state.thread;
@@ -200,11 +208,37 @@ export class DeltaPiThread {
     return directories.length === 1 ? directories[0]! : null;
   }
 
-  dispatch(event: ThreadEvent, ctx: ExtensionContext): void {
+  dispatch(event: SessionThreadEvent, ctx: ExtensionContext): void {
     if (this.#closed) return;
 
-    const { effects, notices } = this.#thread.step(event);
-    this.#scheduleSave(ctx);
+    const mayAdvance =
+      event.tag === "create_thread_result" ||
+      event.tag === "record_messages_result" ||
+      event.tag === "resume" ||
+      event.tag === "share" ||
+      event.tag === "choose_destination_result";
+    const before = mayAdvance ? this.savedState() : null;
+    const result = this.#branch.session.stepThread(this.#branch.producerId, event);
+    if (result === undefined) return;
+
+    this.run(result, ctx);
+    if (mayAdvance) {
+      const after = this.savedState();
+      const becameActive = before?.tag !== "active" && after?.tag === "active";
+      if (
+        becameActive ||
+        boundThreadId(before) !== boundThreadId(after) ||
+        before?.cursor.entryId !== after?.cursor.entryId
+      ) {
+        this.#branch.progressed(becameActive, ctx);
+      }
+    }
+  }
+
+  run({ effects, notices }: StepResult, ctx: ExtensionContext): void {
+    if (this.#closed) return;
+
+    this.#branch.scheduleSave(ctx);
     this.#updateStatusBar(ctx);
 
     for (const notice of notices) {
@@ -220,7 +254,10 @@ export class DeltaPiThread {
     this.#closed = true;
 
     try {
-      await this.#runEffects(this.#thread.step({ tag: "close" }).effects, ctx);
+      const result = this.#branch.session.stepThread(this.#branch.producerId, { tag: "close" });
+      if (result !== undefined) {
+        await this.#runEffects(result.effects, ctx);
+      }
     } finally {
       for (const cancel of this.#handles.values()) {
         cancel();
@@ -228,21 +265,25 @@ export class DeltaPiThread {
       this.#handles.clear();
 
       this.#statusBar = null;
-      ctx.ui.setWidget("delta", undefined);
-      await this.#saving;
+      if (this.#view !== "hidden") {
+        ctx.ui.setWidget("delta", undefined);
+      }
     }
   }
 
   #updateStatusBar(ctx: ExtensionContext): void {
-    const state = this.#thread.state;
+    if (this.#view === "hidden") return;
+
+    const state = this.#state;
     if (state.tag === "unbound") {
       this.#statusBar = null;
       ctx.ui.setWidget("delta", undefined);
       return;
     }
 
+    const browsingHistory = this.#view === "history";
     if (this.#statusBar !== null) {
-      this.#statusBar.update(state);
+      this.#statusBar.update(state, browsingHistory);
       return;
     }
 
@@ -250,7 +291,7 @@ export class DeltaPiThread {
     ctx.ui.setWidget(
       "delta",
       (tui, theme) => {
-        mounted = createStatusBarComponent(state, tui, theme);
+        mounted = createStatusBarComponent(state, tui, theme, { browsingHistory });
         return mounted;
       },
       { placement: "aboveEditor" },
@@ -262,40 +303,9 @@ export class DeltaPiThread {
     }
 
     // RPC mode ignores widget factories, so fall back to plain lines.
-    ctx.ui.setWidget("delta", renderStatusBar(state, ctx.ui.theme, { showUrl: true }), { placement: "aboveEditor" });
-  }
-
-  #scheduleSave(ctx: ExtensionContext): void {
-    const state = this.#thread.toSavedState();
-    if (state === null) return;
-    this.#pendingSave = { state, ctx };
-
-    if (this.#saving !== null) return;
-
-    this.#saving = (async () => {
-      try {
-        while (this.#pendingSave !== null) {
-          const next = this.#pendingSave;
-          this.#pendingSave = null;
-
-          try {
-            await writeThreadState(this.#statePath, next.state);
-            this.#lastSaveSucceeded = true;
-          } catch (error: unknown) {
-            this.#lastSaveSucceeded = false;
-            if (!this.#closed) {
-              notify(
-                `Couldn't save sync state to disk (${errorMessage(error)}). Syncing continues for now, but may not resume automatically after restarting Pi.`,
-                "warning",
-                next.ctx,
-              );
-            }
-          }
-        }
-      } finally {
-        this.#saving = null;
-      }
-    })();
+    ctx.ui.setWidget("delta", renderStatusBar(state, ctx.ui.theme, { showUrl: true, browsingHistory }), {
+      placement: "aboveEditor",
+    });
   }
 
   #runEffects(effects: Effect[], ctx: ExtensionContext): Promise<void> | undefined {
@@ -305,7 +315,13 @@ export class DeltaPiThread {
         case "choose_destination": {
           const controller = new AbortController();
           this.#handles.set(effect.opId, () => controller.abort());
-          void chooseDestination(effect, this.#cli, ctx, controller.signal)
+          const { signal } = controller;
+          void chooseDestination(effect, this.#cli, ctx, signal)
+            .then(async (result) => {
+              if (!result.ok || result.value === null) return result;
+              signal.throwIfAborted();
+              return (await this.#branch.confirmShare(ctx, signal)) ? result : { ok: true as const, value: null };
+            })
             .catch((error: unknown) => ({ ok: false as const, error: errorMessage(error) }))
             .then((result) => {
               this.#handles.delete(effect.opId);
@@ -318,12 +334,18 @@ export class DeltaPiThread {
           const controller = new AbortController();
           this.#handles.set(effect.opId, () => controller.abort());
 
-          void this.#cli.createThread(effect.producerId, effect.publication, controller.signal).then((result) => {
-            this.#handles.delete(effect.opId);
-            if (this.#closed) return;
+          void (async () => {
+            if (!(await this.#branch.flushSave())) throw new Error("Pi couldn't save the Delta thread intent.");
+            controller.signal.throwIfAborted();
+            return this.#cli.createThread(effect.producerId, effect.origin, controller.signal);
+          })()
+            .catch((error: unknown) => ({ ok: false as const, error: processFailure(error) }))
+            .then((result) => {
+              this.#handles.delete(effect.opId);
+              if (this.#closed || controller.signal.aborted) return;
 
-            this.dispatch({ tag: "create_thread_result", opId: effect.opId, result }, ctx);
-          });
+              this.dispatch({ tag: "create_thread_result", opId: effect.opId, result }, ctx);
+            });
           break;
         }
 
@@ -348,7 +370,7 @@ export class DeltaPiThread {
           // Resume replays this prefix from the saved cursor; Delta deduplicates it.
           void this.#recordMessages(effect, ctx, controller.signal).then(({ result }) => {
             this.#handles.delete(effect.opId);
-            if (!result.ok && !this.#closed && this.#thread.state.tag === "paused") {
+            if (!result.ok && !this.#closed && this.#state.tag === "paused") {
               notify(`Delta may still show Pi running: ${result.error.reason}`, "warning", ctx);
             }
           });
@@ -380,37 +402,39 @@ export class DeltaPiThread {
 
         case "watch_thread": {
           const controller = new AbortController();
-          this.#handles.set(effect.opId, () => controller.abort());
+          this.#handles.set(effect.opId, () => {
+            controller.abort();
+            this.#pendingRemote.clear();
+          });
           void this.#cli
-            .watchThread(effect.threadId, effect.producerId, startCliStream, controller.signal, (update) => {
-              this.dispatch({ tag: "thread_watch_update", opId: effect.opId, update }, ctx);
-            })
+            .watchThread(
+              effect.threadId,
+              effect.producerId,
+              startCliStream,
+              controller.signal,
+              (update) => {
+                this.dispatch({ tag: "thread_watch_update", opId: effect.opId, update }, ctx);
+              },
+              effect.forkedFrom,
+            )
             .catch(processFailure)
             .then((error) => {
               this.#handles.delete(effect.opId);
-              this.dispatch({ tag: "thread_watch_ended", opId: effect.opId, error }, ctx);
+              if (!controller.signal.aborted) {
+                this.#pendingRemote.clear();
+                this.dispatch({ tag: "thread_watch_ended", opId: effect.opId, error }, ctx);
+              }
             });
           break;
         }
 
         case "deliver_remote_message": {
           const { message } = effect;
-          const context =
-            message.tag === "comment" && message.chain !== null && message.chain !== message.id
-              ? { branch: ctx.sessionManager.getBranch(), idle: ctx.isIdle() }
-              : undefined;
-          const entry = remoteMessageEntry(message, context);
-          const { key } = entry.details;
+          const key = remoteDeliveryKey(message);
           if (this.#remoteKeys.has(key)) break;
 
-          // Pi can queue the message until a safe turn boundary. Keep its key
-          // in memory now and recover it from the message itself on restart.
-          try {
-            this.#pi.sendMessage(entry, { triggerTurn: false });
-            this.#remoteKeys.add(key);
-          } catch (error: unknown) {
-            notify(`Couldn't deliver a message from Delta (${errorMessage(error)}).`, "warning", ctx);
-          }
+          this.#pendingRemote.set(key, message);
+          this.#deliverPendingRemote(ctx);
           break;
         }
 
@@ -442,6 +466,27 @@ export class DeltaPiThread {
     return release;
   }
 
+  #deliverPendingRemote(ctx: ExtensionContext): void {
+    if (!this.acceptsMessages) return;
+
+    for (const [key, message] of this.#pendingRemote) {
+      const context =
+        message.tag === "comment" && message.chain !== null && message.chain !== message.id
+          ? { branch: ctx.sessionManager.getBranch(), idle: ctx.isIdle() }
+          : undefined;
+      const entry = remoteMessageEntry(message, context);
+
+      try {
+        this.#pi.sendMessage(entry, { triggerTurn: false });
+        this.#remoteKeys.add(key);
+        this.#pendingRemote.delete(key);
+      } catch (error: unknown) {
+        notify(`Couldn't deliver a message from Delta (${errorMessage(error)}).`, "warning", ctx);
+        return;
+      }
+    }
+  }
+
   async #connectCheckout(effect: Extract<Effect, { tag: "connect_checkout" }>, ctx: ExtensionContext): Promise<void> {
     const {
       opId,
@@ -458,9 +503,14 @@ export class DeltaPiThread {
       }
 
       // Keep the new reference on disk before a mount can bind the checkout to it.
-      await this.#saving;
+      const saved = await this.#branch.flushSave();
       if (signal.aborted) return;
-      const result = await mountWorktree(this.#cli, effect, reference, ctx, signal).catch(checkoutProcessFailure);
+      const result = saved
+        ? await mountWorktree(this.#cli, effect, reference, ctx, signal).catch(checkoutProcessFailure)
+        : {
+            ok: false as const,
+            error: { code: "checkout_not_saved", reason: "Pi couldn't save the checkout reference.", retryable: true },
+          };
       this.dispatch(
         {
           tag: "connect_checkout_result",
@@ -486,9 +536,9 @@ export class DeltaPiThread {
     this.#handles.set(opId, () => controller.abort());
     try {
       // A restart must retry detach, not reattach the worktree if its receipt was lost.
-      await this.#saving;
+      const saved = await this.#branch.flushSave();
       if (signal.aborted) return;
-      const result = this.#lastSaveSucceeded
+      const result = saved
         ? await this.#cli.detachWorktree(threadId, reference, signal).catch(checkoutProcessFailure)
         : {
             ok: false as const,
@@ -536,7 +586,6 @@ export class DeltaPiThread {
     }
   }
 
-  // TODO: Handle Pi /tree branch switches cleanly and record subagent sessions.
   async #recordMessages(
     effect: Extract<Effect, { tag: "record_messages" | "finish_recorded_turn" }>,
     ctx: ExtensionContext,
@@ -545,18 +594,21 @@ export class DeltaPiThread {
     let cursor = effect.cursor;
 
     try {
-      // Unlike the active branch, append order doesn't change when Pi switches branches.
-      const entries = ctx.sessionManager.getEntries();
+      const entries = this.#branch.entries(ctx);
       const { entryId } = cursor;
-      const index = entryId === null ? -1 : entries.findLastIndex((entry) => entry.id === entryId);
+      const index = entryId === null ? -1 : (entries?.findLastIndex((entry) => entry.id === entryId) ?? -1);
 
-      if (entryId !== null && index === -1) {
+      if (entries === null || (entryId !== null && index === -1)) {
         return {
           cursor,
           needsAnotherPass: false,
           result: {
             ok: false,
-            error: { code: "history_missing", retryable: false, reason: "saved message is missing from Pi history" },
+            error: {
+              code: "history_missing",
+              retryable: false,
+              reason: "saved message is missing from this Pi branch",
+            },
           },
         };
       }
@@ -591,8 +643,7 @@ export class DeltaPiThread {
 
       if (cursor.turn?.sequence === cursor.sequence) {
         // A crash or retry must not change the meaning of this sequence.
-        await this.#saving;
-        if (!this.#lastSaveSucceeded) {
+        if (!(await this.#branch.flushSave())) {
           return {
             cursor,
             needsAnotherPass: false,
@@ -642,8 +693,8 @@ export class DeltaPiThread {
   }
 }
 
-export function threadStatePath(producerId: string): string {
-  return join(getAgentDir(), "delta", "sessions", `${encodeURIComponent(producerId)}.json`);
+export function boundThreadId(state: SavedThreadState | undefined | null): ThreadId | null {
+  return state?.mode === "joined" ? state.threadId : state?.binding.tag === "accepted" ? state.binding.threadId : null;
 }
 
 async function readSessionHeader(path: string): Promise<{ id: string; cwd: string } | null> {
@@ -665,57 +716,6 @@ async function readSessionHeader(path: string): Promise<{ id: string; cwd: strin
   } finally {
     await handle?.close().catch(() => {});
   }
-}
-
-async function restoreThread(
-  path: string,
-  clock: { now(): number },
-  ctx: ExtensionContext,
-): Promise<{ thread: Thread; effects: Effect[] } | null> {
-  let raw: string;
-
-  try {
-    raw = await readFile(path, "utf8");
-  } catch (error: unknown) {
-    if (!isEnoent(error)) {
-      notify(restoreFailedNotice(errorMessage(error)), "warning", ctx);
-    }
-    return null;
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (error: unknown) {
-    notify(restoreFailedNotice(errorMessage(error)), "warning", ctx);
-    return null;
-  }
-
-  const restored = Thread.restore(parsed, clock);
-  if (!restored.ok) {
-    notify(restoreFailedNotice(restored.error), "warning", ctx);
-    return null;
-  }
-
-  return restored.value;
-}
-
-function restoreFailedNotice(detail: string): string {
-  return `Couldn't restore this session's previous Delta sync state (${detail}). Your Pi conversation is unaffected; run /delta-share if you want to reconnect it.`;
-}
-
-export async function writeThreadState(path: string, state: SavedThreadState): Promise<void> {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const tempPath = `${path}.${randomUUID()}.tmp`;
-  await writeFile(tempPath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
-  await rename(tempPath, path);
-}
-
-function isEnoent(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-
-  const record = error as unknown as Record<string, unknown>;
-  return record.code === "ENOENT";
 }
 
 function errorMessage(error: unknown): string {

@@ -3,12 +3,17 @@ declare const brand: unique symbol;
 export type Brand<T, Name extends string> = T & { readonly [brand]: Name };
 
 export type OpId = Brand<number, "OpId">;
+export type EntryId = Brand<string, "EntryId">;
 export type ThreadId = Brand<string, "ThreadId">;
 export type ProducerId = Brand<string, "ProducerId">;
 export type WorktreeRef = Brand<string, "WorktreeRef">;
 
 export function opId(value: number): OpId {
   return value as OpId;
+}
+
+export function entryId(value: string): EntryId {
+  return value as EntryId;
 }
 
 export function threadId(value: string): ThreadId {

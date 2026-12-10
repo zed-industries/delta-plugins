@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, test } from "vitest";
-import { producerId, Thread, threadId } from "../core/index.ts";
+import { opId, producerId, Thread, threadId } from "../core/index.ts";
 import type { Effect, OpId, ThreadEvent, ThreadId, ThreadState, Visibility } from "../core/index.ts";
 import { worktreeRef } from "../core/ids.ts";
 
@@ -90,9 +90,11 @@ function stateThreadId(state: ThreadState): ThreadId | null {
 
 function statePublication(state: ThreadState) {
   if (state.tag === "unbound" || state.tag === "choosing_destination") return null;
-  if (state.tag === "paused") return state.mode === "shared" ? state.publication : null;
-  if (state.thread.tag !== "ready") return state.thread.publication;
-  return state.thread.mounts.tag === "checkouts" ? state.thread.mounts.publication : null;
+  if (state.tag === "paused")
+    return state.mode === "shared" && state.origin?.tag === "root" ? state.origin.publication : null;
+  if (state.thread.tag !== "ready") return state.thread.origin.tag === "root" ? state.thread.origin.publication : null;
+  const { mounts } = state.thread;
+  return mounts.tag === "checkouts" && mounts.origin.tag === "root" ? mounts.origin.publication : null;
 }
 
 describe("Thread lifecycle", () => {
@@ -149,7 +151,7 @@ describe("Thread lifecycle", () => {
       tag: "paused",
       mode: "shared",
       producerId: producerId("session"),
-      publication: null,
+      origin: null,
       binding: { tag: "pending", threadId: threadId("thread") },
       cursor: { entryId: "entry", sequence: 2 },
       error: null,
@@ -188,7 +190,7 @@ describe("Thread lifecycle", () => {
         tag: "paused",
         mode: "shared",
         producerId: "session",
-        publication: null,
+        origin: null,
         binding: { tag: "pending", threadId: "thread" },
         cursor: { entryId: "entry", sequence: 2 },
         error: null,
@@ -205,7 +207,11 @@ describe("Thread lifecycle", () => {
 
     const publication = { organizationId: "org-explicit", organizationName: null, visibility: "private" } as const;
     const [create] = session.step({ tag: "share", producerId: producerId("session"), publication }).effects;
-    expect(create).toMatchObject({ tag: "create_thread", producerId: "session", publication });
+    expect(create).toMatchObject({
+      tag: "create_thread",
+      producerId: "session",
+      origin: { tag: "root", publication },
+    });
     if (create?.tag !== "create_thread") return;
 
     const result = session.step({
@@ -232,7 +238,7 @@ describe("Thread lifecycle", () => {
         tag: "active",
         mode: "shared",
         producerId: "session",
-        publication: { organizationId: "org", organizationName: null, visibility: "private" },
+        origin: { tag: "root", publication: { organizationId: "org", organizationName: null, visibility: "private" } },
         binding: { tag: "accepted", threadId: "thread", url: "https://delta.dev/join/thread" },
         cursor: { entryId: null, sequence: 1 },
         checkouts: {},
@@ -258,13 +264,65 @@ describe("Thread lifecycle", () => {
     });
   });
 
+  test("a background checkout can recover without keeping a watch open after mounting", () => {
+    const publication = { organizationId: "org", organizationName: null, visibility: "private" } as const;
+    const reference = worktreeRef("worktree#t=timeline");
+    const restored = Thread.restore(
+      {
+        tag: "active",
+        mode: "shared",
+        producerId: "session",
+        origin: { tag: "root", publication },
+        binding: { tag: "accepted", threadId: "thread", url: null },
+        cursor: { entryId: null, sequence: 1 },
+        checkouts: { "/repo": { reference } },
+      },
+      { now: () => 0 },
+      false,
+    );
+    if (!restored.ok) throw new Error(restored.error);
+
+    const { thread, effects } = restored.value;
+    const watch = effects.find((effect) => effect.tag === "watch_thread");
+    if (!watch) throw new Error("expected a watch to fetch checkout metadata");
+    thread.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "live" } });
+    thread.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "publication", publication } });
+    const [mount] = thread.step({
+      tag: "thread_watch_update",
+      opId: watch.opId,
+      update: { tag: "worktrees", worktrees: [reference] },
+    }).effects;
+    if (mount?.tag !== "connect_checkout") throw new Error("expected the background checkout to mount");
+    expect(mount.organizationId).toBe(publication.organizationId);
+
+    expect(
+      thread.step({
+        tag: "connect_checkout_result",
+        directory: "/repo",
+        opId: mount.opId,
+        result: { ok: true, value: reference },
+      }).effects,
+    ).toEqual([{ tag: "cancel", opId: watch.opId }]);
+    expect(thread.state).toMatchObject({
+      thread: { watch: { tag: "idle" }, mounts: { checkouts: { "/repo": { tag: "mounted" } } } },
+    });
+
+    const recovery = thread.step({
+      tag: "checkout_mount_ended",
+      directory: "/repo",
+      opId: mount.opId,
+      error: { code: "session_ended", reason: "Connection lost", retryable: true },
+    });
+    expect(recovery.effects.map(({ tag }) => tag)).toEqual(["schedule_timer", "watch_thread"]);
+  });
+
   test("refuses a saved recording without a cursor rather than resetting its sequence", () => {
     const restored = Thread.restore(
       {
         tag: "active",
         mode: "shared",
         producerId: "session",
-        publication: { organizationId: "org", organizationName: null, visibility: "private" },
+        origin: { tag: "root", publication: { organizationId: "org", organizationName: null, visibility: "private" } },
         binding: { tag: "accepted", threadId: "thread", url: null },
         checkouts: {},
       },
@@ -326,7 +384,7 @@ describe("Thread lifecycle", () => {
         mode: "shared",
         producerId: "session",
         binding: { tag: "accepted", threadId: "thread", url: null },
-        publication: { organizationId: "org", organizationName: null, visibility: "private" },
+        origin: { tag: "root", publication: { organizationId: "org", organizationName: null, visibility: "private" } },
         cursor: { entryId: null, sequence: 1 },
         checkouts: { "/repo": { reference }, "/copy": { reference } },
       },
@@ -346,7 +404,7 @@ describe("Thread lifecycle", () => {
       tag: "active",
       mode: "shared",
       producerId: "session",
-      publication: { organizationId: "org", organizationName: null, visibility: "private" },
+      origin: { tag: "root", publication: { organizationId: "org", organizationName: null, visibility: "private" } },
       binding: { tag: "accepted", threadId: "thread", url: null },
       cursor: { entryId: null, sequence: 1 },
       checkouts: { "/copy": { reference, detach: true } },
@@ -442,11 +500,12 @@ describe("Thread lifecycle", () => {
                   throw new Error("checkout started without a live watch");
                 }
                 const { watch } = state.thread;
-                expect(effect.publication).toEqual(state.thread.mounts.publication);
+                const requested = statePublication(state);
                 expect(watch.publication).toMatchObject({
-                  organizationId: effect.publication.organizationId,
-                  visibility: effect.publication.visibility,
+                  organizationId: requested?.organizationId,
+                  visibility: requested?.visibility,
                 });
+                expect(effect.organizationId).toBe(watch.publication?.organizationId);
                 expect(watch.worktrees).toEqual(effect.worktrees);
                 expect(effect.threadId).toBe(id);
                 runtime.emittedCheckouts.push(effect);
@@ -591,8 +650,7 @@ describe("Thread lifecycle", () => {
             watch?.tag === "connecting" || watch?.tag === "live" ? [watch.opId] : [],
           );
           if (event.tag === "thread_watch_update" && event.update.tag === "remote_message") {
-            const delivered = result.effects.filter((effect) => effect.tag === "deliver_remote_message");
-            expect(delivered).toEqual(
+            expect(result.effects).toEqual(
               runtime.runningWatches.has(event.opId)
                 ? [{ tag: "deliver_remote_message", message: event.update.message }]
                 : [],
@@ -630,9 +688,13 @@ describe("Thread lifecycle", () => {
             if (thread.tag !== "ready" || thread.watch.tag !== "live" || thread.mounts.tag !== "checkouts") {
               throw new Error("opening checkout lost its live watch");
             }
+            const publication = statePublication(after);
+            if (publication === null) {
+              throw new Error("opening checkout lacked a publication");
+            }
             expect(thread.watch.publication).toMatchObject({
-              organizationId: thread.mounts.publication.organizationId,
-              visibility: thread.mounts.publication.visibility,
+              organizationId: publication.organizationId,
+              visibility: publication.visibility,
             });
             expect(thread.watch.worktrees).not.toBeNull();
           }
@@ -836,7 +898,8 @@ describe("Thread lifecycle", () => {
               const state = runtime.session.state;
               if (state.tag !== "active" || state.thread.tag !== "ready" || state.thread.mounts.tag !== "checkouts")
                 break;
-              const { publication } = state.thread.mounts;
+              const publication = statePublication(state);
+              if (publication === null) break;
               const opId = runtime.emittedWatches[action.pickIndex % runtime.emittedWatches.length];
               if (opId === undefined) break;
 
@@ -974,11 +1037,12 @@ describe("Thread lifecycle", () => {
             if (watch.tag === "connecting" || watch.tag === "live") {
               const { opId } = watch;
               dispatch({ tag: "thread_watch_update", opId, update: { tag: "live" } });
-              if (state.thread.mounts.tag === "checkouts") {
+              const publication = statePublication(state);
+              if (publication !== null) {
                 dispatch({
                   tag: "thread_watch_update",
                   opId,
-                  update: { tag: "publication", publication: state.thread.mounts.publication },
+                  update: { tag: "publication", publication },
                 });
               }
               dispatch({ tag: "thread_watch_update", opId, update: { tag: "worktrees", worktrees: [] } });
@@ -1263,6 +1327,199 @@ describe("Thread lifecycle", () => {
           }
         }
       }),
+      { numRuns: 300 },
+    );
+  });
+
+  test("a fork attaches a checkout only on request, using the audience reported by Delta", () => {
+    const session = new Thread({ now: () => 0 });
+    const [create] = session.step({
+      tag: "fork",
+      producerId: producerId("fork-producer"),
+      fork: {
+        parentThreadId: threadId("parent"),
+        point: { tag: "watch_item", itemId: "anchor" },
+        withoutWorktrees: true,
+        name: null,
+      },
+    }).effects;
+    if (create?.tag !== "create_thread") throw new Error("expected fork creation");
+    const { effects } = session.step({
+      tag: "create_thread_result",
+      opId: create.opId,
+      result: { ok: true, value: threadId("child") },
+    });
+    const watch = effects.find((effect) => effect.tag === "watch_thread");
+    if (watch === undefined) throw new Error("expected a fork watch");
+    const update = (update: Extract<ThreadEvent, { tag: "thread_watch_update" }>["update"]) =>
+      session.step({ tag: "thread_watch_update", opId: watch.opId, update }).effects;
+    const audience = { organizationId: "org-parent", visibility: "private" } as const;
+    update({ tag: "live" });
+    expect(update({ tag: "publication", publication: audience })).toEqual([]);
+    expect(update({ tag: "worktrees", worktrees: [] })).toEqual([]);
+
+    const [connect] = session.step({ tag: "attach_checkout", directory: "/repo" }).effects;
+    expect(connect).toMatchObject({
+      tag: "connect_checkout",
+      threadId: "child",
+      organizationId: audience.organizationId,
+      checkout: { directory: "/repo", reference: null },
+    });
+    if (connect?.tag !== "connect_checkout") throw new Error("expected a checkout connection");
+    expect(update({ tag: "publication", publication: null })).toEqual([{ tag: "cancel", opId: connect.opId }]);
+  });
+
+  test("forked sessions preserve their fork origin across retries, permanent errors, pauses, and restarts", () => {
+    const forkPointArb = fc.oneof(
+      fc.record({
+        tag: fc.constant("recorded" as const),
+        after: fc.constantFrom("entry-1", "entry-2"),
+        externalId: fc.constant(producerId("parent-producer")),
+      }),
+      fc.record({ tag: fc.constant("watch_item" as const), itemId: fc.constantFrom("anchor:after", "anchor-1") }),
+    );
+    const forkActionArb = fc.oneof(
+      { weight: 2, arbitrary: fc.record({ tag: fc.constant("pause" as const) }) },
+      { weight: 2, arbitrary: fc.record({ tag: fc.constant("resume" as const) }) },
+      { weight: 2, arbitrary: fc.record({ tag: fc.constant("restart" as const) }) },
+      { weight: 3, arbitrary: fc.record({ tag: fc.constant("advance_clock" as const), deltaMs: deltaMsArb }) },
+      {
+        weight: 5,
+        arbitrary: fc.record({
+          tag: fc.constant("complete_create" as const),
+          stale: fc.boolean(),
+          outcome: outcomeArb,
+        }),
+      },
+      { weight: 3, arbitrary: fc.record({ tag: fc.constant("watch_ended" as const), retryable: fc.boolean() }) },
+    );
+
+    fc.assert(
+      fc.property(
+        forkPointArb,
+        fc.boolean(),
+        fc.array(forkActionArb, { minLength: 1, maxLength: 60 }),
+        (point, withoutWorktrees, actions) => {
+          let now = 1_000;
+          const clock = { now: () => now };
+          const fork = {
+            parentThreadId: threadId("parent-thread"),
+            point,
+            withoutWorktrees,
+            name: withoutWorktrees ? null : "Branch",
+          };
+          let session = new Thread(clock);
+          let retry: Extract<Effect, { tag: "schedule_timer" }> | undefined;
+          const producer = producerId("fork-producer");
+          const forkThreadId = threadId("fork-thread");
+          const origin = { tag: "fork", fork } as const;
+
+          const applyEffects = (effects: Effect[]) => {
+            for (const effect of effects) {
+              if (effect.tag === "create_thread") {
+                expect(effect).toMatchObject({ origin, producerId: producer });
+              } else if (effect.tag === "watch_thread") {
+                expect(effect).toMatchObject({
+                  threadId: forkThreadId,
+                  producerId: producer,
+                  forkedFrom: fork.parentThreadId,
+                });
+              } else if (effect.tag === "schedule_timer") {
+                retry = effect;
+              } else if (effect.tag === "cancel" && retry?.opId === effect.opId) {
+                retry = undefined;
+              }
+            }
+          };
+
+          const dispatch = (event: ThreadEvent) => {
+            applyEffects(session.step(event).effects);
+            expect(session.toSavedState()).toMatchObject({ mode: "shared", producerId: producer, origin });
+          };
+
+          const advanceClock = (time: number) => {
+            now = time;
+            if (retry !== undefined && retry.at <= now) {
+              const { event } = retry;
+              retry = undefined;
+              dispatch(event);
+            }
+          };
+
+          const completeCreate = (outcome: "ok" | "transient" | "permanent", stale = false) => {
+            const state = session.state;
+            if (state.tag !== "active" || state.thread.tag !== "creating") return;
+            const before = stale ? structuredClone(state) : null;
+            dispatch({
+              tag: "create_thread_result",
+              opId: stale ? opId(0) : state.thread.opId,
+              result:
+                outcome === "ok"
+                  ? { ok: true, value: forkThreadId }
+                  : { ok: false, error: { code: "failed", retryable: outcome === "transient", reason: "err" } },
+            });
+            if (before !== null) {
+              expect(session.state).toEqual(before);
+            }
+          };
+
+          dispatch({ tag: "fork", producerId: producer, fork });
+
+          for (const action of actions) {
+            switch (action.tag) {
+              case "pause":
+                dispatch({ tag: "pause" });
+                break;
+
+              case "resume":
+                dispatch({ tag: "resume" });
+                break;
+
+              case "restart": {
+                const saved = JSON.parse(JSON.stringify(session.toSavedState())) as unknown;
+                retry = undefined;
+                const restored = Thread.restore(saved, clock);
+                if (!restored.ok) throw new Error(restored.error);
+                session = restored.value.thread;
+                applyEffects(restored.value.effects);
+                expect(session.toSavedState()).toEqual(saved);
+                break;
+              }
+
+              case "advance_clock":
+                advanceClock(now + action.deltaMs);
+                break;
+
+              case "complete_create":
+                completeCreate(action.outcome, action.stale);
+                break;
+
+              case "watch_ended": {
+                const state = session.state;
+                if (state.tag !== "active" || state.thread.tag !== "ready") break;
+                const { watch } = state.thread;
+                if (watch.tag === "connecting" || watch.tag === "live") {
+                  dispatch({
+                    tag: "thread_watch_ended",
+                    opId: watch.opId,
+                    error: { code: "watch_disconnected", retryable: action.retryable, reason: "lost" },
+                  });
+                }
+                break;
+              }
+            }
+          }
+
+          if (session.state.tag === "paused") {
+            dispatch({ tag: "resume" });
+          }
+          if (retry !== undefined) {
+            advanceClock(Math.max(now, retry.at));
+          }
+          completeCreate("ok");
+          expect(session.state).toMatchObject({ tag: "active", thread: { tag: "ready", threadId: forkThreadId } });
+        },
+      ),
       { numRuns: 300 },
     );
   });

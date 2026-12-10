@@ -19,6 +19,9 @@ export type StartPiOptions = {
   dir: string;
   env?: Record<string, string>;
   sessionFile?: string;
+  forkFrom?: string;
+  treeNavigation?: boolean;
+  withoutDelta?: boolean;
 };
 
 export async function startPi(options: StartPiOptions): Promise<PiHandle> {
@@ -27,8 +30,16 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(agentDir, { recursive: true });
 
-  const args = ["-ne", "-e", EXTENSION_PATH, "-e", FAUX_MODEL_PATH, "--session-dir", sessionDir];
-  if (options.sessionFile !== undefined) {
+  const args = ["-ne", "-e", FAUX_MODEL_PATH, "--session-dir", sessionDir];
+  if (!options.withoutDelta) {
+    args.push("-e", EXTENSION_PATH);
+  }
+  if (options.treeNavigation) {
+    args.push("-e", join(import.meta.dirname, "fixtures", "tree-navigation.ts"));
+  }
+  if (options.forkFrom !== undefined) {
+    args.push("--fork", options.forkFrom);
+  } else if (options.sessionFile !== undefined) {
     args.push("--session", options.sessionFile);
   }
 

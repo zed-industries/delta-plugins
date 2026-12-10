@@ -460,7 +460,7 @@ describe("Delta Pi status bar and failure copy", () => {
           url: null,
           watch: { tag: "live", count: 0, turn: null, opId: opId(1), publication: null, worktrees: null },
           upload: null,
-          mounts: { tag: "checkouts", publication: orgPub, checkouts },
+          mounts: { tag: "checkouts", origin: { tag: "root", publication: orgPub }, checkouts },
         },
         cursor: { entryId: null, sequence: 1 },
       },
@@ -601,7 +601,7 @@ describe("Delta Pi status bar and failure copy", () => {
       session.state,
       { mode: "fullscreen", requestRender: () => {} },
       plainTheme,
-      false,
+      { supportsHyperlinks: false },
     );
 
     const width = 68;
@@ -610,6 +610,11 @@ describe("Delta Pi status bar and failure copy", () => {
     expect(visibleWidth(row!)).toBe(width);
     expect(row).toContain(hyperlink("Open in Delta", url));
     expect(stripVTControlCharacters(row!)).toMatch(/^ ● Delta · Acme · Syncing \(conversation\) {2,}Open in Delta $/);
+
+    fullscreen.update(session.state, true);
+    expect(stripVTControlCharacters(fullscreen.render(100)[0]!)).toMatch(
+      /^ ● Delta · Acme · Syncing \(conversation\) · Prompt here to fork {2,}Open in Delta $/,
+    );
 
     // Narrow widths wrap cleanly without overflowing.
     for (const line of fullscreen.render(24)) {
@@ -621,7 +626,7 @@ describe("Delta Pi status bar and failure copy", () => {
       session.state,
       { mode: "regular", requestRender: () => {} },
       plainTheme,
-      true,
+      { supportsHyperlinks: true },
     );
     expect(stripVTControlCharacters(regularHyperlink.render(width)[0]!)).toMatch(
       /^ ● Delta · Acme · Syncing \(conversation\) {2,}Open in Delta $/,
@@ -632,7 +637,7 @@ describe("Delta Pi status bar and failure copy", () => {
       session.state,
       { mode: "regular", requestRender: () => {} },
       plainTheme,
-      false,
+      { supportsHyperlinks: false },
     );
     expect(regularPlain.render(100).map(stripVTControlCharacters)).toEqual([
       ` ● Delta · Acme · Syncing (conversation) · ${url}`,

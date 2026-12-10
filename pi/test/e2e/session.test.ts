@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -13,7 +14,9 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { producerId } from "../../core/ids.ts";
 import type { RecordingUpdate } from "../../core/runtime/cli.ts";
+import { parseSavedSessionState } from "../../core/session.ts";
 import { startDelta } from "./delta.ts";
 import type { DeltaHandle, DeltaOrganization } from "./delta.ts";
 import { startPi } from "./pi.ts";
@@ -87,6 +90,341 @@ describe("Pi + Delta E2E", () => {
       expect(transcript(delta, threadId)).toEqual(expected);
 
       await expectPublication(delta, threadId, sessionId, "organization");
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("watches tree forks on demand and catches up when returning to the original tip", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-tree-"));
+    tempDirs.push(dir);
+    const watchLog = join(dir, "watches");
+    const wrapper = join(dir, "delta-wrapper.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$2:$3" = "thread:watch" ]; then
+  printf '%s %s\\n' "$4" "$$" >> ${shellQuote(watchLog)}
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const watchPids = (thread: string): number[] =>
+      existsSync(watchLog)
+        ? readFileSync(watchLog, "utf8")
+            .trim()
+            .split("\n")
+            .flatMap((line) => {
+              const [id, pid] = line.split(" ");
+              return id === thread ? [Number(pid)] : [];
+            })
+        : [];
+    const options = { dir, env: { ...delta.env, DELTA_CLI: wrapper }, treeNavigation: true };
+    let pi = await startPi(options);
+
+    try {
+      const { sessionId, sessionFile } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await waitUntil(() => delta.listThreads().some((thread) => thread.external_id === sessionId), "the root thread");
+      const root = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await pi.client.promptAndWait("Common question");
+      await pi.client.promptAndWait("Original direction");
+      await waitUntil(() => transcript(delta, root).includes("Echo: Original direction"), "the root transcript");
+      await waitUntil(() => watchPids(root).length === 1, "the initial root watch");
+      const rootWatch = watchPids(root)[0]!;
+
+      const { entries, leafId: rootTip } = await pi.client.getEntries();
+      const common = entries.find(
+        (entry) =>
+          entry.type === "message" &&
+          entry.message.role === "assistant" &&
+          entry.message.content.some((part) => part.type === "text" && part.text === "Echo: Common question"),
+      );
+      if (!common || !rootTip) throw new Error("expected saved branch entries");
+
+      const historyStatus = withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY} · Prompt here to fork`);
+      await pi.client.prompt(`/test-tree ${common.id}`);
+      expect((await pi.client.getEntries()).leafId).toBe(common.id);
+      await pi.waitForWidget([historyStatus]);
+      expect(threadChildren(delta, root)).toEqual([]);
+
+      await pi.client.promptAndWait("Alternate direction");
+      await waitUntil(() => threadChildren(delta, root).length === 1, "the submitted tree fork");
+      const [child] = threadChildren(delta, root);
+      if (!child) throw new Error("expected one fork");
+      await waitUntil(() => transcript(delta, child.id).includes("Echo: Alternate direction"), "the child transcript");
+      expect(transcript(delta, child.id)).toEqual([
+        "Common question",
+        "Echo: Common question",
+        "Alternate direction",
+        "Echo: Alternate direction",
+      ]);
+      expect(transcript(delta, root)).not.toContain("Alternate direction");
+      await waitUntil(
+        () => watchPids(child.id).some(isProcessAlive) && !isProcessAlive(rootWatch),
+        "the child watch to replace the root watch",
+      );
+
+      const remotePrompt = "Remote prompt on the parent";
+      const remoteReply = "Remote reply on the parent";
+      appendFromCollaborator(delta, root, 1, { sessionUpdate: "state_update", state: "running" });
+      appendFromCollaborator(delta, root, 2, {
+        sessionUpdate: "user_message",
+        messageId: "parent-prompt",
+        content: [{ type: "text", text: remotePrompt }],
+      });
+      appendFromCollaborator(delta, root, 3, {
+        sessionUpdate: "agent_message",
+        messageId: "parent-reply",
+        content: [{ type: "text", text: remoteReply }],
+      });
+      appendFromCollaborator(delta, root, 4, { sessionUpdate: "state_update", state: "idle" });
+      const { entries: childEntries, leafId: childTip } = await pi.client.getEntries();
+      expect(childEntries.filter((entry) => entry.type === "custom_message")).toEqual([]);
+
+      await pi.client.prompt(`/test-tree ${rootTip}`);
+      await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
+      await waitUntil(() => readFileSync(sessionFile!, "utf8").includes(remoteReply), "the queued parent messages");
+      const { entries: caughtUp } = await pi.client.getEntries();
+      const remote = caughtUp.filter((entry) => entry.type === "custom_message");
+      expect(remote).toHaveLength(2);
+      expect(remote[0]?.parentId).toBe(rootTip);
+      expect(remote[0]?.content).toContain(remotePrompt);
+      expect(remote[1]?.parentId).toBe(remote[0]?.id);
+      expect(remote[1]?.content).toContain(remoteReply);
+      expect(watchPids(root)).toHaveLength(2);
+
+      await pi.client.promptAndWait("Back on original");
+      await waitUntil(() => transcript(delta, root).includes("Echo: Back on original"), "the reused root");
+      expect(threadChildren(delta, root)).toEqual([child]);
+      expect(transcript(delta, child.id)).not.toContain("Back on original");
+
+      await pi.stop();
+      writeFileSync(watchLog, "");
+      pi = await startPi({ ...options, sessionFile });
+      await waitUntil(() => watchPids(root).length === 1, "the selected root watch after reopening");
+      expect(watchPids(child.id)).toEqual([]);
+      await pi.client.prompt(`/test-tree ${childTip}`);
+      expect((await pi.client.getEntries()).leafId).toBe(childTip);
+      await waitUntil(() => watchPids(child.id).length === 1, "the child watch to start on selection");
+      await pi.client.promptAndWait("Back on the fork after restart");
+      await waitUntil(
+        () => transcript(delta, child.id).includes("Echo: Back on the fork after restart"),
+        "the restored fork",
+      );
+      expect(threadChildren(delta, root)).toEqual([child]);
+      expect(transcript(delta, root)).not.toContain("Back on the fork after restart");
+
+      await pi.client.prompt("/test-tree-before-metadata");
+      await pi.waitForWidget([historyStatus]);
+      await pi.client.prompt("/delta-pause");
+      await pi.waitForWidget(["○ Delta · Paused · Prompt here to fork"]);
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("resumes an explicit Pi fork after restart before its first new prompt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-fork-"));
+    tempDirs.push(dir);
+    const stalled = join(dir, "first-fork-create");
+    const wrapper = join(dir, "delta-fork-wrapper.sh");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$2:$3" = "thread:create" ]; then
+  case " $* " in
+    *" --parent "*) if [ ! -f ${shellQuote(stalled)} ]; then
+      : > ${shellQuote(stalled)}
+      exec sleep 30
+    fi ;;
+  esac
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const options = { dir, env: { ...delta.env, DELTA_CLI: wrapper } };
+    let pi = await startPi(options);
+
+    try {
+      const { sessionId } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await waitUntil(() => delta.listThreads().some((thread) => thread.external_id === sessionId), "the root thread");
+      const root = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await pi.client.promptAndWait("Common question");
+      await pi.client.promptAndWait("Replace this prompt");
+      await waitUntil(() => transcript(delta, root).includes("Echo: Replace this prompt"), "the root transcript");
+
+      const choice = (await pi.client.getForkMessages()).find(({ text }) => text === "Replace this prompt");
+      if (!choice) throw new Error("expected a Pi fork target");
+      expect((await pi.client.fork(choice.entryId)).cancelled).toBe(false);
+      const { sessionId: forkId, sessionFile } = await pi.client.getState();
+      expect(forkId).not.toBe(sessionId);
+      if (!sessionFile) throw new Error("expected a saved fork");
+
+      await waitUntil(() => existsSync(stalled), "the first Delta child create to start");
+      expect(threadChildren(delta, root)).toEqual([]);
+      await pi.stop();
+      pi = await startPi({ ...options, sessionFile });
+
+      await waitUntil(() => threadChildren(delta, root).length === 1, "the explicit fork before a new prompt");
+      const [child] = threadChildren(delta, root);
+      if (!child) throw new Error("expected one fork");
+      expect(transcript(delta, child.id)).toEqual(["Common question", "Echo: Common question"]);
+      await pi.client.promptAndWait("Explicit fork prompt");
+      await waitUntil(
+        () => transcript(delta, child.id).includes("Echo: Explicit fork prompt"),
+        "the explicit fork reply",
+      );
+      expect(transcript(delta, root)).not.toContain("Explicit fork prompt");
+      expect(threadChildren(delta, root)).toEqual([child]);
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it.each(["root", "fork"])("shares the complete pre-existing tree when invoked from the %s", async (from) => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-share-tree-"));
+    tempDirs.push(dir);
+    const { appending, release, wrapper } = writeAppendGate(dir, delta.env.DELTA_CLI!);
+    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper }, treeNavigation: true });
+
+    try {
+      await pi.client.promptAndWait("Common question");
+      await pi.client.promptAndWait("Original path");
+      const { entries, leafId: originalTip } = await pi.client.getEntries();
+      const split = entries.find(
+        (entry) =>
+          entry.type === "message" &&
+          entry.message.role === "assistant" &&
+          entry.message.content.some((part) => part.type === "text" && part.text === "Echo: Common question"),
+      );
+      if (!split || !originalTip) throw new Error("expected saved branch entries");
+
+      for (const prompt of ["First fork", "Second fork"]) {
+        await pi.client.prompt(`/test-tree ${split.id}`);
+        await pi.client.promptAndWait(prompt);
+      }
+
+      const { sessionId, sessionFile } = await pi.client.getState();
+      if (from === "root") {
+        await pi.client.prompt(`/test-tree ${originalTip}`);
+        await pi.client.prompt(share);
+      } else {
+        await pi.promptWithSelections(share, ["Cancel"]);
+        expect(delta.listThreads().some((thread) => thread.external_id === sessionId)).toBe(false);
+        await pi.promptWithSelections(share, ["Share entire session"]);
+      }
+
+      await waitUntil(() => delta.listThreads().some((thread) => thread.external_id === sessionId), "the shared root");
+      const root = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await waitUntil(() => existsSync(appending), "the blocked parent append");
+      expect(threadChildren(delta, root)).toEqual([]);
+      writeFileSync(release, "");
+      await waitUntil(() => {
+        const children = threadChildren(delta, root);
+        return children.length === 2 && children.every(({ id }) => transcript(delta, id).length === 4);
+      }, "both pre-existing branches to sync");
+      expect(transcript(delta, root)).toEqual([
+        "Common question",
+        "Echo: Common question",
+        "Original path",
+        "Echo: Original path",
+      ]);
+      expect(threadChildren(delta, root).map(({ id }) => transcript(delta, id))).toEqual(
+        expect.arrayContaining([
+          ["Common question", "Echo: Common question", "First fork", "Echo: First fork"],
+          ["Common question", "Echo: Common question", "Second fork", "Echo: Second fork"],
+        ]),
+      );
+      expect(readFileSync(sessionFile!, "utf8")).not.toContain('"customType":"delta-fork"');
+
+      await pi.stop();
+      const stateDir = join(dir, "agent", "delta", "sessions");
+      expect(readdirSync(stateDir)).toEqual([`${sessionId}.json`]);
+      const state = parseSavedSessionState(
+        producerId(sessionId),
+        JSON.parse(readFileSync(join(stateDir, `${sessionId}.json`), "utf8")) as unknown,
+      );
+      expect(Object.keys(state?.forks ?? {})).toHaveLength(2);
+      expect(state?.root?.mode === "shared" ? state.root.binding.threadId : null).toBe(root);
+      expect(
+        Object.values(state?.forks ?? {}).map((thread) => (thread.mode === "shared" ? thread.binding.threadId : null)),
+      ).toEqual(expect.arrayContaining(threadChildren(delta, root).map(({ id }) => id)));
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("picks up the parent acknowledgement for a fork opened in a second Pi process", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-external-fork-"));
+    tempDirs.push(dir);
+    const { appending, release, wrapper } = writeAppendGate(dir, delta.env.DELTA_CLI!);
+    const options = { dir, env: { ...delta.env, DELTA_CLI: wrapper } };
+    const parent = await startPi(options);
+
+    try {
+      await parent.client.promptAndWait("Copied while waiting for Delta");
+      const { sessionId, sessionFile } = await parent.client.getState();
+      if (!sessionFile) throw new Error("expected a saved parent");
+
+      await parent.client.prompt(share);
+      await waitUntil(() => existsSync(appending), "the blocked parent append");
+      const root = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      const child = await startPi({ ...options, forkFrom: sessionFile });
+      try {
+        expect((await child.client.getState()).sessionId).not.toBe(sessionId);
+        expect(threadChildren(delta, root)).toEqual([]);
+        writeFileSync(release, "");
+
+        await waitUntil(() => threadChildren(delta, root).length === 1, "the fork without a child prompt");
+        const [fork] = threadChildren(delta, root);
+        if (!fork) throw new Error("expected one Delta fork");
+        expect(transcript(delta, fork.id)).toEqual([
+          "Copied while waiting for Delta",
+          "Echo: Copied while waiting for Delta",
+        ]);
+      } finally {
+        await child.stop();
+      }
+    } finally {
+      await parent.stop();
+    }
+  });
+
+  it("catches up a branch made while the Delta extension was inactive", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-offline-branch-"));
+    tempDirs.push(dir);
+    const options = { dir, env: delta.env, treeNavigation: true };
+    let pi = await startPi(options);
+
+    try {
+      await pi.client.promptAndWait("Common question");
+      const { leafId: common } = await pi.client.getEntries();
+      await pi.client.promptAndWait("Original path");
+      const { sessionId, sessionFile } = await pi.client.getState();
+      if (!common || !sessionFile) throw new Error("expected a saved Pi session");
+      await pi.client.prompt(share);
+      await waitUntil(() => delta.listThreads().some((thread) => thread.external_id === sessionId), "the shared root");
+      const root = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await waitUntil(() => transcript(delta, root).includes("Echo: Original path"), "the original path to sync");
+      await pi.stop();
+
+      pi = await startPi({ ...options, sessionFile, withoutDelta: true });
+      await pi.client.prompt(`/test-tree ${common}`);
+      await pi.client.promptAndWait("Made without Delta");
+      expect(threadChildren(delta, root)).toEqual([]);
+      await pi.stop();
+
+      pi = await startPi({ ...options, sessionFile });
+      await waitUntil(() => {
+        const [child] = threadChildren(delta, root);
+        return child !== undefined && transcript(delta, child.id).includes("Echo: Made without Delta");
+      }, "the offline branch to sync on activation");
+      expect(threadChildren(delta, root)).toHaveLength(1);
+      expect(transcript(delta, root)).not.toContain("Made without Delta");
     } finally {
       await pi.stop();
     }
@@ -188,6 +526,34 @@ describe("Pi + Delta E2E", () => {
       await pi.client.prompt("/delta-resume");
       await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
 
+      expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("doesn't create a Delta thread until the session intent can be saved", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-save-intent-"));
+    tempDirs.push(dir);
+    const pi = await startPi({ dir, env: delta.env });
+
+    try {
+      const { sessionId } = await pi.client.getState();
+      const statePath = join(dir, "agent", "delta", "sessions", `${sessionId}.json`);
+      mkdirSync(statePath, { recursive: true });
+      await pi.client.prompt(share);
+      await waitUntil(
+        () => pi.notices().some((notice) => notice.includes("Couldn't sync Pi's session tree")),
+        "save failure",
+      );
+      await pi.client.promptAndWait("Keep working while the disk write fails");
+      expect(await pi.client.getLastAssistantText()).toBe("Echo: Keep working while the disk write fails");
+      expect(delta.listThreads().some((thread) => thread.external_id === sessionId)).toBe(false);
+
+      rmSync(statePath, { recursive: true });
+      await waitUntil(() => delta.listThreads().some((thread) => thread.external_id === sessionId), "create to retry");
+      const root = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await waitUntil(() => transcript(delta, root).length === 2, "the prompt to backfill");
       expect(delta.listThreads().filter((thread) => thread.external_id === sessionId)).toHaveLength(1);
     } finally {
       await pi.stop();
@@ -529,33 +895,12 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
 
       let sequence = 1;
-      const appendFromCollaborator = (
-        update: RecordingUpdate | { sessionUpdate: "state_update"; state: "running" | "idle" },
-      ) => {
-        execFileSync(
-          delta.env.DELTA_CLI!,
-          [
-            "--json",
-            "thread",
-            "append",
-            threadId,
-            "--source",
-            "claude-code",
-            "--external-id",
-            "watch-e2e",
-            "--acknowledge",
-            "local",
-          ],
-          {
-            env: { ...process.env, ...delta.env },
-            input: `${JSON.stringify({ schemaVersion: 1, sequence: sequence++, turnSequence: 1, update })}\n`,
-          },
-        );
-      };
+      const append = (update: RecordingUpdate | { sessionUpdate: "state_update"; state: "running" | "idle" }) =>
+        appendFromCollaborator(delta, threadId, sequence++, update);
 
-      appendFromCollaborator({ sessionUpdate: "state_update", state: "running" });
+      append({ sessionUpdate: "state_update", state: "running" });
       await pi.waitForWidget(unnamedTurn);
-      appendFromCollaborator({
+      append({
         sessionUpdate: "user_message",
         messageId: "before-disconnect",
         content: [{ type: "text", text: "Before disconnect" }],
@@ -569,8 +914,8 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         title: "Read note.txt",
         kind: "read",
       } as const;
-      appendFromCollaborator({ ...remoteTool, status: "in_progress" });
-      appendFromCollaborator({
+      append({ ...remoteTool, status: "in_progress" });
+      append({
         ...remoteTool,
         status: "completed",
         content: [{ type: "content", content: { type: "text", text: "Remote file contents" } }],
@@ -583,7 +928,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       const before = Number(readFileSync(pidFile, "utf8"));
       process.kill(before, "SIGTERM");
       await pi.waitForWidget([withUploadProgress(syncing, " · Activity retrying")]);
-      appendFromCollaborator({
+      append({
         sessionUpdate: "user_message",
         messageId: "during-disconnect",
         content: [{ type: "text", text: "During disconnect" }],
@@ -592,12 +937,12 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       const after = Number(readFileSync(pidFile, "utf8"));
       expect(after).not.toBe(before);
 
-      appendFromCollaborator({
+      append({
         sessionUpdate: "agent_message",
         messageId: "agent-reply",
         content: [{ type: "text", text: "Reply from the Delta agent" }],
       });
-      appendFromCollaborator({ sessionUpdate: "state_update", state: "idle" });
+      append({ sessionUpdate: "state_update", state: "idle" });
       await pi.waitForWidget([withUploadProgress(syncing)]);
       await waitUntil(
         () => readFileSync(sessionFile!, "utf8").includes("Reply from the Delta agent"),
@@ -626,10 +971,11 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     }
   });
 
-  it("delivers a comment and agent reply once in Pi's model context across a restart", async () => {
+  it("delivers comments before the snapshot finishes and deduplicates them after restart", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-comment-"));
     tempDirs.push(dir);
     const wrapper = join(dir, "delta-wrapper.sh");
+    const finishSnapshot = join(dir, "finish-snapshot");
     const frames = [
       {
         type: "comment",
@@ -656,8 +1002,6 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
           target: null,
         },
       },
-      { type: "live" },
-      { type: "turn", state: "running", user: { name: "Ada" } },
     ].map((frame) => shellQuote(JSON.stringify(frame)));
     writeFileSync(
       wrapper,
@@ -665,6 +1009,8 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 if [ "$2:$3" = "thread:watch" ]; then
   printf '{"type":"ready","thread_id":"%s"}\\n' "$4"
   printf '%s\\n' ${frames.join(" ")}
+  while [ ! -f ${shellQuote(finishSnapshot)} ]; do sleep 0.05; done
+  printf '%s\\n' '{"type":"live"}' '{"type":"turn","state":"running","user":{"name":"Ada"}}'
   exec sleep 60
 fi
 exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
@@ -680,6 +1026,8 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await first.client.promptAndWait("Before sharing");
       sessionFile = (await first.client.getState()).sessionFile!;
       await first.client.prompt(share);
+      await waitUntil(() => readFileSync(sessionFile, "utf8").includes("I'll simplify it."), "comments before live");
+      writeFileSync(finishSnapshot, "");
       await first.waitForWidget(working);
       expect(await first.client.getLastAssistantText()).toBe("Echo: Before sharing");
       expect(readFileSync(sessionFile, "utf8")).toContain("Could this be simpler?");
@@ -1467,6 +1815,10 @@ function transcript(delta: DeltaHandle, threadId: string): string[] {
   return threads[0]!.prose.map(({ text }) => text.replace(/\n$/, ""));
 }
 
+function threadChildren(delta: DeltaHandle, root: string): { id: string }[] {
+  return (delta.runJson(["thread", "tree", root]) as { threads: { id: string }[] }).threads.map(({ id }) => ({ id }));
+}
+
 function writePartialAppendWrapper(dir: string, markerFile: string, keepLines: number, realDelta: string): string {
   const wrapperPath = join(dir, "delta-partial-append.sh");
   const script = `#!/bin/sh
@@ -1479,6 +1831,24 @@ exec ${shellQuote(realDelta)} "$@"
 `;
   writeFileSync(wrapperPath, script, { mode: 0o755 });
   return wrapperPath;
+}
+
+function writeAppendGate(dir: string, realDelta: string) {
+  const appending = join(dir, "parent-appending");
+  const release = join(dir, "release-parent");
+  const wrapper = join(dir, "delta-append-wrapper.sh");
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh
+if [ "$2:$3" = "thread:append" ] && [ ! -f ${shellQuote(release)} ]; then
+  : > ${shellQuote(appending)}
+  while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done
+fi
+exec ${shellQuote(realDelta)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  return { appending, release, wrapper };
 }
 
 function writeStallOnceWrapper(dir: string, pidFile: string, realDelta: string): string {
@@ -1506,6 +1876,33 @@ function isProcessAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+function appendFromCollaborator(
+  delta: DeltaHandle,
+  thread: string,
+  sequence: number,
+  update: RecordingUpdate | { sessionUpdate: "state_update"; state: "running" | "idle" },
+): void {
+  execFileSync(
+    delta.env.DELTA_CLI!,
+    [
+      "--json",
+      "thread",
+      "append",
+      thread,
+      "--source",
+      "claude-code",
+      "--external-id",
+      "watch-e2e",
+      "--acknowledge",
+      "local",
+    ],
+    {
+      env: { ...process.env, ...delta.env },
+      input: `${JSON.stringify({ schemaVersion: 1, sequence, turnSequence: 1, update })}\n`,
+    },
+  );
 }
 
 function withUploadProgress(status: string, activity = ""): RegExp {

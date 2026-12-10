@@ -54,7 +54,7 @@ test("trusts Delta to validate the audience when reusing a thread", async () => 
 
   const result = await cli.createThread(
     PRODUCER,
-    { organizationId: "org_example", organizationName: null, visibility: "private" },
+    { tag: "root", publication: { organizationId: "org_example", organizationName: null, visibility: "private" } },
     new AbortController().signal,
   );
   expect(result).toEqual({ ok: true, value: THREAD });
@@ -660,6 +660,180 @@ describe("DeltaCli.appendRecords", () => {
       acknowledged: 128,
       error: { code: "aborted", retryable: true, reason: "cancelled" },
     });
+  });
+
+  test("creates recorded and watch-item forks with optional name and --no-worktrees", async () => {
+    const invocations: string[][] = [];
+    const cli = new DeltaCli({
+      source: "pi",
+      producerName: "Pi",
+      runProcess: async (argv) => {
+        invocations.push(argv);
+        return {
+          tag: "exited",
+          exitCode: 0,
+          stdout: JSON.stringify({ operation: "created", thread_id: "fork_1", created: true }),
+          stderr: "",
+        };
+      },
+    });
+
+    const signal = new AbortController().signal;
+    const recorded = await cli.createThread(
+      PRODUCER,
+      {
+        tag: "fork",
+        fork: {
+          parentThreadId: THREAD,
+          point: { tag: "recorded", after: "entry-4", externalId: producerId("parent_session") },
+          withoutWorktrees: false,
+          name: "Experiment",
+        },
+      },
+      signal,
+    );
+    expect(recorded).toEqual({ ok: true, value: threadId("fork_1") });
+
+    const watchItem = await cli.createThread(
+      PRODUCER,
+      {
+        tag: "fork",
+        fork: {
+          parentThreadId: THREAD,
+          point: { tag: "watch_item", itemId: "anchor:after" },
+          withoutWorktrees: true,
+          name: null,
+        },
+      },
+      signal,
+    );
+    expect(watchItem).toEqual({ ok: true, value: threadId("fork_1") });
+
+    const base = [
+      "delta",
+      "--json",
+      "thread",
+      "create",
+      "--source",
+      "pi",
+      "--external-id",
+      PRODUCER,
+      "--parent",
+      THREAD,
+    ];
+    expect(invocations).toEqual([
+      [...base, "--name", "Experiment", "--fork-after", "entry-4", "--fork-external-id", "parent_session"],
+      [...base, "--fork-after-item", "anchor:after", "--no-worktrees"],
+    ]);
+  });
+
+  test("replays a fork's new items and comments in watch order without the inherited history", async () => {
+    const cli = new DeltaCli({
+      source: "pi",
+      producerName: "Pi",
+      runProcess: () => Promise.resolve({ tag: "exited", exitCode: 0, stdout: "", stderr: "" }),
+    });
+    const updates: WatchUpdate[] = [];
+    const parent = threadId("parent_thread");
+
+    await cli.watchThread(
+      THREAD,
+      PRODUCER,
+      (_argv, { onLine }) => {
+        const frames = [
+          { type: "ready", thread_id: THREAD },
+          { type: "url", url: "https://delta.dev/fork" },
+          {
+            type: "item",
+            item: { id: "m1", after_id: null, kind: "user_message", open: false, content: { text: "Inherited" } },
+          },
+          {
+            type: "item",
+            item: { id: "r1", after_id: "m1", kind: "runner_activity", open: false, content: { text: "Hidden step" } },
+          },
+          {
+            type: "item",
+            item: {
+              id: "origin",
+              after_id: "r1",
+              kind: "subthread_event",
+              open: false,
+              content: { event: "forked-from", thread_id: parent, text: "Forked" },
+            },
+          },
+          {
+            type: "item",
+            item: { id: "m2", after_id: "origin", kind: "user_message", open: false, content: { text: "After fork" } },
+          },
+          {
+            type: "comment",
+            comment: { id: "c1", delivered_with: "m1", agent: false, text: "Inherited comment", target: null },
+          },
+          {
+            type: "comment",
+            comment: { id: "c2", delivered_with: "m2", agent: false, text: "Post-fork comment", target: null },
+          },
+          {
+            type: "item",
+            item: { id: "m3", after_id: "m2", kind: "agent_message", open: false, content: { text: "Snapshot reply" } },
+          },
+          {
+            type: "item",
+            item: { id: "removed", after_id: "m3", kind: "user_message", open: false, content: { text: "Removed" } },
+          },
+          { type: "remove", id: "removed" },
+          { type: "live" },
+          {
+            type: "item",
+            item: { id: "m4", after_id: "m3", kind: "agent_message", open: false, content: { text: "Live reply" } },
+          },
+        ];
+        for (const frame of frames) {
+          onLine?.(JSON.stringify(frame));
+        }
+        return { firstLine: Promise.resolve(""), exited: Promise.resolve({ tag: "aborted" }) };
+      },
+      new AbortController().signal,
+      (update) => updates.push(update),
+      parent,
+    );
+
+    expect(updates).toEqual([
+      { tag: "url", url: "https://delta.dev/fork" },
+      {
+        tag: "remote_message",
+        message: { tag: "message", id: "m2", author: { name: null, userId: null }, agent: false, text: "After fork" },
+      },
+      {
+        tag: "remote_message",
+        message: {
+          tag: "comment",
+          id: "c2",
+          author: { name: null, userId: null },
+          agent: false,
+          chain: null,
+          afterId: null,
+          text: "Post-fork comment",
+          target: null,
+          quote: null,
+        },
+      },
+      {
+        tag: "remote_message",
+        message: {
+          tag: "message",
+          id: "m3",
+          author: { name: null, userId: null },
+          agent: true,
+          text: "Snapshot reply",
+        },
+      },
+      { tag: "live" },
+      {
+        tag: "remote_message",
+        message: { tag: "message", id: "m4", author: { name: null, userId: null }, agent: true, text: "Live reply" },
+      },
+    ]);
   });
 
   test("bounds oversized records below Delta's 16 MiB JSONL limit", async () => {

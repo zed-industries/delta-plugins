@@ -8,7 +8,7 @@ export type SavedThreadState =
       tag: "active";
       mode: "shared";
       producerId: ProducerId;
-      publication: Publication;
+      origin: ThreadOrigin;
       binding: ThreadBinding;
       cursor: RecordingCursor;
       checkouts: Record<string, SavedCheckout>;
@@ -17,7 +17,7 @@ export type SavedThreadState =
       tag: "paused";
       mode: "shared";
       producerId: ProducerId;
-      publication: Publication | null;
+      origin: ThreadOrigin | null;
       binding: ThreadBinding;
       cursor: RecordingCursor;
       error: Failure | null;
@@ -42,6 +42,18 @@ export type SavedThreadState =
       owner: string;
     };
 
+export type ForkPoint =
+  { tag: "recorded"; after: string; externalId: ProducerId } | { tag: "watch_item"; itemId: string };
+
+export type ForkOrigin = {
+  parentThreadId: ThreadId;
+  point: ForkPoint;
+  withoutWorktrees: boolean;
+  name: string | null;
+};
+
+export type ThreadOrigin = { tag: "root"; publication: Publication } | { tag: "fork"; fork: ForkOrigin };
+
 // TODO: Add exclusive session ownership state so concurrent processes on the same session don't race on recording, mounts, or watches.
 export type ThreadState =
   | { tag: "unbound" }
@@ -65,7 +77,7 @@ export type ThreadConnectionState =
       tag: "creating";
       opId: OpId;
       attempt: number;
-      publication: Publication;
+      origin: ThreadOrigin;
       binding: ThreadBinding;
       lastError: Failure | null;
       checkouts: Record<string, SavedCheckout>;
@@ -74,7 +86,7 @@ export type ThreadConnectionState =
       tag: "backoff";
       opId: OpId;
       attempt: number;
-      publication: Publication;
+      origin: ThreadOrigin;
       binding: ThreadBinding;
       error: Failure;
       checkouts: Record<string, SavedCheckout>;
@@ -90,7 +102,7 @@ export type ThreadConnectionState =
     };
 
 export type ReadyMounts =
-  | { tag: "checkouts"; publication: Publication; checkouts: Record<string, CheckoutState> }
+  | { tag: "checkouts"; origin: ThreadOrigin; checkouts: Record<string, CheckoutState> }
   | { tag: "thread"; owner: string; state: ThreadMountState };
 
 export type MountedCheckout = { reference: WorktreeRef; directory: string };
@@ -158,7 +170,7 @@ export type RemoteMessage = { id: string } & (
 );
 
 type WatchState =
-  | { tag: "unavailable" }
+  | { tag: "idle" | "unavailable" }
   | { tag: "connecting" | "backoff"; opId: OpId; attempt: number }
   | {
       tag: "live";
@@ -217,6 +229,7 @@ export type ThreadEvent =
       checkoutDirectories?: readonly string[];
       explicitDestination?: boolean;
     }
+  | { tag: "fork"; producerId: ProducerId; fork: ForkOrigin }
   | { tag: "create_thread_result"; opId: OpId; result: Result<ThreadId, CommandError> }
   | { tag: "retry_create_thread"; opId: OpId }
   | { tag: "check_messages" }
@@ -229,6 +242,7 @@ export type ThreadEvent =
       fencedTurns?: readonly number[];
     }
   | { tag: "retry_record_messages"; opId: OpId }
+  | { tag: "watch_requested"; requested: boolean }
   | { tag: "thread_watch_update"; opId: OpId; update: WatchUpdate }
   | { tag: "thread_watch_ended"; opId: OpId; error: CommandError }
   | { tag: "retry_thread_watch"; opId: OpId }
@@ -247,18 +261,24 @@ export type ThreadEvent =
 
 export type Effect =
   | { tag: "choose_destination"; opId: OpId; args: string; findCheckout: boolean }
-  | { tag: "create_thread"; opId: OpId; producerId: ProducerId; publication: Publication; binding: ThreadBinding }
+  | { tag: "create_thread"; opId: OpId; producerId: ProducerId; origin: ThreadOrigin; binding: ThreadBinding }
   | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
   | { tag: "end_turn_recording" }
   | { tag: "finish_recorded_turn"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
   | { tag: "abort_turn"; id: string }
-  | { tag: "watch_thread"; opId: OpId; threadId: ThreadId; producerId: ProducerId }
+  | {
+      tag: "watch_thread";
+      opId: OpId;
+      threadId: ThreadId;
+      producerId: ProducerId;
+      forkedFrom: ThreadId | null;
+    }
   | { tag: "deliver_remote_message"; message: RemoteMessage }
   | {
       tag: "connect_checkout";
       opId: OpId;
       threadId: ThreadId;
-      publication: Publication;
+      organizationId: string;
       worktrees: readonly WorktreeRef[];
       ensureAttachment: boolean;
       checkout: { directory: string; reference: WorktreeRef | null };
@@ -267,7 +287,7 @@ export type Effect =
   | { tag: "mount_thread"; opId: OpId; threadId: ThreadId; owner: string }
   /** Await the bounded request before stopping the mount on clean close. */
   | { tag: "release_thread_checkouts"; threadId: ThreadId; owner: string }
-  | { tag: "schedule_timer"; opId: OpId; at: number; event: ThreadEvent }
+  | { tag: "schedule_timer"; opId: OpId; at: number; event: Extract<ThreadEvent, { tag: `retry_${string}` }> }
   | { tag: "cancel"; opId: OpId };
 
 export type Notice =
@@ -321,18 +341,24 @@ export type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
 export class Thread {
   #state: ThreadState;
   #clock: Clock;
+  #watchRequested: boolean;
   #nextOpId = 1;
 
-  constructor(clock: Clock) {
+  constructor(clock: Clock, watchRequested = true) {
     this.#state = { tag: "unbound" };
     this.#clock = clock;
+    this.#watchRequested = watchRequested;
   }
 
-  static restore(saved: unknown, clock: Clock): Result<{ thread: Thread; effects: Effect[] }, string> {
+  static restore(
+    saved: unknown,
+    clock: Clock,
+    watchRequested = true,
+  ): Result<{ thread: Thread; effects: Effect[] }, string> {
     const parsed = parseSavedThreadState(saved);
     if (!parsed.ok) return parsed;
 
-    const thread = new Thread(clock);
+    const thread = new Thread(clock, watchRequested);
     const effects: Effect[] = [];
 
     switch (parsed.value.tag) {
@@ -349,6 +375,7 @@ export class Thread {
         break;
     }
 
+    thread.#updateWatch(effects);
     return { ok: true, value: { thread, effects } };
   }
 
@@ -399,7 +426,7 @@ export class Thread {
     const state = this.#state;
     if (state.tag === "unbound") return ok({ tag: "new" });
     if (state.tag === "choosing_destination") return err({ tag: "share_in_progress" });
-    const destinationSet = state.tag === "active" || state.mode === "joined" || state.publication !== null;
+    const destinationSet = state.tag === "active" || state.mode === "joined" || state.origin !== null;
     if (explicitDestination && destinationSet) return err({ tag: "share_destination_set" });
     if (this.isSyncing) return err({ tag: "already_syncing" });
     return ok(destinationSet ? { tag: "resume" } : { tag: "pick_destination" });
@@ -408,14 +435,13 @@ export class Thread {
   threadLink(): Result<string, LinkUnavailable> {
     const state = this.#state.tag === "choosing_destination" ? this.#state.previous : this.#state;
     if (state.tag === "unbound") return err({ tag: "session_unshared" });
-    if (state.tag === "paused" && state.mode === "shared" && state.publication === null) {
+    if (state.tag === "paused" && state.mode === "shared" && state.origin === null) {
       return err({ tag: "link_no_destination" });
     }
     const url = this.url;
     return url === null ? err({ tag: "link_pending" }) : ok(url);
   }
 
-  // TODO: Support forked sessions via delta thread create --parent --fork-after (for Pi /fork and /tree branches).
   step(event: ThreadEvent): StepResult {
     const effects: Effect[] = [];
     const notices: Notice[] = [];
@@ -466,7 +492,7 @@ export class Thread {
             this.#ensureThread(
               {
                 producerId: event.producerId,
-                publication: event.publication,
+                origin: { tag: "root", publication: event.publication },
                 cursor: { entryId: null, sequence: 1 },
                 checkouts: Object.fromEntries(
                   (event.checkoutDirectories ?? []).map((directory) => [directory, { reference: null }]),
@@ -482,9 +508,14 @@ export class Thread {
               this.#enterJoined(this.#state, effects);
               break;
             }
-            const { producerId, publication, binding, cursor, checkouts } = this.#state;
+            const { producerId, origin, binding, cursor, checkouts } = this.#state;
             this.#ensureThread(
-              { producerId, publication: publication ?? event.publication, cursor, checkouts },
+              {
+                producerId,
+                origin: origin ?? { tag: "root", publication: event.publication },
+                cursor,
+                checkouts,
+              },
               binding,
               effects,
             );
@@ -540,11 +571,27 @@ export class Thread {
         break;
       }
 
+      case "fork": {
+        if (this.#state.tag !== "unbound") break;
+
+        this.#ensureThread(
+          {
+            producerId: event.producerId,
+            origin: { tag: "fork", fork: event.fork },
+            cursor: { entryId: null, sequence: 1 },
+            checkouts: {},
+          },
+          { tag: "pending", threadId: null },
+          effects,
+        );
+        break;
+      }
+
       case "create_thread_result": {
         if (this.#state.tag !== "active") break;
         if (this.#state.thread.tag !== "creating" || this.#state.thread.opId !== event.opId) break;
 
-        const { attempt, publication, binding, checkouts } = this.#state.thread;
+        const { attempt, origin, binding, checkouts } = this.#state.thread;
         const result =
           event.result.ok && binding.threadId !== null && event.result.value !== binding.threadId
             ? err({
@@ -565,7 +612,7 @@ export class Thread {
             tag: "backoff",
             opId: timerOpId,
             attempt,
-            publication,
+            origin,
             binding,
             error: toFailure(result.error),
             checkouts,
@@ -580,7 +627,11 @@ export class Thread {
         } else {
           const error = toFailure(result.error);
           this.#pause(this.#state, error);
-          notices.push({ tag: "thread_create_failed", error, retry: binding.tag === "pending" ? "share" : "resume" });
+          notices.push({
+            tag: "thread_create_failed",
+            error,
+            retry: binding.tag === "pending" && origin.tag === "root" ? "share" : "resume",
+          });
         }
         break;
       }
@@ -662,6 +713,10 @@ export class Thread {
         break;
       }
 
+      case "watch_requested":
+        this.#watchRequested = event.requested;
+        break;
+
       case "thread_watch_update": {
         if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
 
@@ -719,9 +774,10 @@ export class Thread {
 
           case "publication":
             if (watch.tag === "live") {
+              const previous = watch.publication;
               watch.publication = update.publication;
               if (thread.mounts.tag === "checkouts") {
-                if (!matchesPublication(watch.publication, thread.mounts.publication)) {
+                if (!matchesPublication(previous, watch.publication)) {
                   this.#deferOpeningCheckouts(effects);
                 }
                 this.#connectWaitingCheckouts(effects, notices);
@@ -1066,7 +1122,7 @@ export class Thread {
           break;
         }
         if (this.#state.tag === "paused") {
-          const retry = this.#state.mode === "shared" && this.#state.publication === null ? "share" : "resume";
+          const retry = this.#state.mode === "shared" && this.#state.origin === null ? "share" : "resume";
           notices.push({ tag: "already_paused", retry });
           break;
         }
@@ -1118,9 +1174,9 @@ export class Thread {
           case "paused": {
             if (this.#state.mode === "joined") {
               this.#enterJoined(this.#state, effects);
-            } else if (this.#state.publication !== null) {
-              const { producerId, publication, binding, cursor, checkouts } = this.#state;
-              this.#resumeShared({ producerId, publication, cursor, checkouts }, binding, effects);
+            } else if (this.#state.origin !== null) {
+              const { producerId, origin, binding, cursor, checkouts } = this.#state;
+              this.#resumeShared({ producerId, origin, cursor, checkouts }, binding, effects);
             } else {
               notices.push({ tag: "resume_no_destination" });
               break;
@@ -1166,6 +1222,7 @@ export class Thread {
       }
     }
 
+    this.#updateWatch(effects);
     return { effects, notices };
   }
 
@@ -1179,15 +1236,15 @@ export class Thread {
   }
 
   #enterReady(recording: SharedRecording, id: ThreadId, url: string | null, effects: Effect[]): void {
-    const { producerId, publication, cursor, checkouts } = recording;
+    const { producerId, origin, cursor, checkouts } = recording;
     const ready: Extract<ThreadConnectionState, { tag: "ready" }> = {
       tag: "ready",
       threadId: id,
       recording: { tag: "idle" },
       url,
-      watch: { tag: "unavailable" },
+      watch: { tag: "idle" },
       upload: null,
-      mounts: { tag: "checkouts", publication, checkouts: {} },
+      mounts: { tag: "checkouts", origin, checkouts: {} },
     };
     this.#state = {
       tag: "active",
@@ -1197,10 +1254,9 @@ export class Thread {
     };
 
     this.#startRecordingPass(1, null, effects);
-    this.#startWatch(1, effects);
     ready.mounts = {
       tag: "checkouts",
-      publication,
+      origin,
       checkouts: Object.fromEntries<CheckoutState>(
         Object.entries(checkouts).map(([directory, checkout]) => [
           directory,
@@ -1222,7 +1278,7 @@ export class Thread {
         threadId,
         recording: { tag: "idle" },
         url,
-        watch: { tag: "unavailable" },
+        watch: { tag: "idle" },
         upload: null,
         mounts: { tag: "thread", owner, state: { tag: "blocked" } },
       },
@@ -1230,7 +1286,6 @@ export class Thread {
     };
 
     this.#startRecordingPass(1, null, effects);
-    this.#startWatch(1, effects);
     this.#startThreadMount(1, effects);
   }
 
@@ -1254,14 +1309,14 @@ export class Thread {
       tag: "paused",
       mode: "shared",
       ...shared,
-      publication: error !== null && binding.tag === "pending" ? null : shared.publication,
+      origin: error !== null && binding.tag === "pending" && shared.origin.tag === "root" ? null : shared.origin,
       binding,
       error,
     };
   }
 
   #ensureThread(
-    { producerId, publication, cursor, checkouts }: SharedRecording,
+    { producerId, origin, cursor, checkouts }: SharedRecording,
     binding: ThreadBinding,
     effects: Effect[],
     attempt = 1,
@@ -1271,11 +1326,11 @@ export class Thread {
     this.#state = {
       tag: "active",
       producerId,
-      thread: { tag: "creating", opId, attempt, publication, binding, lastError, checkouts },
+      thread: { tag: "creating", opId, attempt, origin, binding, lastError, checkouts },
       cursor,
     };
 
-    effects.push({ tag: "create_thread", opId, producerId, publication, binding });
+    effects.push({ tag: "create_thread", opId, producerId, origin, binding });
   }
 
   #startRecordingPass(attempt: number, lastError: Failure | null, effects: Effect[]): void {
@@ -1349,14 +1404,14 @@ export class Thread {
     const {
       threadId,
       watch,
-      mounts: { publication, checkouts },
+      mounts: { origin, checkouts },
     } = this.#state.thread;
     if (watch.tag !== "live" || watch.publication === null || watch.worktrees === null) {
       checkouts[directory] = { tag: "waiting", reference, attempt };
       return;
     }
 
-    if (!matchesPublication(watch.publication, publication)) {
+    if (origin.tag === "root" && !matchesPublication(watch.publication, origin.publication)) {
       checkouts[directory] = { tag: "blocked", reference };
       notices.push({
         tag: "checkout_failed",
@@ -1375,7 +1430,7 @@ export class Thread {
       tag: "connect_checkout",
       opId,
       threadId,
-      publication,
+      organizationId: watch.publication.organizationId,
       worktrees: watch.worktrees,
       ensureAttachment,
       checkout: { directory, reference },
@@ -1476,16 +1531,38 @@ export class Thread {
     }
   }
 
+  #updateWatch(effects: Effect[]): void {
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
+
+    const thread = this.#state.thread;
+    const { mounts, watch } = thread;
+    // Connecting a checkout requires fresh publication and worktree metadata from the watch.
+    const needed =
+      this.#watchRequested ||
+      (mounts.tag === "checkouts" &&
+        Object.values(mounts.checkouts).some(({ tag }) => tag === "waiting" || tag === "opening" || tag === "backoff"));
+    if (needed && watch.tag === "idle") {
+      this.#startWatch(1, effects);
+    } else if (!needed && watch.tag !== "idle") {
+      cancelWatch(watch, effects);
+      thread.watch = { tag: "idle" };
+    }
+  }
+
   #startWatch(attempt: number, effects: Effect[]): void {
     if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
     const opId = this.#allocOp();
+    const { mounts } = this.#state.thread;
+    const forkedFrom =
+      mounts.tag === "checkouts" && mounts.origin.tag === "fork" ? mounts.origin.fork.parentThreadId : null;
     this.#state.thread.watch = { tag: "connecting", opId, attempt };
     effects.push({
       tag: "watch_thread",
       opId,
       threadId: this.#state.thread.threadId,
       producerId: this.#state.producerId,
+      forkedFrom,
     });
   }
 
@@ -1494,8 +1571,8 @@ export class Thread {
   }
 }
 
-function matchesPublication(watched: WatchedPublication | null, requested: Publication): boolean {
-  return watched?.organizationId === requested.organizationId && watched.visibility === requested.visibility;
+function matchesPublication(a: WatchedPublication | null, b: WatchedPublication | null): boolean {
+  return a?.organizationId === b?.organizationId && a?.visibility === b?.visibility;
 }
 
 export function threadUrlOf(state: Readonly<ThreadState>): string | null {
@@ -1576,14 +1653,14 @@ function sharedRecordingOf({ producerId, cursor, thread }: Extract<ThreadState, 
     }
     return {
       producerId,
-      publication: thread.mounts.publication,
+      origin: thread.mounts.origin,
       cursor,
       checkouts: savedCheckouts(thread.mounts.checkouts),
     };
   }
   return {
     producerId,
-    publication: thread.publication,
+    origin: thread.origin,
     cursor,
     checkouts: thread.checkouts,
   };
@@ -1625,18 +1702,9 @@ export function parseSavedThreadState(value: unknown): Result<SavedThreadState, 
   const binding = parseBinding(value.binding);
   if (!binding.ok) return binding;
 
-  let publication: Publication | null = null;
-  if (value.publication !== null) {
-    const { publication: target } = value;
-    if (!isRecord(target) || !isNonEmptyString(target.organizationId) || !isVisibility(target.visibility)) {
-      return err("invalid publication");
-    }
-
-    const { organizationName } = target;
-    if (organizationName !== null && !isNonEmptyString(organizationName))
-      return err("invalid publication.organizationName");
-    publication = { organizationId: target.organizationId, organizationName, visibility: target.visibility };
-  }
+  const parsedOrigin = value.origin === null ? ok(null) : parseOrigin(value.origin);
+  if (!parsedOrigin.ok) return parsedOrigin;
+  const origin = parsedOrigin.value;
 
   const session = {
     mode: "shared" as const,
@@ -1646,7 +1714,7 @@ export function parseSavedThreadState(value: unknown): Result<SavedThreadState, 
     checkouts: checkouts.value,
   };
   if (value.tag === "paused") {
-    if (binding.value.tag === "accepted" && publication === null) return err("missing accepted publication");
+    if (binding.value.tag === "accepted" && origin === null) return err("missing accepted origin");
     let error: Failure | null = null;
     if (value.error !== null) {
       if (!isRecord(value.error)) return err("invalid paused.error");
@@ -1658,12 +1726,69 @@ export function parseSavedThreadState(value: unknown): Result<SavedThreadState, 
     return ok({
       tag: "paused",
       ...session,
-      publication,
+      origin,
       error,
     });
   }
 
-  return publication === null ? err("missing active publication") : ok({ tag: "active", ...session, publication });
+  return origin === null ? err("missing active origin") : ok({ tag: "active", ...session, origin });
+}
+
+function parsePublication(value: unknown): Result<Publication, string> {
+  if (!isRecord(value) || !isNonEmptyString(value.organizationId) || !isVisibility(value.visibility)) {
+    return err("invalid publication");
+  }
+  const { organizationName } = value;
+  if (organizationName !== null && !isNonEmptyString(organizationName)) {
+    return err("invalid publication.organizationName");
+  }
+  return ok({ organizationId: value.organizationId, organizationName, visibility: value.visibility });
+}
+
+function parseOrigin(value: unknown): Result<ThreadOrigin, string> {
+  if (!isRecord(value)) return err("invalid origin");
+
+  if (value.tag === "root") {
+    const publication = parsePublication(value.publication);
+    return publication.ok ? ok({ tag: "root", publication: publication.value }) : publication;
+  }
+
+  if (value.tag === "fork") {
+    const { fork } = value;
+    if (
+      !isRecord(fork) ||
+      !isNonEmptyString(fork.parentThreadId) ||
+      typeof fork.withoutWorktrees !== "boolean" ||
+      (fork.name !== null && !isNonEmptyString(fork.name))
+    ) {
+      return err("invalid fork origin");
+    }
+    const point = parseForkPoint(fork.point);
+    if (!point.ok) return point;
+
+    return ok({
+      tag: "fork",
+      fork: {
+        parentThreadId: threadId(fork.parentThreadId),
+        point: point.value,
+        withoutWorktrees: fork.withoutWorktrees,
+        name: fork.name,
+      },
+    });
+  }
+
+  return err("invalid origin");
+}
+
+function parseForkPoint(value: unknown): Result<ForkPoint, string> {
+  if (!isRecord(value)) return err("invalid fork point");
+  if (value.tag === "recorded" && isNonEmptyString(value.after) && isNonEmptyString(value.externalId)) {
+    return ok({ tag: "recorded", after: value.after, externalId: producerId(value.externalId) });
+  }
+  if (value.tag === "watch_item" && isNonEmptyString(value.itemId)) {
+    return ok({ tag: "watch_item", itemId: value.itemId });
+  }
+  return err("invalid fork point");
 }
 
 function parseCheckouts(saved: unknown): Result<Record<string, SavedCheckout>, string> {

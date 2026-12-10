@@ -5,10 +5,10 @@ import { readLandMetadata } from "../land-result.ts";
 import type {
   CommandError,
   MountedCheckout,
-  Publication,
   RemoteMessage,
   RemoteOutputBlock,
   Result,
+  ThreadOrigin,
   WatchUpdate,
 } from "../thread.ts";
 
@@ -37,25 +37,39 @@ export class DeltaCli {
 
   async createThread(
     producer: ProducerId,
-    publication: Publication,
+    origin: ThreadOrigin,
     signal: AbortSignal,
   ): Promise<Result<ThreadId, CommandError>> {
-    const output = await this.#run(
-      [
-        "thread",
-        "create",
-        "--source",
-        this.#source,
-        "--external-id",
-        producer,
-        "--organization",
-        publication.organizationId,
-        "--visibility",
-        publication.visibility,
-      ],
-      signal,
-    );
+    const args = ["thread", "create", "--source", this.#source, "--external-id", producer];
+    switch (origin.tag) {
+      case "root":
+        args.push("--organization", origin.publication.organizationId, "--visibility", origin.publication.visibility);
+        break;
 
+      case "fork": {
+        const { fork } = origin;
+        args.push("--parent", fork.parentThreadId);
+        const name = fork.name?.trim();
+        if (name) {
+          args.push("--name", name);
+        }
+        switch (fork.point.tag) {
+          case "recorded":
+            args.push("--fork-after", fork.point.after, "--fork-external-id", fork.point.externalId);
+            break;
+
+          case "watch_item":
+            args.push("--fork-after-item", fork.point.itemId);
+            break;
+        }
+        if (fork.withoutWorktrees) {
+          args.push("--no-worktrees");
+        }
+        break;
+      }
+    }
+
+    const output = await this.#run(args, signal);
     return parseOutput(output, (value) =>
       value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
         ? { ok: true, value: threadId(value.thread_id) }
@@ -219,10 +233,13 @@ export class DeltaCli {
     startProcess: StartCliStream,
     signal: AbortSignal,
     onUpdate: (update: WatchUpdate) => void,
+    forkedFrom: ThreadId | null = null,
   ): Promise<CommandError> {
     let ready = false;
     let error: CommandError | null = null;
     const stop = new AbortController();
+    // Keep items and comments in watch order while coalescing updates by ID.
+    let snapshot = forkedFrom === null ? null : new Map<string, ForkSnapshotEntry>();
 
     // Hide this producer's own records without joining as a participant.
     const argv = [
@@ -266,7 +283,51 @@ export class DeltaCli {
           return;
         }
 
-        const update = frame === null ? null : parseWatchUpdate(frame);
+        if (frame === null) return;
+
+        if (snapshot !== null) {
+          if (frame.type === "item" && isRecord(frame.item)) {
+            const { item } = frame;
+            if (!isNonEmptyString(item.id)) return;
+            const content = isRecord(item.content) ? item.content : null;
+            const afterId = isNonEmptyString(item.after_id) ? item.after_id : null;
+            const isForkOrigin =
+              item.kind === "subthread_event" && content?.event === "forked-from" && content.thread_id === forkedFrom;
+            snapshot.set(`item:${item.id}`, { tag: "item", afterId, isForkOrigin, update: parseWatchUpdate(frame) });
+            return;
+          }
+
+          if (frame.type === "comment" && isRecord(frame.comment)) {
+            const { comment } = frame;
+            if (!isNonEmptyString(comment.id)) return;
+            const update = parseWatchUpdate(frame);
+            if (update !== null) {
+              const deliveredWith = isNonEmptyString(comment.delivered_with) ? comment.delivered_with : null;
+              snapshot.set(`comment:${comment.id}`, { tag: "comment", deliveredWith, update });
+            }
+            return;
+          }
+
+          if ((frame.type === "remove" || frame.type === "comment.remove") && isNonEmptyString(frame.id)) {
+            const kind = frame.type === "remove" ? "item" : "comment";
+            snapshot.delete(`${kind}:${frame.id}`);
+            return;
+          }
+
+          if (frame.type === "live") {
+            const inherited = inheritedSnapshotItems(snapshot);
+            for (const [key, entry] of snapshot) {
+              const itemKey =
+                entry.tag === "item" ? key : entry.deliveredWith === null ? null : `item:${entry.deliveredWith}`;
+              if (entry.update !== null && (itemKey === null || !inherited.has(itemKey))) {
+                onUpdate(entry.update);
+              }
+            }
+            snapshot = null;
+          }
+        }
+
+        const update = parseWatchUpdate(frame);
         if (update !== null) {
           onUpdate(update);
         }
@@ -626,6 +687,27 @@ function isAppendReceipt(
     (value.turn_sequence ?? null) === (turnSequence ?? null) &&
     (value.disposition === "recorded" || value.disposition === "duplicate" || value.disposition === "fenced")
   );
+}
+
+type ForkSnapshotEntry =
+  | { tag: "item"; afterId: string | null; isForkOrigin: boolean; update: WatchUpdate | null }
+  | { tag: "comment"; deliveredWith: string | null; update: WatchUpdate };
+
+function inheritedSnapshotItems(snapshot: ReadonlyMap<string, ForkSnapshotEntry>): Set<string> {
+  const inherited = new Set<string>();
+  let current: string | null = null;
+  for (const [key, entry] of snapshot) {
+    if (entry.tag === "item" && entry.isForkOrigin) {
+      current = key;
+      break;
+    }
+  }
+  while (current !== null && !inherited.has(current)) {
+    inherited.add(current);
+    const entry = snapshot.get(current);
+    current = entry?.tag === "item" && entry.afterId !== null ? `item:${entry.afterId}` : null;
+  }
+  return inherited;
 }
 
 function parseErrorEnvelope(error: Record<string, unknown>): CommandError {

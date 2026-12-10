@@ -29,13 +29,14 @@ export function remoteMessageEntry(
   display: boolean;
   details: { key: string; display?: RemoteDisplay };
 } {
+  const key = remoteDeliveryKey(message);
   if (message.tag === "recovery_fork") {
     const text = stripVTControlCharacters(message.text);
     return {
       customType: REMOTE_MESSAGE_TYPE,
       content: `[Delta] ${text}`,
       display: true,
-      details: { key: `${message.tag}:${message.id}` },
+      details: { key },
     };
   }
 
@@ -48,7 +49,7 @@ export function remoteMessageEntry(
       content: `[Delta] Landing result${name ? ` (${name})` : ""}\n\n${text}`,
       display: true,
       details: {
-        key: `transcript_item:${message.id}`,
+        key,
         display: {
           author: name || "Delta",
           person,
@@ -91,7 +92,7 @@ export function remoteMessageEntry(
       customType: REMOTE_MESSAGE_TYPE,
       content: `[Delta] ${label}${name ? ` (${name})` : ""}${text ? `\n\n${text}` : ""}`,
       display: true,
-      details: { key: `transcript_item:${message.id}`, display },
+      details: { key, display },
     };
   }
 
@@ -150,7 +151,7 @@ export function remoteMessageEntry(
     content: `[Delta] ${author}${message.agent && name ? " (agent)" : ""} ${heading}:\n\n${quoted}${text}`,
     display: true,
     details: {
-      key: `${message.tag}:${message.id}`,
+      key,
       display: {
         author,
         person,
@@ -163,6 +164,11 @@ export function remoteMessageEntry(
       },
     },
   };
+}
+
+export function remoteDeliveryKey(message: RemoteMessage): string {
+  const tag = message.tag === "land_result" || message.tag === "tool_output" ? "transcript_item" : message.tag;
+  return `${tag}:${message.id}`;
 }
 
 export function remoteMessageKeys(entries: readonly SessionEntry[]): Set<string> {

@@ -10,14 +10,11 @@ import { DeltaCli } from "../core/runtime/cli.ts";
 import type { MountedThread, ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
-import {
-  DeltaPiThread,
-  prepareJoinedResume,
-  releaseJoinedCheckouts,
-  threadStatePath,
-  writeThreadState,
-} from "./thread.ts";
+import { DeltaPiSession } from "./session.ts";
+import { sessionStatePath, writeSessionState } from "./session-state.ts";
 import { repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
+import { prepareJoinedResume, releaseJoinedCheckouts } from "./thread.ts";
+import type { DeltaPiThread } from "./thread.ts";
 import { formatFailure, notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
@@ -28,12 +25,13 @@ export default function delta(pi: ExtensionAPI): void {
     executable: process.env.DELTA_CLI,
   });
 
-  let active: DeltaPiThread | null = null;
+  let session: DeltaPiSession | null = null;
+  const currentThread = () => session?.current ?? null;
   let pendingAutomaticShare: DeltaPiThread | null = null;
   let joining = false;
 
   pi.registerMessageRenderer(REMOTE_MESSAGE_TYPE, (message, options, theme) =>
-    renderRemoteMessage(message, options, theme, (reference) => active?.checkoutDirectory(reference) ?? null),
+    renderRemoteMessage(message, options, theme, (reference) => currentThread()?.checkoutDirectory(reference) ?? null),
   );
 
   pi.on("session_before_switch", async (event, ctx) => {
@@ -44,13 +42,15 @@ export default function delta(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (event, ctx) => {
     pendingAutomaticShare = null;
-    await active?.close(ctx);
-    const session = await DeltaPiThread.start(cli, pi, ctx);
-    active = session;
+    await session?.close(ctx);
+    session = null;
+    const forked = event.reason === "fork" || (event.reason === "startup" && process.argv.includes("--fork"));
+    session = await DeltaPiSession.start(cli, pi, ctx, forked);
+    const thread = session.current;
 
     const { reason } = event;
-    if (reason !== "new" && reason !== "startup") return;
-    const plan = session.planShare(false);
+    if (thread === null || forked || (reason !== "new" && reason !== "startup")) return;
+    const plan = thread.planShare(false);
     if (!plan.ok || plan.value.tag !== "new") return;
     if (!ctx.sessionManager.getSessionFile() || !ctx.isProjectTrusted()) return;
 
@@ -60,10 +60,10 @@ export default function delta(pi: ExtensionAPI): void {
     }
 
     // TODO: Offer one-time /delta-setup on startup when a trusted Git repo has no .delta/settings.json yet.
-    pendingAutomaticShare = session;
+    pendingAutomaticShare = thread;
     void repositoryPublication(ctx.cwd)
       .then((result) => {
-        if (pendingAutomaticShare !== session) return;
+        if (pendingAutomaticShare !== thread) return;
         pendingAutomaticShare = null;
 
         if (!result.ok) {
@@ -72,7 +72,7 @@ export default function delta(pi: ExtensionAPI): void {
         }
 
         if (result.value !== null) {
-          session.dispatch(
+          thread.dispatch(
             {
               tag: "share",
               producerId: producerId(ctx.sessionManager.getSessionId()),
@@ -84,7 +84,7 @@ export default function delta(pi: ExtensionAPI): void {
         }
       })
       .catch((error: unknown) => {
-        if (pendingAutomaticShare !== session) return;
+        if (pendingAutomaticShare !== thread) return;
         pendingAutomaticShare = null;
         reportError(ctx, error);
       });
@@ -92,22 +92,21 @@ export default function delta(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async (_event, ctx) => {
     pendingAutomaticShare = null;
-    await active?.close(ctx);
-    active = null;
+    await session?.close(ctx);
+    session = null;
   });
 
   // TODO: Include _meta.delta live-turn telemetry.
   // TODO: Call delta thread capture start/stop around editing tools (bash/edit/write) once worktree mounts exist, and generate post-turn search summaries.
   // Read saved history; message_end runs before Pi saves the final message.
-  const recordSavedMessages = (_event: unknown, ctx: ExtensionContext): void => {
-    active?.dispatch({ tag: "check_messages" }, ctx);
-  };
+  const recordSavedMessages = (_event: unknown, ctx: ExtensionContext) => session?.checkMessages(ctx);
   pi.on("message_start", recordSavedMessages);
   pi.on("context", recordSavedMessages);
   pi.on("tool_execution_start", recordSavedMessages);
   pi.on("turn_end", recordSavedMessages);
-  pi.on("agent_start", (_event, ctx) => active?.startTurn(ctx));
-  pi.on("agent_settled", (event, ctx) => active?.finishTurn(event.aborted, ctx));
+  pi.on("agent_start", (_event, ctx) => session?.startTurn(ctx));
+  pi.on("agent_settled", (event, ctx) => session?.finishTurn(event.aborted, ctx));
+  pi.on("session_tree", (event, ctx) => session?.select(ctx, event.oldLeafId));
   pi.on("session_info_changed", recordSavedMessages);
 
   // TODO: Add /delta-unshare, /delta-invite, /delta-org, and /delta-update.
@@ -115,8 +114,8 @@ export default function delta(pi: ExtensionAPI): void {
     description: "Sync this Pi session and its Git repository to Delta",
     handler: (args, ctx) => {
       pendingAutomaticShare = null;
-      const session = active;
-      if (session === null) return Promise.resolve();
+      const thread = currentThread();
+      if (thread === null) return Promise.resolve();
 
       if (!ctx.sessionManager.getSessionFile()) {
         notify(
@@ -127,7 +126,7 @@ export default function delta(pi: ExtensionAPI): void {
         return Promise.resolve();
       }
 
-      session.dispatch(
+      thread.dispatch(
         { tag: "choose_destination", producerId: producerId(ctx.sessionManager.getSessionId()), args },
         ctx,
       );
@@ -144,17 +143,17 @@ export default function delta(pi: ExtensionAPI): void {
         return;
       }
 
-      const session = active;
-      if (session === null) return;
+      const thread = currentThread();
+      if (thread === null) return;
 
       if (!ctx.isIdle()) {
         notify("Wait for the current turn to finish before joining a Delta thread.", "warning", ctx);
         return;
       }
 
-      const currentJoined = session.joinedThread();
+      const currentJoined = thread.joinedThread();
       if (currentJoined !== null && (target === currentJoined.threadId || target === currentJoined.url)) {
-        session.dispatch({ tag: "resume" }, ctx);
+        thread.dispatch({ tag: "resume" }, ctx);
         return;
       }
 
@@ -178,7 +177,7 @@ export default function delta(pi: ExtensionAPI): void {
         if (mounted.ok) {
           unusedMount = mounted.value;
         }
-        if (active !== session) return;
+        if (currentThread() !== thread) return;
 
         if (!mounted.ok) {
           notify(`Couldn't join that thread. ${formatFailure(mounted.error, "/delta-join")}`, "error", ctx);
@@ -187,7 +186,7 @@ export default function delta(pi: ExtensionAPI): void {
 
         const { threadId, directory, worktrees } = mounted.value;
         if (currentJoined !== null && currentJoined.threadId === threadId) {
-          session.dispatch({ tag: "resume" }, ctx);
+          thread.dispatch({ tag: "resume" }, ctx);
           return;
         }
 
@@ -204,26 +203,31 @@ export default function delta(pi: ExtensionAPI): void {
         await mkdir(dirname(path), { recursive: true, mode: 0o700 });
         await writeFile(path, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
         sessionFile = path;
-        statePath = threadStatePath(newSessionId);
-        await writeThreadState(statePath, {
-          tag: "active",
-          mode: "joined",
-          producerId: producerId(newSessionId),
-          threadId,
-          url: null,
-          cursor: { entryId: null, sequence: 1 },
-          owner,
+        const root = producerId(newSessionId);
+        statePath = sessionStatePath(root);
+        await writeSessionState(root, {
+          external: null,
+          forks: {},
+          root: {
+            tag: "active",
+            mode: "joined",
+            producerId: root,
+            threadId,
+            url: null,
+            cursor: { entryId: null, sequence: 1 },
+            owner,
+          },
         });
 
         // Keep this initial mount open while Pi switches; session_start opens its own mount connection before returning.
         const { cancelled } = await ctx.switchSession(sessionFile);
         switched = !cancelled;
       } catch (error: unknown) {
-        if (active === session) {
+        if (currentThread() === thread) {
           reportError(ctx, error);
         }
       } finally {
-        if (!switched && unusedMount !== null && (sessionFile === null || active === session)) {
+        if (!switched && unusedMount !== null && (sessionFile === null || currentThread() === thread)) {
           await releaseJoinedCheckouts(cli, unusedMount.threadId, unusedMount.owner, ctx);
         }
         controller.abort();
@@ -241,17 +245,17 @@ export default function delta(pi: ExtensionAPI): void {
   pi.registerCommand("delta-setup", {
     description: "Configure automatic Delta syncing for this repo",
     handler: async (_args, ctx) => {
-      const session = active;
+      const thread = currentThread();
       try {
-        const result = await setupRepository(cli, ctx, () => active === session);
-        if (active !== session) return;
+        const result = await setupRepository(cli, ctx, () => currentThread() === thread);
+        if (currentThread() !== thread) return;
         if (!result.ok) {
           notify(result.error, "error", ctx);
         } else if (result.value !== null) {
           notify(result.value, "info", ctx);
         }
       } catch (error: unknown) {
-        if (active === session) {
+        if (currentThread() === thread) {
           reportError(ctx, error);
         }
       }
@@ -262,14 +266,14 @@ export default function delta(pi: ExtensionAPI): void {
     description: "Pause syncing this Pi session to Delta",
     handler: async (_args, ctx) => {
       pendingAutomaticShare = null;
-      active?.dispatch({ tag: "pause" }, ctx);
+      currentThread()?.dispatch({ tag: "pause" }, ctx);
     },
   });
 
   pi.registerCommand("delta-resume", {
     description: "Resume syncing this Pi session to Delta",
     handler: async (_args, ctx) => {
-      active?.dispatch({ tag: "resume" }, ctx);
+      currentThread()?.dispatch({ tag: "resume" }, ctx);
     },
   });
 
@@ -282,20 +286,20 @@ export default function delta(pi: ExtensionAPI): void {
         return;
       }
 
-      const session = active;
-      if (session === null) return;
+      const thread = currentThread();
+      if (thread === null) return;
 
       try {
         const directory = await repositoryRoot(resolveCheckoutPath(path, ctx.cwd));
-        if (active !== session) return;
+        if (currentThread() !== thread) return;
         if (directory === null) {
           notify("That path isn't in a Git repository.", "warning", ctx);
           return;
         }
 
-        session.dispatch({ tag: "attach_checkout", directory }, ctx);
+        thread.dispatch({ tag: "attach_checkout", directory }, ctx);
       } catch (error: unknown) {
-        if (active === session) {
+        if (currentThread() === thread) {
           reportError(ctx, error);
         }
       }
@@ -305,16 +309,16 @@ export default function delta(pi: ExtensionAPI): void {
   pi.registerCommand("delta-detach", {
     description: "Remove a repository from the Delta thread without deleting its files: /delta-detach [<name-or-path>]",
     handler: async (args, ctx) => {
-      const session = active;
-      if (session === null) return;
+      const thread = currentThread();
+      if (thread === null) return;
 
-      if (session.joinedThread() !== null) {
+      if (thread.joinedThread() !== null) {
         notifyNotice({ tag: "joined_checkouts_managed" }, ctx);
         return;
       }
 
       const target = args.trim();
-      const directories = session.checkoutDirectories();
+      const directories = thread.checkoutDirectories();
       if (!target) {
         notify(
           directories.length ? `Checkouts:\n${directories.join("\n")}` : "This session has no checkouts.",
@@ -329,7 +333,7 @@ export default function delta(pi: ExtensionAPI): void {
         const path = resolveCheckoutPath(target, ctx.cwd);
         // A deleted checkout can still be detached by its recorded path.
         const canonical = await realpath(path).catch(() => path);
-        if (active !== session) return;
+        if (currentThread() !== thread) return;
         directory = containingCheckout(canonical, directories) ?? containingCheckout(path, directories);
       } else {
         const matches = directories.filter((path) => basename(path) === target);
@@ -348,17 +352,17 @@ export default function delta(pi: ExtensionAPI): void {
         notifyNotice({ tag: "checkout_not_found" }, ctx);
         return;
       }
-      session.dispatch({ tag: "detach_checkout", directory }, ctx);
+      thread.dispatch({ tag: "detach_checkout", directory }, ctx);
     },
   });
 
   pi.registerCommand("delta-link", {
     description: "Show and copy the Delta link for this session",
     handler: async (_args, ctx) => {
-      const session = active;
-      if (session === null) return;
+      const thread = currentThread();
+      if (thread === null) return;
 
-      const link = session.threadLink();
+      const link = thread.threadLink();
       if (!link.ok) {
         notifyNotice(link.error, ctx);
         return;

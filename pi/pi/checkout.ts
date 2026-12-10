@@ -16,7 +16,7 @@ export async function findOrCreateWorktreeRef(
 ): Promise<Result<WorktreeRef, CommandError>> {
   const {
     checkout: { directory },
-    publication: { organizationId },
+    organizationId,
   } = effect;
   const approved = await checkCheckoutPolicy(directory, organizationId, ctx, signal);
   if (!approved.ok) return approved;
@@ -34,7 +34,7 @@ export async function mountWorktree(
   const {
     threadId,
     checkout: { directory },
-    publication: { organizationId },
+    organizationId,
   } = effect;
   const approved = await checkCheckoutPolicy(directory, organizationId, ctx, signal);
   if (!approved.ok) return approved;
