@@ -10,7 +10,7 @@ import type {
   RemoteOutputBlock,
   Result,
   WatchUpdate,
-} from "../session.ts";
+} from "../thread.ts";
 
 // TODO: Check delta thread contract version and add thread capture, share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {

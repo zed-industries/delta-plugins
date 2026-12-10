@@ -5,7 +5,7 @@ import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-age
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, hyperlink, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "vitest";
-import { opId, producerId, Session, threadId } from "../core/index.ts";
+import { opId, producerId, Thread, threadId } from "../core/index.ts";
 import type { Failure, Publication, ReadyMounts, ThreadMountState } from "../core/index.ts";
 import { worktreeRef } from "../core/ids.ts";
 import { remoteMessageEntry } from "../pi/remote.ts";
@@ -284,7 +284,7 @@ function plainLines(lines: readonly string[]): string[] {
 
 describe("Delta Pi status bar and failure copy", () => {
   test("pins audience after Delta and avoids flicker across backoff and retry", () => {
-    const session = new Session({ now: () => 1_000 });
+    const session = new Thread({ now: () => 1_000 });
     expect(renderStatusBar(session.state, plainTheme)).toBeUndefined();
 
     const [create1] = session.step({ tag: "share", producerId: producerId("p1"), publication: orgPub }).effects;
@@ -341,7 +341,7 @@ describe("Delta Pi status bar and failure copy", () => {
   });
 
   test("shows 2-line error status bar on permanent share or sync failure and recovers on /delta-resume", () => {
-    const session = new Session({ now: () => 0 });
+    const session = new Thread({ now: () => 0 });
     const [create] = session.step({ tag: "share", producerId: producerId("p1"), publication: privatePub }).effects;
     if (create?.tag !== "create_thread") throw new Error("expected create_thread");
 
@@ -527,7 +527,7 @@ describe("Delta Pi status bar and failure copy", () => {
   });
 
   test("uses the watched URL without hiding it when uploads fail", () => {
-    const session = new Session({ now: () => 0 });
+    const session = new Thread({ now: () => 0 });
     const [create] = session.step({ tag: "share", producerId: producerId("p1"), publication: orgPub }).effects;
     if (create?.tag !== "create_thread") throw new Error("expected create_thread");
     const { effects } = session.step({
@@ -578,7 +578,7 @@ describe("Delta Pi status bar and failure copy", () => {
 
   test("renders right-aligned OSC 8 Open in Delta link in fullscreen and inline URL in regular non-hyperlink terminals", () => {
     const url = "https://delta.dev/join/thread_abc";
-    const session = new Session({ now: () => 0 });
+    const session = new Thread({ now: () => 0 });
     const [create] = session.step({ tag: "share", producerId: producerId("p1"), publication: orgPub }).effects;
     if (create?.tag !== "create_thread") throw new Error("expected create_thread");
 

@@ -11,12 +11,12 @@ import type { MountedThread, ProcessOutput, RunProcessOptions } from "../core/ru
 import { startCliStream } from "./cli-stream.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 import {
-  DeltaPiSession,
+  DeltaPiThread,
   prepareJoinedResume,
   releaseJoinedCheckouts,
-  sessionStatePath,
-  writeSessionState,
-} from "./session.ts";
+  threadStatePath,
+  writeThreadState,
+} from "./thread.ts";
 import { repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
 import { formatFailure, notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
 
@@ -28,8 +28,8 @@ export default function delta(pi: ExtensionAPI): void {
     executable: process.env.DELTA_CLI,
   });
 
-  let active: DeltaPiSession | null = null;
-  let pendingAutomaticShare: DeltaPiSession | null = null;
+  let active: DeltaPiThread | null = null;
+  let pendingAutomaticShare: DeltaPiThread | null = null;
   let joining = false;
 
   pi.registerMessageRenderer(REMOTE_MESSAGE_TYPE, (message, options, theme) =>
@@ -45,7 +45,7 @@ export default function delta(pi: ExtensionAPI): void {
   pi.on("session_start", async (event, ctx) => {
     pendingAutomaticShare = null;
     await active?.close(ctx);
-    const session = await DeltaPiSession.start(cli, pi, ctx);
+    const session = await DeltaPiThread.start(cli, pi, ctx);
     active = session;
 
     const { reason } = event;
@@ -204,8 +204,8 @@ export default function delta(pi: ExtensionAPI): void {
         await mkdir(dirname(path), { recursive: true, mode: 0o700 });
         await writeFile(path, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
         sessionFile = path;
-        statePath = sessionStatePath(newSessionId);
-        await writeSessionState(statePath, {
+        statePath = threadStatePath(newSessionId);
+        await writeThreadState(statePath, {
           tag: "active",
           mode: "joined",
           producerId: producerId(newSessionId),

@@ -6,8 +6,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { OpId, ThreadId, WorktreeRef } from "../core/ids.ts";
 import { isNonEmptyString, isRecord } from "../core/json.ts";
 import type { DeltaCli } from "../core/runtime/cli.ts";
-import { parseSavedSessionState, Session } from "../core/session.ts";
-import type { CommandError, Effect, SavedSessionState, SessionEvent } from "../core/session.ts";
+import { parseSavedThreadState, Thread } from "../core/thread.ts";
+import type { CommandError, Effect, SavedThreadState, ThreadEvent } from "../core/thread.ts";
 import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
@@ -37,7 +37,7 @@ export async function prepareJoinedResume(
 
   let raw: string;
   try {
-    raw = await readFile(sessionStatePath(header.id), "utf8");
+    raw = await readFile(threadStatePath(header.id), "utf8");
   } catch {
     return;
   }
@@ -49,7 +49,7 @@ export async function prepareJoinedResume(
     return;
   }
 
-  const saved = parseSavedSessionState(parsed);
+  const saved = parseSavedThreadState(parsed);
   if (!saved.ok || saved.value.mode !== "joined" || saved.value.tag !== "active") return;
 
   const controller = new AbortController();
@@ -62,8 +62,8 @@ export async function prepareJoinedResume(
   }
 }
 
-export class DeltaPiSession {
-  #session: Session;
+export class DeltaPiThread {
+  #thread: Thread;
   #cli: DeltaCli;
   #statePath: string;
   #pi: ExtensionAPI;
@@ -71,29 +71,29 @@ export class DeltaPiSession {
   #remoteKeys: Set<string>;
   #handles = new Map<OpId, () => void>();
   #statusBar: StatusBarComponent | null = null;
-  #pendingSave: { state: SavedSessionState; ctx: ExtensionContext } | null = null;
+  #pendingSave: { state: SavedThreadState; ctx: ExtensionContext } | null = null;
   #saving: Promise<void> | null = null;
   #initialMountReady: Promise<void> | null = null;
   #lastSaveSucceeded = true;
   #closed = false;
 
-  private constructor(session: Session, cli: DeltaCli, statePath: string, pi: ExtensionAPI, remoteKeys: Set<string>) {
-    this.#session = session;
+  private constructor(thread: Thread, cli: DeltaCli, statePath: string, pi: ExtensionAPI, remoteKeys: Set<string>) {
+    this.#thread = thread;
     this.#cli = cli;
     this.#statePath = statePath;
     this.#pi = pi;
     this.#remoteKeys = remoteKeys;
   }
 
-  static async start(cli: DeltaCli, pi: ExtensionAPI, ctx: ExtensionContext): Promise<DeltaPiSession> {
+  static async start(cli: DeltaCli, pi: ExtensionAPI, ctx: ExtensionContext): Promise<DeltaPiThread> {
     // TODO: Acquire an adapter-owned per-session lock so two Pi processes on the same session file can't write to Delta concurrently.
     // TODO: Detect Delta-managed checkouts on startup and offer to continue the session as a subthread.
     const clock = { now: () => Date.now() };
-    const statePath = sessionStatePath(ctx.sessionManager.getSessionId());
-    const restored = await restoreSession(statePath, clock, ctx);
+    const statePath = threadStatePath(ctx.sessionManager.getSessionId());
+    const restored = await restoreThread(statePath, clock, ctx);
 
     const keys = remoteMessageKeys(ctx.sessionManager.getEntries());
-    const instance = new DeltaPiSession(restored?.session ?? new Session(clock), cli, statePath, pi, keys);
+    const instance = new DeltaPiThread(restored?.thread ?? new Thread(clock), cli, statePath, pi, keys);
     instance.#updateStatusBar(ctx);
 
     if (restored !== null) {
@@ -121,7 +121,7 @@ export class DeltaPiSession {
   }
 
   startTurn(ctx: ExtensionContext): void {
-    if (this.#closed || this.#liveTurnId !== null || this.#session.state.tag !== "active") return;
+    if (this.#closed || this.#liveTurnId !== null || this.#thread.state.tag !== "active") return;
     const id = randomUUID();
     if (this.#writeTurn({ tag: "start", id }, ctx)) {
       this.#liveTurnId = id;
@@ -152,16 +152,16 @@ export class DeltaPiSession {
     }
   }
 
-  planShare(explicitDestination: boolean): ReturnType<Session["planShare"]> {
-    return this.#session.planShare(explicitDestination);
+  planShare(explicitDestination: boolean): ReturnType<Thread["planShare"]> {
+    return this.#thread.planShare(explicitDestination);
   }
 
-  threadLink(): ReturnType<Session["threadLink"]> {
-    return this.#session.threadLink();
+  threadLink(): ReturnType<Thread["threadLink"]> {
+    return this.#thread.threadLink();
   }
 
   joinedThread(): { threadId: ThreadId; url: string | null } | null {
-    const state = this.#session.state;
+    const state = this.#thread.state;
     if (state.tag === "paused" && state.mode === "joined") {
       return { threadId: state.threadId, url: state.url };
     }
@@ -172,7 +172,7 @@ export class DeltaPiSession {
   }
 
   checkoutDirectories(): string[] {
-    const current = this.#session.state;
+    const current = this.#thread.state;
     const state = current.tag === "choosing_destination" ? current.previous : current;
     if (state.tag === "unbound") return [];
     if (state.tag === "paused") return state.mode === "shared" ? Object.keys(state.checkouts) : [];
@@ -183,7 +183,7 @@ export class DeltaPiSession {
   }
 
   checkoutDirectory(reference: WorktreeRef): string | null {
-    const state = this.#session.state;
+    const state = this.#thread.state;
     if (this.#closed || state.tag !== "active" || state.thread.tag !== "ready") return null;
 
     const { mounts, watch } = state.thread;
@@ -200,10 +200,10 @@ export class DeltaPiSession {
     return directories.length === 1 ? directories[0]! : null;
   }
 
-  dispatch(event: SessionEvent, ctx: ExtensionContext): void {
+  dispatch(event: ThreadEvent, ctx: ExtensionContext): void {
     if (this.#closed) return;
 
-    const { effects, notices } = this.#session.step(event);
+    const { effects, notices } = this.#thread.step(event);
     this.#scheduleSave(ctx);
     this.#updateStatusBar(ctx);
 
@@ -220,7 +220,7 @@ export class DeltaPiSession {
     this.#closed = true;
 
     try {
-      await this.#runEffects(this.#session.step({ tag: "close" }).effects, ctx);
+      await this.#runEffects(this.#thread.step({ tag: "close" }).effects, ctx);
     } finally {
       for (const cancel of this.#handles.values()) {
         cancel();
@@ -234,7 +234,7 @@ export class DeltaPiSession {
   }
 
   #updateStatusBar(ctx: ExtensionContext): void {
-    const state = this.#session.state;
+    const state = this.#thread.state;
     if (state.tag === "unbound") {
       this.#statusBar = null;
       ctx.ui.setWidget("delta", undefined);
@@ -266,7 +266,7 @@ export class DeltaPiSession {
   }
 
   #scheduleSave(ctx: ExtensionContext): void {
-    const state = this.#session.toSavedState();
+    const state = this.#thread.toSavedState();
     if (state === null) return;
     this.#pendingSave = { state, ctx };
 
@@ -279,7 +279,7 @@ export class DeltaPiSession {
           this.#pendingSave = null;
 
           try {
-            await writeSessionState(this.#statePath, next.state);
+            await writeThreadState(this.#statePath, next.state);
             this.#lastSaveSucceeded = true;
           } catch (error: unknown) {
             this.#lastSaveSucceeded = false;
@@ -348,7 +348,7 @@ export class DeltaPiSession {
           // Resume replays this prefix from the saved cursor; Delta deduplicates it.
           void this.#recordMessages(effect, ctx, controller.signal).then(({ result }) => {
             this.#handles.delete(effect.opId);
-            if (!result.ok && !this.#closed && this.#session.state.tag === "paused") {
+            if (!result.ok && !this.#closed && this.#thread.state.tag === "paused") {
               notify(`Delta may still show Pi running: ${result.error.reason}`, "warning", ctx);
             }
           });
@@ -541,7 +541,7 @@ export class DeltaPiSession {
     effect: Extract<Effect, { tag: "record_messages" | "finish_recorded_turn" }>,
     ctx: ExtensionContext,
     signal: AbortSignal,
-  ): Promise<Omit<Extract<SessionEvent, { tag: "record_messages_result" }>, "tag" | "opId">> {
+  ): Promise<Omit<Extract<ThreadEvent, { tag: "record_messages_result" }>, "tag" | "opId">> {
     let cursor = effect.cursor;
 
     try {
@@ -642,8 +642,8 @@ export class DeltaPiSession {
   }
 }
 
-export function sessionStatePath(sessionId: string): string {
-  return join(getAgentDir(), "delta", "sessions", `${encodeURIComponent(sessionId)}.json`);
+export function threadStatePath(producerId: string): string {
+  return join(getAgentDir(), "delta", "sessions", `${encodeURIComponent(producerId)}.json`);
 }
 
 async function readSessionHeader(path: string): Promise<{ id: string; cwd: string } | null> {
@@ -667,11 +667,11 @@ async function readSessionHeader(path: string): Promise<{ id: string; cwd: strin
   }
 }
 
-async function restoreSession(
+async function restoreThread(
   path: string,
   clock: { now(): number },
   ctx: ExtensionContext,
-): Promise<{ session: Session; effects: Effect[] } | null> {
+): Promise<{ thread: Thread; effects: Effect[] } | null> {
   let raw: string;
 
   try {
@@ -691,7 +691,7 @@ async function restoreSession(
     return null;
   }
 
-  const restored = Session.restore(parsed, clock);
+  const restored = Thread.restore(parsed, clock);
   if (!restored.ok) {
     notify(restoreFailedNotice(restored.error), "warning", ctx);
     return null;
@@ -704,7 +704,7 @@ function restoreFailedNotice(detail: string): string {
   return `Couldn't restore this session's previous Delta sync state (${detail}). Your Pi conversation is unaffected; run /delta-share if you want to reconnect it.`;
 }
 
-export async function writeSessionState(path: string, state: SavedSessionState): Promise<void> {
+export async function writeThreadState(path: string, state: SavedThreadState): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const tempPath = `${path}.${randomUUID()}.tmp`;
   await writeFile(tempPath, `${JSON.stringify(state)}\n`, { mode: 0o600 });

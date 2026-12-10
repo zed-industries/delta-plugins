@@ -1,6 +1,6 @@
 export { opId, producerId, threadId } from "./ids.ts";
 export type { Brand, OpId, ProducerId, ThreadId } from "./ids.ts";
-export { parseSavedSessionState, Session, threadUrlOf } from "./session.ts";
+export { parseSavedThreadState, Thread, threadUrlOf } from "./thread.ts";
 export type {
   Clock,
   CommandError,
@@ -10,11 +10,11 @@ export type {
   Publication,
   ReadyMounts,
   Result,
-  SavedSessionState,
-  SessionEvent,
-  SessionState,
+  SavedThreadState,
   StepResult,
+  ThreadConnectionState,
+  ThreadEvent,
   ThreadMountState,
   ThreadState,
   Visibility,
-} from "./session.ts";
+} from "./thread.ts";

@@ -11,7 +11,7 @@ import type {
   ToolKind,
   ToolLocation,
 } from "../core/runtime/cli.ts";
-import type { RecordingCursor } from "../core/session.ts";
+import type { RecordingCursor } from "../core/thread.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 
 export const TURN_ENTRY = "delta-turn";

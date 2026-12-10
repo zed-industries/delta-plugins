@@ -24,8 +24,15 @@ import { worktreeRef } from "../core/ids.ts";
 import type { WorktreeRef } from "../core/ids.ts";
 import { isRecord } from "../core/json.ts";
 import { readLandMetadata } from "../core/land-result.ts";
-import { threadUrlOf } from "../core/session.ts";
-import type { Failure, Notice, Publication, SessionState, ThreadMountState, ThreadState } from "../core/session.ts";
+import { threadUrlOf } from "../core/thread.ts";
+import type {
+  Failure,
+  Notice,
+  Publication,
+  ThreadConnectionState,
+  ThreadMountState,
+  ThreadState,
+} from "../core/thread.ts";
 import type { RemoteDisplay } from "./remote.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;
@@ -33,11 +40,11 @@ export type RetryCommand = "/delta-share" | "/delta-join" | "/delta-resume" | "/
 export type StatusBarOptions = { showUrl?: boolean };
 
 export type StatusBarComponent = Component & {
-  update(state: Readonly<SessionState>): void;
+  update(state: Readonly<ThreadState>): void;
 };
 
 export function createStatusBarComponent(
-  initialState: Readonly<SessionState>,
+  initialState: Readonly<ThreadState>,
   tui: Pick<TUI, "mode" | "requestRender">,
   theme: StatusBarTheme,
   supportsHyperlinks: boolean = getCapabilities().hyperlinks,
@@ -93,7 +100,7 @@ export function createStatusBarComponent(
 
 // TODO: Render collaborator presence, active remote turns, subagent activity, and multi-step progress (join/update) once watch and install flows exist.
 export function renderStatusBar(
-  state: Readonly<SessionState>,
+  state: Readonly<ThreadState>,
   theme: StatusBarTheme,
   options?: StatusBarOptions,
 ): string[] | undefined {
@@ -153,7 +160,7 @@ export function renderStatusBar(
     case "active": {
       const audience = stateAudience(state);
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
-      const syncing = ({ upload, url, watch, mounts }: Extract<ThreadState, { tag: "ready" }>): string[] => {
+      const syncing = ({ upload, url, watch, mounts }: Extract<ThreadConnectionState, { tag: "ready" }>): string[] => {
         const mountStatus =
           mounts.tag === "checkouts" ? checkoutStatus(mounts.checkouts, watch) : threadMountStatus(mounts.state);
         let status: string;
@@ -215,8 +222,8 @@ export function renderStatusBar(
 }
 
 function checkoutStatus(
-  checkouts: Extract<Extract<ThreadState, { tag: "ready" }>["mounts"], { tag: "checkouts" }>["checkouts"],
-  watch: Extract<ThreadState, { tag: "ready" }>["watch"],
+  checkouts: Extract<Extract<ThreadConnectionState, { tag: "ready" }>["mounts"], { tag: "checkouts" }>["checkouts"],
+  watch: Extract<ThreadConnectionState, { tag: "ready" }>["watch"],
 ): { color: "muted" | "warning"; text: string } | null {
   const entries = Object.entries(checkouts).map(([directory, checkout]) => ({
     directory,
@@ -272,7 +279,7 @@ function threadMountStatus(state: ThreadMountState): { color: "muted" | "warning
   }
 }
 
-function stateAudience(state: Readonly<SessionState>): string | null {
+function stateAudience(state: Readonly<ThreadState>): string | null {
   switch (state.tag) {
     case "unbound":
     case "choosing_destination":

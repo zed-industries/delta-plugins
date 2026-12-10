@@ -1,5 +1,5 @@
 import { isRecord } from "./json.ts";
-import type { Visibility } from "./session.ts";
+import type { Visibility } from "./thread.ts";
 
 export type RecordingMode = "manual" | Visibility;
 

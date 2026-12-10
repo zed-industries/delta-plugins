@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, test } from "vitest";
-import { producerId, Session, threadId } from "../core/index.ts";
-import type { Effect, OpId, SessionEvent, SessionState, ThreadId, Visibility } from "../core/index.ts";
+import { producerId, Thread, threadId } from "../core/index.ts";
+import type { Effect, OpId, ThreadEvent, ThreadId, ThreadState, Visibility } from "../core/index.ts";
 import { worktreeRef } from "../core/ids.ts";
 
 const outcomeArb = fc.constantFrom("ok", "transient", "permanent");
@@ -75,7 +75,7 @@ const actionArb = fc.oneof(
   },
 );
 
-function stateThreadId(state: SessionState): ThreadId | null {
+function stateThreadId(state: ThreadState): ThreadId | null {
   switch (state.tag) {
     case "active":
       return state.thread.tag === "ready" ? state.thread.threadId : state.thread.binding.threadId;
@@ -88,23 +88,23 @@ function stateThreadId(state: SessionState): ThreadId | null {
   }
 }
 
-function statePublication(state: SessionState) {
+function statePublication(state: ThreadState) {
   if (state.tag === "unbound" || state.tag === "choosing_destination") return null;
   if (state.tag === "paused") return state.mode === "shared" ? state.publication : null;
   if (state.thread.tag !== "ready") return state.thread.publication;
   return state.thread.mounts.tag === "checkouts" ? state.thread.mounts.publication : null;
 }
 
-describe("Session lifecycle", () => {
+describe("Thread lifecycle", () => {
   test.each([3, 4])("pause ends local turn recording before flushing an acknowledged start (cursor %i)", (sequence) => {
     const cursor = { entryId: "entry", sequence, turn: { id: "local-run", sequence: 3 } };
-    const restored = Session.restore(
+    const restored = Thread.restore(
       { tag: "active", mode: "joined", producerId: "pi", threadId: "t", url: null, owner: "owner", cursor },
       { now: () => 0 },
     );
     if (!restored.ok) throw new Error(restored.error);
 
-    const { session } = restored.value;
+    const { thread: session } = restored.value;
     const { effects } = session.step({ tag: "pause" });
     const [end, finish, ...remaining] = effects.filter((effect) => effect.tag !== "cancel");
     expect(end).toEqual({ tag: "end_turn_recording" });
@@ -118,12 +118,12 @@ describe("Session lifecycle", () => {
 
   test("a superseded turn or fenced append targets only the matching Pi run", () => {
     const cursor = { entryId: "start", sequence: 4, turn: { id: "local-run", sequence: 3 } };
-    const restored = Session.restore(
+    const restored = Thread.restore(
       { tag: "active", mode: "joined", producerId: "pi", threadId: "t", url: null, owner: "owner", cursor },
       { now: () => 0 },
     );
     if (!restored.ok) throw new Error(restored.error);
-    const { session, effects } = restored.value;
+    const { thread: session, effects } = restored.value;
     const watch = effects.find((effect) => effect.tag === "watch_thread");
     const recording = effects.find((effect) => effect.tag === "record_messages");
     if (!watch || !recording) throw new Error("expected a watch and a recording pass");
@@ -155,9 +155,9 @@ describe("Session lifecycle", () => {
       error: null,
       checkouts: {},
     } as const;
-    const restored = Session.restore(saved, { now: () => 0 });
+    const restored = Thread.restore(saved, { now: () => 0 });
     if (!restored.ok) throw new Error(restored.error);
-    const { session } = restored.value;
+    const { thread: session } = restored.value;
     const choose = { tag: "choose_destination", producerId: saved.producerId, args: "" } as const;
     const [first] = session.step(choose).effects;
     if (first?.tag !== "choose_destination") throw new Error("expected a destination choice");
@@ -167,7 +167,7 @@ describe("Session lifecycle", () => {
 
     const [second] = session.step(choose).effects;
     if (second?.tag !== "choose_destination") throw new Error("expected another destination choice");
-    const result: Extract<SessionEvent, { tag: "choose_destination_result" }>["result"] = {
+    const result: Extract<ThreadEvent, { tag: "choose_destination_result" }>["result"] = {
       ok: true,
       value: {
         publication: { organizationId: "org", organizationName: null, visibility: "private" },
@@ -183,7 +183,7 @@ describe("Session lifecycle", () => {
   });
 
   test("keeps the thread and cursor when choosing a destination for a paused session", () => {
-    const restored = Session.restore(
+    const restored = Thread.restore(
       {
         tag: "paused",
         mode: "shared",
@@ -199,7 +199,7 @@ describe("Session lifecycle", () => {
     expect(restored.ok).toBe(true);
     if (!restored.ok) return;
 
-    const { session, effects } = restored.value;
+    const { thread: session, effects } = restored.value;
     expect(effects).toEqual([]);
     expect(session.step({ tag: "resume" }).effects).toEqual([]);
 
@@ -227,7 +227,7 @@ describe("Session lifecycle", () => {
   });
 
   test("can resume a stopped watch while chat is already syncing", () => {
-    const restored = Session.restore(
+    const restored = Thread.restore(
       {
         tag: "active",
         mode: "shared",
@@ -241,7 +241,7 @@ describe("Session lifecycle", () => {
     );
     if (!restored.ok) throw new Error(restored.error);
 
-    const { session, effects } = restored.value;
+    const { thread: session, effects } = restored.value;
     const watch = effects.find((effect) => effect.tag === "watch_thread");
     if (watch === undefined) throw new Error("expected a watch to start on restore");
     expect(session.step({ tag: "resume" })).toEqual({ effects: [], notices: [{ tag: "already_syncing" }] });
@@ -259,7 +259,7 @@ describe("Session lifecycle", () => {
   });
 
   test("refuses a saved recording without a cursor rather than resetting its sequence", () => {
-    const restored = Session.restore(
+    const restored = Thread.restore(
       {
         tag: "active",
         mode: "shared",
@@ -274,7 +274,7 @@ describe("Session lifecycle", () => {
   });
 
   test("validates share and checkout commands against the current session", () => {
-    const session = new Session({ now: () => 0 });
+    const session = new Thread({ now: () => 0 });
     const publication = { organizationId: "org", organizationName: null, visibility: "private" } as const;
     const share = { tag: "share", producerId: producerId("session"), publication, explicitDestination: true } as const;
     const attach = { tag: "attach_checkout", directory: "/repo" } as const;
@@ -320,7 +320,7 @@ describe("Session lifecycle", () => {
 
   test("only detaches a worktree after its last registered checkout is removed", () => {
     const reference = worktreeRef("worktree#t=timeline");
-    const restored = Session.restore(
+    const restored = Thread.restore(
       {
         tag: "active",
         mode: "shared",
@@ -333,7 +333,7 @@ describe("Session lifecycle", () => {
       { now: () => 0 },
     );
     if (!restored.ok) throw new Error(restored.error);
-    const { session } = restored.value;
+    const { thread: session } = restored.value;
 
     expect(session.step({ tag: "detach_checkout", directory: "/repo" })).toEqual({
       effects: [],
@@ -366,12 +366,12 @@ describe("Session lifecycle", () => {
         type RecordingPass = { effect: Extract<Effect, { tag: "record_messages" }>; end: number };
         type CheckoutEffect = Extract<Effect, { tag: "connect_checkout" }>;
         type DetachEffect = Extract<Effect, { tag: "detach_checkout" }>;
-        const createRuntime = (session: Session) => ({
+        const createRuntime = (session: Thread) => ({
           session,
           emittedCreates: [] as OpId[],
           pendingCreates: new Set<OpId>(),
-          emittedTimers: [] as { opId: OpId; event: SessionEvent }[],
-          pendingTimers: new Map<OpId, { at: number; event: SessionEvent }>(),
+          emittedTimers: [] as { opId: OpId; event: ThreadEvent }[],
+          pendingTimers: new Map<OpId, { at: number; event: ThreadEvent }>(),
           emittedRecordings: [] as RecordingPass[],
           pendingRecordings: new Map<OpId, RecordingPass>(),
           emittedWatches: [] as OpId[],
@@ -384,7 +384,7 @@ describe("Session lifecycle", () => {
 
         const history: string[] = [];
         const recorded: string[] = [];
-        let runtime = createRuntime(new Session(clock));
+        let runtime = createRuntime(new Thread(clock));
         let diskJson: string | null = null;
 
         const persist = () => {
@@ -477,7 +477,7 @@ describe("Session lifecycle", () => {
           }
         };
 
-        const dispatch = (event: SessionEvent) => {
+        const dispatch = (event: ThreadEvent) => {
           const before = structuredClone(runtime.session.state);
           const beforeUrl = runtime.session.url;
           const result = runtime.session.step(event);
@@ -573,7 +573,7 @@ describe("Session lifecycle", () => {
             }
           }
 
-          // Invariant 4: live runtime handles stay in 1-to-1 sync with Session state (no leaked ops/timers).
+          // Invariant 4: live runtime handles stay in 1-to-1 sync with Thread state (no leaked ops/timers).
           const expectedCreates = after.tag === "active" && after.thread.tag === "creating" ? [after.thread.opId] : [];
           const recording = after.tag === "active" && after.thread.tag === "ready" ? after.thread.recording : null;
           const watch = after.tag === "active" && after.thread.tag === "ready" ? after.thread.watch : null;
@@ -655,7 +655,7 @@ describe("Session lifecycle", () => {
           expect([...runtime.pendingRecordings.keys()]).toEqual(recording?.tag === "recording" ? [recording.opId] : []);
         };
 
-        const finishRecording = ({ effect, end }: RecordingPass, failsAfter: number | null): SessionEvent => {
+        const finishRecording = ({ effect, end }: RecordingPass, failsAfter: number | null): ThreadEvent => {
           const start = effect.cursor.sequence - 1;
           const acknowledged = Math.min(end, failsAfter === null ? end : start + failsAfter);
           const failed = acknowledged < end;
@@ -761,7 +761,7 @@ describe("Session lifecycle", () => {
               break;
 
             case "restart": {
-              // The process can exit after Delta commits but before Session sees the result.
+              // The process can exit after Delta commits but before Thread sees the result.
               for (const pass of runtime.pendingRecordings.values()) {
                 finishRecording(pass, 1);
               }
@@ -769,13 +769,13 @@ describe("Session lifecycle", () => {
               const before = runtime.session.state;
               const expected = runtime.session.toSavedState();
               if (diskJson === null) {
-                runtime = createRuntime(new Session(clock));
+                runtime = createRuntime(new Thread(clock));
               } else {
                 const saved: unknown = JSON.parse(diskJson);
-                const restored = Session.restore(saved, clock);
+                const restored = Thread.restore(saved, clock);
                 if (!restored.ok) throw new Error(restored.error);
 
-                runtime = createRuntime(restored.value.session);
+                runtime = createRuntime(restored.value.thread);
                 applyEffects(restored.value.effects);
               }
 
@@ -1066,10 +1066,10 @@ describe("Session lifecycle", () => {
         };
 
         const boot = () => {
-          const restored = Session.restore(saved, clock);
+          const restored = Thread.restore(saved, clock);
           if (!restored.ok) throw new Error(restored.error);
           return {
-            session: restored.value.session,
+            session: restored.value.thread,
             initialEffects: restored.value.effects,
             emittedMounts: [] as OpId[],
             liveMounts: new Map<OpId, "mounting" | "mounted">(),
@@ -1129,7 +1129,7 @@ describe("Session lifecycle", () => {
           expect(runtime.session.toSavedState()).toEqual(before);
         };
 
-        const dispatch = (event: SessionEvent) => {
+        const dispatch = (event: ThreadEvent) => {
           const result = runtime.session.step(event);
           saved = structuredClone(runtime.session.toSavedState());
           apply(result.effects);

@@ -12,7 +12,7 @@ import {
 } from "../core/project-policy.ts";
 import type { RecordingMode } from "../core/project-policy.ts";
 import type { DeltaCli, Organization } from "../core/runtime/cli.ts";
-import type { Effect, Publication, Result, SessionEvent } from "../core/session.ts";
+import type { Effect, Publication, Result, ThreadEvent } from "../core/thread.ts";
 import { formatFailure, notify } from "./ui.ts";
 import type { RetryCommand } from "./ui.ts";
 
@@ -21,7 +21,7 @@ export async function chooseDestination(
   cli: DeltaCli,
   ctx: ExtensionContext,
   signal: AbortSignal,
-): Promise<Extract<SessionEvent, { tag: "choose_destination_result" }>["result"]> {
+): Promise<Extract<ThreadEvent, { tag: "choose_destination_result" }>["result"]> {
   const choice = await choosePublication(args, cli, ctx, signal);
   if (!choice.ok) return choice;
   if (choice.value === null) return { ok: true, value: null };
