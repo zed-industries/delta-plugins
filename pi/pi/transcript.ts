@@ -28,7 +28,13 @@ export type SequencedRecord = AppendRecord & {
   readonly completesEntryId: string | null;
 };
 
-export function translateEntries(entries: readonly SessionEntry[], startIndex: number, cwd: string): EntryRecords[] {
+export function translateEntries(
+  entries: readonly SessionEntry[],
+  startIndex: number,
+  cwd: string,
+  { titleFromPrompt = false } = {},
+): EntryRecords[] {
+  const fallback = titleFromPrompt ? firstPromptTitle(entries) : null;
   const result: EntryRecords[] = [];
   for (let i = Math.max(0, startIndex); i < entries.length; i++) {
     const entry = entries[i]!;
@@ -38,6 +44,9 @@ export function translateEntries(entries: readonly SessionEntry[], startIndex: n
       continue;
     }
     const updates = translateEntry(entry, cwd);
+    if (fallback?.index === i) {
+      updates.push({ sessionUpdate: "session_info_update", title: fallback.title });
+    }
     if (updates.length > 0) {
       result.push({ entryId: entry.id, updates });
     }
@@ -532,16 +541,34 @@ function fencedBlock(text: string): string {
   return `${fence}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
 }
 
-const MAX_TITLE_LENGTH = 200;
+function firstPromptTitle(entries: readonly SessionEntry[]): { index: number; title: string } | null {
+  for (const [index, entry] of entries.entries()) {
+    // Only earlier names suppress the fallback: a later rename must not change replayed sequences.
+    if (entry.type === "session_info" && cleanTitle(entry.name) !== null) return null;
+    if (entry.type !== "message" || entry.message.role !== "user") continue;
 
-function cleanTitle(raw: string | undefined): string | null {
+    const { content } = entry.message;
+    const text =
+      typeof content === "string"
+        ? content
+        : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+    const title = cleanTitle(
+      text.split("\n").find((line) => line.trim()),
+      80,
+    );
+    if (title !== null) return { index, title };
+  }
+  return null;
+}
+
+function cleanTitle(raw: string | undefined, limit = 200): string | null {
   if (raw === undefined) return null;
 
   const line = raw.replace(/\s+/g, " ").trim();
   if (line.length === 0) return null;
-  if (line.length <= MAX_TITLE_LENGTH) return line;
+  if (line.length <= limit) return line;
 
-  let end = MAX_TITLE_LENGTH - 1;
+  let end = limit - 1;
   if (line.charCodeAt(end - 1) >= 0xd800 && line.charCodeAt(end - 1) <= 0xdbff) {
     end -= 1;
   }

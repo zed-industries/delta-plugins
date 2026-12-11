@@ -72,6 +72,38 @@ function bashEntry(id: string, overrides: Partial<BashExecutionMessage>): Sessio
 }
 
 describe("translateEntries", () => {
+  test("uses the first prompt as a session title without changing its records after a rename", () => {
+    const prompt = userEntry("prompt", [{ type: "text", text: `\n  Fix  ${"x".repeat(73)}😀 more\nIgnored` }]);
+    const entries = [marker("start", { tag: "start", id: "turn" }), prompt, userEntry("later", "Follow up")];
+    const rename: SessionEntry = { ...baseEntry("name"), type: "session_info", name: "Explicit name" };
+    const translate = (history: SessionEntry[], start = 0) =>
+      translateEntries(history, start, CWD, { titleFromPrompt: true });
+    const initial = translate(entries);
+    expect(initial[1]?.updates.at(-1)).toEqual({
+      sessionUpdate: "session_info_update",
+      title: `Fix ${"x".repeat(73)}😀…`,
+    });
+
+    const cursor = { entryId: "start", sequence: 2, turn: { id: "turn", sequence: 1 } };
+    const { records } = sequenceEntries(initial.slice(1), cursor);
+    expect(records[0]?.turnSequence).toBe(1);
+    expect(records[1]).toEqual({ sequence: 3, completesEntryId: "prompt", update: initial[1]?.updates.at(-1) });
+    expect(advanceCursor(cursor, records, 1)).toBe(cursor);
+    expect(translate([...entries, rename])).toEqual([
+      ...initial,
+      { entryId: "name", updates: [{ sessionUpdate: "session_info_update", title: "Explicit name" }] },
+    ]);
+    expect(translate(entries, 2)[0]?.updates.map(({ sessionUpdate }) => sessionUpdate)).toEqual(["user_message"]);
+  });
+
+  test("does not derive a title when an explicit name precedes the first prompt", () => {
+    const entries: SessionEntry[] = [
+      { ...baseEntry("name"), type: "session_info", name: "Explicit name" },
+      userEntry("prompt", "First prompt"),
+    ];
+    expect(translateEntries(entries, 0, CWD, { titleFromPrompt: true })).toEqual(translateEntries(entries, 0, CWD));
+  });
+
   test("translates user text, images, and falls back on malformed base64", () => {
     const entries: SessionEntry[] = [
       userEntry("u-blank", "   \n\t  "),

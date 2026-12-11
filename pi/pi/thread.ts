@@ -640,7 +640,10 @@ export class DeltaPiThread {
         if (finish < 0) return { cursor, needsAnotherPass: false, result: { ok: true, value: undefined } };
         end = finish + 1;
       }
-      const translated = translateEntries(entries.slice(0, end), index + 1, ctx.cwd);
+      const { session, producerId } = this.#branch;
+      const translated = translateEntries(entries.slice(0, end), index + 1, ctx.cwd, {
+        titleFromPrompt: producerId === session.root && session.external === null,
+      });
       if (translated.length === 0) {
         return { cursor, needsAnotherPass: false, result: { ok: true, value: undefined } };
       }

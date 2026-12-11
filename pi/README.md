@@ -15,6 +15,8 @@ pi -ne -e "$plugin"
 
 Run `/delta-share` to sync the conversation and the Git repository Pi started in, including local changes. Choose whether they should be private or visible to the selected Delta organization. Without dialogs, pass the destination explicitly: `/delta-share <org-id> <private|organization>`.
 
+If the Pi session has no name, its main Delta thread uses the first nonblank line of your first text prompt, shortened to 80 characters. Renaming the session in Pi updates the Delta title.
+
 Sharing a session includes all branches in its Pi session tree. If you start sharing from a fork, Pi asks you to confirm sharing the whole tree. Canceling leaves the entire session unshared.
 
 Run `/delta-join <link-or-thread-id>` to join an existing shared Delta thread in a new Pi session. Delta mounts the thread's worktrees into isolated checkouts, Pi switches into the mounted directory (leaving your previous session resumable), replays the thread's conversation history, and syncs new turns and file edits back to the thread.

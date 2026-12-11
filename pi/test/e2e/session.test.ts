@@ -1356,6 +1356,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await pi.client.promptAndWait("run tool workflow");
       expect(await pi.client.getLastAssistantText()).toBe("Workflow complete.");
       expect(readFileSync(join(dir, "note.txt"), "utf8")).toBe("after\n");
+      await waitUntil(() => fullThread(delta, threadId).name === "run tool workflow", "title from the first prompt");
 
       await pi.client.setSessionName("Tool workflow session");
 
@@ -1407,7 +1408,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       expect((await second.client.getState()).sessionId).toBe(sessionId);
       await second.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
       await waitUntil(
-        () => threadStatus(delta, threadId, sessionId).producer?.next_sequence === 13,
+        () => threadStatus(delta, threadId, sessionId).producer?.next_sequence === 14,
         "resumed Pi session to finish replaying and syncing interrupted batch",
       );
 
