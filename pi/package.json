@@ -6,11 +6,12 @@
   "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zed-industries/delta-pi.git"
+    "url": "git+https://github.com/zed-industries/delta-plugins.git",
+    "directory": "pi"
   },
-  "homepage": "https://github.com/zed-industries/delta-pi#readme",
+  "homepage": "https://github.com/zed-industries/delta-plugins/tree/main/pi#readme",
   "bugs": {
-    "url": "https://github.com/zed-industries/delta-pi/issues"
+    "url": "https://github.com/zed-industries/delta-plugins/issues"
   },
   "keywords": [
     "pi-package",

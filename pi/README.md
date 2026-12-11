@@ -4,10 +4,13 @@ This is the `v2` rewrite of `@zed-industries/delta-pi`, built around the shared 
 
 ### Try v2
 
-From the repo you want to work in, start a fresh Pi session with only the v2 extension:
+Install the plugin's dependencies, then run Pi from the project you want to work in. Use the absolute path to the `pi/` package in your `delta-plugins` checkout:
 
 ```sh
-pi -ne -e git:github.com/zed-industries/delta-pi@v2
+plugin=/path/to/delta-plugins/pi
+npm --prefix "$plugin" ci
+cd /path/to/your/project
+pi -ne -e "$plugin"
 ```
 
 Run `/delta-share` to sync the conversation and the Git repository Pi started in, including local changes. Choose whether they should be private or visible to the selected Delta organization. Without dialogs, pass the destination explicitly: `/delta-share <org-id> <private|organization>`.
