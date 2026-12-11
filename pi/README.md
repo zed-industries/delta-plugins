@@ -21,6 +21,8 @@ Run `/delta-join <link-or-thread-id>` to join an existing shared Delta thread in
 
 In a synced session, selecting an earlier point with `/tree` doesn't create a Delta fork until you submit a new prompt. Returning to an existing branch tip continues its thread. `/fork` and `/clone` create a Delta subthread as soon as the new Pi session opens, once the fork point is available in Delta. Forking changes the conversation, not the files in your checkout. If there's no Delta item to fork after, the new branch stays in Pi.
 
+When a synced session starts a single local [`pi-subagents`](https://github.com/nicobailon/pi-subagents) child with fresh context, Delta records its conversation under the branch that launched it, as Pi saves each message. The child has no Delta worktree attachments. You can prompt the child in Delta with the normal composer. Finish that turn before resuming the child in Pi: if the resumed child loads the Delta extension, it reads the finished Delta messages before answering. Those messages don't start a Pi turn.
+
 Only one local Pi process can sync a saved session at a time. Use `/clone` or `pi --fork <session>` before prompting in a second window if you want it to sync separately. If the first window has closed, reopen the original session to resume syncing.
 
 Run `/delta-pause` to stop syncing while keeping the checkout in place. `/delta-resume` resumes in the same directory; if both copies changed, Delta saves your local edits to a recovery fork before restoring the shared files. Leaving an active joined session normally asks Delta to upload and remove its temporary checkouts in the background. Paused sessions, crashes, and failed uploads leave the files on disk.

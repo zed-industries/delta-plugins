@@ -46,6 +46,143 @@ describe("Pi + Delta E2E", () => {
     }
   });
 
+  it("records a foreground child before it finishes and imports the Delta exchange on resume", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-child-"));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, "child-fixture.txt"), "fixture\n");
+    const { wrapper, attempted, release } = writeChildCreateGate(dir, delta.env.DELTA_CLI!);
+    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: wrapper }, subagents: true });
+
+    try {
+      const { sessionId } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await waitUntil(() => delta.listThreads().some((thread) => thread.external_id === sessionId), "the parent");
+      const parent = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      const turn = pi.client.promptAndWait("run foreground child");
+      void turn.catch(() => {});
+
+      await waitUntil(() => existsSync(attempted), "the gated child creation");
+      expect(threadChildren(delta, parent)).toEqual([]);
+      writeFileSync(release, "");
+      await waitUntil(() => threadChildren(delta, parent).length === 1, "the child thread");
+      const [child] = threadChildren(delta, parent);
+      if (!child) throw new Error("expected one child thread");
+      await waitUntil(() => transcript(delta, child.id).includes("Child is reading."), "the child's saved message");
+      expect(transcript(delta, child.id)).not.toContain("Child finished.");
+
+      writeFileSync(join(dir, "release-child"), "");
+      await turn;
+      expect(await pi.client.getLastAssistantText()).toContain("Child finished.");
+      await waitUntil(
+        () => transcript(delta, child.id).some((text) => text.includes("Child finished.")),
+        "the final child reply",
+      );
+      expect(
+        transcript(delta, child.id)
+          .join("\n")
+          .match(/Child finished\./g),
+      ).toHaveLength(1);
+      expect(threadChildren(delta, parent)).toEqual([child]);
+
+      const result = (await pi.client.getMessages()).find(
+        (message) => message.role === "toolResult" && message.toolName === "subagent",
+      );
+      const details = (result?.role === "toolResult" ? result.details : undefined) as { runId?: string } | undefined;
+      if (details?.runId === undefined) throw new Error("expected the retained subagent run");
+      appendFromCollaborator(delta, child.id, 1, { sessionUpdate: "state_update", state: "running" });
+      appendFromCollaborator(delta, child.id, 2, {
+        sessionUpdate: "user_message",
+        messageId: "delta-child-question",
+        content: [{ type: "text", text: "What is the next color?" }],
+      });
+      appendFromCollaborator(delta, child.id, 3, {
+        sessionUpdate: "agent_message",
+        messageId: "delta-child-answer",
+        content: [{ type: "text", text: "The next color is ultramarine." }],
+      });
+      appendFromCollaborator(delta, child.id, 4, { sessionUpdate: "state_update", state: "idle" });
+      await pi.client.promptAndWait(`resume child ${details.runId}`);
+      expect(await pi.client.getLastAssistantText()).toContain("Revived run:");
+      await waitUntil(
+        () => transcript(delta, child.id).join("\n").includes("The child saw Delta's exchange."),
+        "the resumed Pi subagent to see the Delta conversation",
+      );
+      const finalText = transcript(delta, child.id).join("\n");
+      expect(finalText.match(/What is the next color\?/g)).toHaveLength(1);
+      expect(finalText.match(/The next color is ultramarine\./g)).toHaveLength(1);
+      expect(threadChildren(delta, parent)).toEqual([child]);
+    } finally {
+      writeFileSync(join(dir, "release-child"), "");
+      await pi.stop();
+    }
+  });
+
+  it("recovers a detached child under its launching branch after Pi switches branches and crashes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-detached-child-"));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, "child-fixture.txt"), "fixture\n");
+    const { wrapper, attempted } = writeChildCreateGate(dir, delta.env.DELTA_CLI!);
+    const first = await startPi({
+      dir,
+      env: { ...delta.env, DELTA_CLI: wrapper },
+      subagents: true,
+      treeNavigation: true,
+    });
+    let parent: string;
+    let sessionFile: string;
+
+    try {
+      const { sessionId } = await first.client.getState();
+      await first.client.prompt(share);
+      await waitUntil(() => delta.listThreads().some((thread) => thread.external_id === sessionId), "the parent");
+      const root = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+      await first.client.promptAndWait("shared context");
+      const { leafId: split } = await first.client.getEntries();
+      await first.client.promptAndWait("original branch");
+      const { leafId: original } = await first.client.getEntries();
+      if (split === null || original === null) throw new Error("expected both Pi branch points");
+      await first.client.prompt(`/test-tree ${split}`);
+      await first.client.promptAndWait("run background child");
+      await waitUntil(() => threadChildren(delta, root).length === 1, "the launching branch");
+      parent = threadChildren(delta, root)[0]!.id;
+      await waitUntil(() => existsSync(attempted), "the gated detached child");
+      expect(threadTree(delta, parent).filter((thread) => thread.parent_id === parent)).toEqual([]);
+      await first.client.prompt(`/test-tree ${original}`);
+      expect((await first.client.getEntries()).leafId).toBe(original);
+      const saved = (await first.client.getState()).sessionFile;
+      if (saved === undefined) throw new Error("expected a saved parent session");
+      sessionFile = saved;
+    } finally {
+      await first.stop("SIGKILL");
+    }
+
+    const reopened = await startPi({ dir, env: delta.env, subagents: true, sessionFile });
+    try {
+      const children = () => threadTree(delta, parent).filter((thread) => thread.parent_id === parent);
+      await waitUntil(() => children().length === 1, "the recovered child thread");
+      const [child] = children();
+      if (!child) throw new Error("expected one detached child thread");
+      await waitUntil(() => transcript(delta, child.id).includes("Child is reading."), "the detached child's activity");
+      expect(transcript(delta, child.id).join("\n")).not.toContain("Child finished.");
+
+      writeFileSync(join(dir, "release-child"), "");
+      await waitUntil(
+        () => transcript(delta, child.id).join("\n").includes("Child finished."),
+        "the detached child's final reply",
+      );
+      expect(
+        transcript(delta, child.id)
+          .join("\n")
+          .match(/Child finished\./g),
+      ).toHaveLength(1);
+      expect(children().map(({ id }) => id)).toEqual([child.id]);
+      expect(threadTree(delta, parent)).toHaveLength(2);
+    } finally {
+      writeFileSync(join(dir, "release-child"), "");
+      await reopened.stop();
+    }
+  });
+
   it("backfills Pi history on share and records new turns", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);
@@ -1949,7 +2086,11 @@ function transcript(delta: DeltaHandle, threadId: string): string[] {
 }
 
 function threadChildren(delta: DeltaHandle, root: string): { id: string }[] {
-  return (delta.runJson(["thread", "tree", root]) as { threads: { id: string }[] }).threads.map(({ id }) => ({ id }));
+  return threadTree(delta, root).map(({ id }) => ({ id }));
+}
+
+function threadTree(delta: DeltaHandle, thread: string): { id: string; parent_id: string }[] {
+  return (delta.runJson(["thread", "tree", thread]) as { threads: { id: string; parent_id: string }[] }).threads;
 }
 
 function writePartialAppendWrapper(dir: string, markerFile: string, keepLines: number, realDelta: string): string {
@@ -1964,6 +2105,29 @@ exec ${shellQuote(realDelta)} "$@"
 `;
   writeFileSync(wrapperPath, script, { mode: 0o755 });
   return wrapperPath;
+}
+
+function writeChildCreateGate(dir: string, realDelta: string) {
+  const wrapper = join(dir, "delta-child-create-wrapper");
+  const attempted = join(dir, "child-create-attempted");
+  const release = join(dir, "release-child-create");
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh
+case " $* " in
+  *" --fork-after "*|*" --fork-after-item "*) ;;
+  *" thread create "*" --parent "*)
+    if [ ! -f ${shellQuote(release)} ]; then
+      : > ${shellQuote(attempted)}
+      exit 1
+    fi
+    ;;
+esac
+exec ${shellQuote(realDelta)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  return { wrapper, attempted, release };
 }
 
 function writeAppendGate(dir: string, realDelta: string) {

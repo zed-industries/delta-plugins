@@ -69,12 +69,28 @@ export class DeltaCli {
       }
     }
 
-    const output = await this.#run(args, signal);
-    return parseOutput(output, (value) =>
-      value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
-        ? { ok: true, value: threadId(value.thread_id) }
-        : null,
+    return parseOutput(await this.#run(args, signal), (value) => {
+      const id = createdThreadId(value);
+      return id === null ? null : { ok: true, value: id };
+    });
+  }
+
+  async createChild(
+    parent: ThreadId,
+    producer: ProducerId,
+    name: string,
+    signal: AbortSignal,
+  ): Promise<Result<RecordedChild, CommandError>> {
+    const output = await this.#run(
+      ["thread", "create", "--source", this.#source, "--external-id", producer, "--parent", parent, "--name", name],
+      signal,
     );
+    return parseOutput(output, (value) => {
+      const id = createdThreadId(value);
+      return id === null || !isNonEmptyString(value.reference)
+        ? null
+        : { ok: true, value: { threadId: id, reference: value.reference } };
+    });
   }
 
   async findOrCreateCheckoutWorktree(
@@ -228,13 +244,14 @@ export class DeltaCli {
   }
 
   async watchThread(
-    thread: ThreadId,
+    target: ThreadId | RecordedChild,
     producer: ProducerId,
     startProcess: StartCliStream,
     signal: AbortSignal,
     onUpdate: (update: WatchUpdate) => void,
     forkedFrom: ThreadId | null = null,
   ): Promise<CommandError> {
+    const thread = typeof target === "string" ? target : target.threadId;
     let ready = false;
     let error: CommandError | null = null;
     const stop = new AbortController();
@@ -247,7 +264,7 @@ export class DeltaCli {
       "--json",
       "thread",
       "watch",
-      thread,
+      typeof target === "string" ? target : target.reference,
       "--source",
       this.#source,
       "--external-id",
@@ -347,17 +364,18 @@ export class DeltaCli {
 
   // TODO: Support turn/thread search summary envelopes and compactions in delta thread append.
   async appendRecords(
-    thread: ThreadId,
+    target: ThreadId | RecordedChild,
     producer: ProducerId,
     records: readonly AppendRecord[],
     signal: AbortSignal,
   ): Promise<AppendBatchResult> {
     if (records.length === 0) return { acknowledged: 0, error: null };
 
+    const thread = typeof target === "string" ? target : target.threadId;
     const argv = [
       "thread",
       "append",
-      thread,
+      typeof target === "string" ? target : target.reference,
       "--source",
       this.#source,
       "--external-id",
@@ -405,6 +423,8 @@ export class DeltaCli {
     });
   }
 }
+
+export type RecordedChild = { threadId: ThreadId; reference: string };
 
 export type MountedThread = {
   threadId: ThreadId;
@@ -1013,6 +1033,12 @@ function mountExitError(output: ProcessOutput): CommandError {
     retryable: true,
     reason: output.stderr.trim() || "Delta stopped syncing the repository.",
   };
+}
+
+function createdThreadId(value: Record<string, unknown>): ThreadId | null {
+  return value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
+    ? threadId(value.thread_id)
+    : null;
 }
 
 function parseOutput<T>(

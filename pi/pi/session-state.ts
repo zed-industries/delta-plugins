@@ -44,8 +44,11 @@ export async function readSessionState(root: ProducerId): Promise<SavedSessionSt
 }
 
 export async function writeSessionState(root: ProducerId, state: SavedSessionState): Promise<void> {
-  const json = `${JSON.stringify(state)}\n`;
-  const path = sessionStatePath(root);
+  await writeStateFile(sessionStatePath(root), state);
+}
+
+export async function writeStateFile(path: string, value: unknown): Promise<void> {
+  const json = `${JSON.stringify(value)}\n`;
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${randomUUID()}.tmp`;
   try {

@@ -1,6 +1,6 @@
 import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
@@ -25,6 +25,7 @@ export type StartPiOptions = {
   forkFrom?: string;
   treeNavigation?: boolean;
   withoutDelta?: boolean;
+  subagents?: boolean;
 };
 
 export async function startPi(options: StartPiOptions): Promise<PiHandle> {
@@ -39,6 +40,15 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
   }
   if (options.treeNavigation) {
     args.push("-e", join(import.meta.dirname, "fixtures", "tree-navigation.ts"));
+  }
+  if (options.subagents) {
+    args.push("-e", join(REPO_ROOT, "node_modules", "pi-subagents", "bundle", "index.js"));
+    mkdirSync(join(agentDir, "agents"), { recursive: true });
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions: [FAUX_MODEL_PATH, EXTENSION_PATH] }));
+    writeFileSync(
+      join(agentDir, "agents", "test-child.md"),
+      "---\nname: test-child\ndescription: Exercise the test recorder\nmodel: faux/faux-1\n---\nExercise the test model.\n",
+    );
   }
   if (options.forkFrom !== undefined) {
     args.push("--fork", options.forkFrom);

@@ -9,6 +9,8 @@ import type { DeltaCli } from "../core/runtime/cli.ts";
 import { producerIdForBranch, Session } from "../core/session.ts";
 import type { BranchRef, SavedSessionState } from "../core/session.ts";
 import type { ForkOrigin, ForkPoint } from "../core/thread.ts";
+import { CHILD_ENTRY, ChildRecordings, childSource, readSavedChild } from "./children.ts";
+import type { SavedChild } from "./children.ts";
 import { HistoryIndex, ROOT } from "./history.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 import { readSessionState, tryLockSession, writeSessionState } from "./session-state.ts";
@@ -38,14 +40,24 @@ export class DeltaPiSession {
   #externalParent: ExternalParent | null = null;
   #externalMissingAnchor = false;
   #closed = false;
+  #children: ChildRecordings | null;
+  #childCalls = new Map<string, { parent: ProducerId; child: SavedChild | null }>();
 
   private constructor(
     private readonly cli: DeltaCli,
     private readonly pi: ExtensionAPI,
     private readonly session: Session,
     private readonly lock: FileHandle | null,
+    file: string | undefined,
   ) {
     this.#history = new HistoryIndex(session.external?.copiedThrough ?? null);
+    this.#children = file
+      ? new ChildRecordings(cli, file, (producer) => {
+          if (this.session.savedThreadState(this.session.root)?.tag === "paused") return null;
+          const parent = this.session.savedThreadState(producer);
+          return parent?.tag === "active" ? boundThreadId(parent) : null;
+        })
+      : null;
   }
 
   static async start(
@@ -96,7 +108,13 @@ export class DeltaPiSession {
       // TODO: Detect Delta-managed checkouts on startup and offer to continue the session as a subthread.
       const clock = { now: () => Date.now() };
       const restored = saved === undefined ? null : Session.restore(root, clock, saved);
-      session = new DeltaPiSession(cli, pi, restored?.session ?? new Session(root, clock), lock);
+      session = new DeltaPiSession(
+        cli,
+        pi,
+        restored?.session ?? new Session(root, clock),
+        lock,
+        ctx.sessionManager.getSessionFile(),
+      );
       session.#history.update(ctx.sessionManager.getEntries());
       session.#getOrCreateThreadAdapter(ROOT, root, ctx);
       for (const { branch, producerId, result } of restored?.effects ?? []) {
@@ -104,6 +122,13 @@ export class DeltaPiSession {
       }
       session.select(ctx);
       session.#discoverForks(ctx);
+      for (const entry of ctx.sessionManager.getEntries()) {
+        if (entry.type !== "custom" || entry.customType !== CHILD_ENTRY) continue;
+        const child = readSavedChild(entry.data);
+        if (child !== null) {
+          session.#children?.observe(child, true, (reason) => childWarning(reason, ctx));
+        }
+      }
       return session;
     } catch (error: unknown) {
       if (session === null) {
@@ -190,6 +215,37 @@ export class DeltaPiSession {
     this.checkMessages(ctx);
   }
 
+  startChild(call: string, ctx: ExtensionContext): void {
+    if (this.#closed || this.#children === null) return;
+    this.#observeHistory(ctx);
+    const branch = this.#history.branchAt(ctx.sessionManager.getLeafId());
+    const root = this.session.savedThreadState(this.session.root);
+    if (branch === undefined || root?.tag !== "active") return;
+    this.#childCalls.set(call, { parent: producerIdForBranch(this.session.root, branch), child: null });
+  }
+
+  observeChild(call: string, result: unknown, ended: boolean, ctx: ExtensionContext): void {
+    const launch = this.#childCalls.get(call);
+    if (launch === undefined) return;
+    if (ended) {
+      this.#childCalls.delete(call);
+    }
+
+    try {
+      const source = childSource(result);
+      if (source !== null && launch.child === null) {
+        const child = { ...source, parent: launch.parent };
+        this.pi.appendEntry(CHILD_ENTRY, child);
+        launch.child = child;
+      }
+      if (launch.child !== null) {
+        this.#children?.observe(launch.child, ended, (reason) => childWarning(reason, ctx));
+      }
+    } catch (error: unknown) {
+      childWarning(error instanceof Error ? error.message : String(error), ctx);
+    }
+  }
+
   async close(ctx: ExtensionContext): Promise<void> {
     if (this.#closed) return;
 
@@ -198,7 +254,10 @@ export class DeltaPiSession {
       clearTimeout(this.#retry);
     }
     try {
-      const closed = await Promise.allSettled([...this.#threadAdapters.values()].map((adapter) => adapter.close(ctx)));
+      const closed = await Promise.allSettled([
+        this.#children?.close(),
+        ...[...this.#threadAdapters.values()].map((adapter) => adapter.close(ctx)),
+      ]);
       await this.#syncing;
       await this.#saving;
       for (const result of closed) {
@@ -273,6 +332,7 @@ export class DeltaPiSession {
   }
 
   #scheduleSave(ctx: ExtensionContext): void {
+    this.#children?.cancelPaused();
     const state = this.session.toSavedState();
     if (state === null) return;
     this.#pendingSave = { state, ctx };
@@ -524,4 +584,8 @@ function warn(error: unknown, ctx: ExtensionContext) {
     "warning",
     ctx,
   );
+}
+
+function childWarning(reason: string, ctx: ExtensionContext) {
+  notify(`Couldn't sync a Pi subagent (${reason}). Its conversation is still saved in Pi.`, "warning", ctx);
 }

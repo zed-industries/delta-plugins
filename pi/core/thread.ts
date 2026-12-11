@@ -1676,7 +1676,7 @@ export function parseSavedThreadState(value: unknown): Result<SavedThreadState, 
   if (value.mode !== "shared" && value.mode !== "joined") return err("invalid mode");
   if (!isNonEmptyString(value.producerId)) return err("invalid producerId");
 
-  const cursor = parseCursor(value.cursor);
+  const cursor = parseRecordingCursor(value.cursor);
   if (!cursor.ok) return cursor;
 
   if (value.mode === "joined") {
@@ -1833,7 +1833,7 @@ function parseBinding(binding: unknown): Result<ThreadBinding, string> {
   return err("invalid thread binding");
 }
 
-function parseCursor(value: unknown): Result<RecordingCursor, string> {
+export function parseRecordingCursor(value: unknown): Result<RecordingCursor, string> {
   if (!isRecord(value) || !isPositiveSafeInt(value.sequence)) return err("invalid cursor.sequence");
   const { entryId, sequence, turn } = value;
   if (sequence === 1 ? entryId !== null : !isNonEmptyString(entryId)) return err("invalid cursor.entryId");

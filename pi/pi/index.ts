@@ -8,6 +8,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { producerId } from "../core/ids.ts";
 import { DeltaCli } from "../core/runtime/cli.ts";
 import type { MountedThread, ProcessOutput, RunProcessOptions } from "../core/runtime/cli.ts";
+import { importChildMessages } from "./children.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 import { DeltaPiSession } from "./session.ts";
@@ -24,6 +25,12 @@ export default function delta(pi: ExtensionAPI): void {
     runProcess,
     executable: process.env.DELTA_CLI,
   });
+
+  // The launcher records. A resumed child only reads Delta into its own context.
+  if (process.env.PI_SUBAGENT_CHILD === "1") {
+    pi.on("session_start", (_event, ctx) => importChildMessages(cli, pi, ctx));
+    return;
+  }
 
   let session: DeltaPiSession | null = null;
   const currentThread = () => session?.current ?? null;
@@ -102,7 +109,22 @@ export default function delta(pi: ExtensionAPI): void {
   const recordSavedMessages = (_event: unknown, ctx: ExtensionContext) => session?.checkMessages(ctx);
   pi.on("message_start", recordSavedMessages);
   pi.on("context", recordSavedMessages);
-  pi.on("tool_execution_start", recordSavedMessages);
+  pi.on("tool_execution_start", (event, ctx) => {
+    recordSavedMessages(event, ctx);
+    if (event.toolName === "subagent" || event.toolName === "subagent_resume") {
+      session?.startChild(event.toolCallId, ctx);
+    }
+  });
+  pi.on("tool_execution_update", (event, ctx) => {
+    if (event.toolName === "subagent") {
+      session?.observeChild(event.toolCallId, event.partialResult, false, ctx);
+    }
+  });
+  pi.on("tool_execution_end", (event, ctx) => {
+    if (event.toolName === "subagent" || event.toolName === "subagent_resume") {
+      session?.observeChild(event.toolCallId, event.result, true, ctx);
+    }
+  });
   pi.on("turn_end", recordSavedMessages);
   pi.on("agent_start", (_event, ctx) => session?.startTurn(ctx));
   pi.on("agent_settled", (event, ctx) => session?.finishTurn(event.aborted, ctx));
