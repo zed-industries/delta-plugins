@@ -25,7 +25,7 @@ function userEntry(id: string, content: UserMessage["content"]): SessionEntry {
   };
 }
 
-function marker(id: string, data: TurnEntry): SessionEntry {
+function marker(id: string, data: TurnEntry | { tag: "finish"; id: string; aborted: boolean }): SessionEntry {
   return { ...baseEntry(id), type: "custom", customType: TURN_ENTRY, data };
 }
 
@@ -346,6 +346,26 @@ describe("translateEntries", () => {
 });
 
 describe("sequenceEntries and advanceCursor", () => {
+  test.each([
+    [null, { sessionUpdate: "state_update", state: "idle" }],
+    ["max_tokens", { sessionUpdate: "state_update", state: "idle", stopReason: "max_tokens" }],
+    [
+      "error",
+      {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason: "error",
+        error: { code: -32603, message: "External producer reported an error" },
+      },
+    ],
+  ] as const)("records the saved turn finish reason %s", (stopReason, update) => {
+    const cursor: RecordingCursor = { entryId: "start", sequence: 2, turn: { id: "run", sequence: 1 } };
+    const entries = [marker("finish", { tag: "finish", id: "run", stopReason })];
+    expect(sequenceEntries(translateEntries(entries, 0, CWD), cursor).records).toEqual([
+      { sequence: 2, turnSequence: 1, completesEntryId: "finish", update },
+    ]);
+  });
+
   test("claims each saved turn in order, even after it finished, and replays a claim the same way", () => {
     const entries = [
       userEntry("before", "before any turn"),

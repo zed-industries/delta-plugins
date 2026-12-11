@@ -1430,6 +1430,26 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     }
   });
 
+  it("shows a notice in Delta when Pi hits its output token limit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-stop-reason-"));
+    tempDirs.push(dir);
+    const pi = await startPi({ dir, env: delta.env });
+    try {
+      const { sessionId } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
+      const thread = delta.listThreads().find((row) => row.external_id === sessionId)!.id;
+
+      await pi.client.promptAndWait("hit the output token limit");
+      await waitUntil(
+        () => fullThread(delta, thread).buffer.includes("stopped at its output token limit"),
+        "Delta's output token limit notice",
+      );
+    } finally {
+      await pi.stop();
+    }
+  });
+
   it("recovers a mid-batch append interrupted by Pi exiting and resumes cleanly", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);

@@ -6,6 +6,7 @@ import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../core/json.ts";
 import type {
   AppendRecord,
   ContentBlock,
+  RecordedStopReason,
   RecordingUpdate,
   ToolCallContent,
   ToolKind,
@@ -15,7 +16,7 @@ import type { RecordingCursor } from "../core/thread.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 
 export const TURN_ENTRY = "delta-turn";
-export type TurnEntry = { id: string } & ({ tag: "start" } | { tag: "finish"; aborted: boolean });
+export type TurnEntry = { id: string } & ({ tag: "start" } | { tag: "finish"; stopReason: RecordedStopReason | null });
 
 export type EntryRecords = {
   readonly entryId: string;
@@ -80,7 +81,7 @@ export function sequenceEntries(
       turn?.tag === "start"
         ? [{ sessionUpdate: "state_update", state: "running" }]
         : turn?.tag === "finish"
-          ? [{ sessionUpdate: "state_update", state: "idle", stopReason: turn.aborted ? "cancelled" : "end_turn" }]
+          ? [turnFinish(turn.stopReason)]
           : entry.updates;
     const lastIndex = updates.length - 1;
     for (let i = 0; i <= lastIndex; i++) {
@@ -108,9 +109,30 @@ export function readTurnEntry(entry: SessionEntry): TurnEntry | null {
   const data: unknown = entry.data;
   if (!isRecord(data) || !isNonEmptyString(data.id)) return null;
   if (data.tag === "start") return { tag: "start", id: data.id };
-  if (data.tag === "finish" && typeof data.aborted === "boolean")
-    return { tag: "finish", id: data.id, aborted: data.aborted };
+  if (data.tag === "finish") {
+    const { id, stopReason, aborted } = data;
+    switch (stopReason) {
+      case null:
+      case "end_turn":
+      case "cancelled":
+      case "max_tokens":
+      case "error":
+        return { tag: "finish", id, stopReason };
+    }
+    // Already-recorded turns must keep their original finish payload on retry.
+    if (typeof aborted === "boolean") {
+      return { tag: "finish", id, stopReason: aborted ? "cancelled" : "end_turn" };
+    }
+  }
   return null;
+}
+
+function turnFinish(stopReason: RecordedStopReason | null): RecordingUpdate {
+  const idle = { sessionUpdate: "state_update", state: "idle" } as const;
+  if (stopReason === "error") {
+    return { ...idle, stopReason, error: { code: -32603, message: "External producer reported an error" } };
+  }
+  return stopReason === null ? idle : { ...idle, stopReason };
 }
 
 export function advanceCursor(

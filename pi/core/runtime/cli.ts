@@ -530,7 +530,12 @@ export type RecordingUpdate =
     }
   | { sessionUpdate: "session_info_update"; title: string }
   | { sessionUpdate: "state_update"; state: "running" }
-  | { sessionUpdate: "state_update"; state: "idle"; stopReason: "end_turn" | "cancelled" };
+  | ({ sessionUpdate: "state_update"; state: "idle" } & (
+      | { stopReason?: Exclude<RecordedStopReason, "error"> }
+      | { stopReason: "error"; error: { code: number; message: string } }
+    ));
+
+export type RecordedStopReason = "end_turn" | "cancelled" | "max_tokens" | "error";
 
 export type AppendRecord = {
   readonly sequence: number;

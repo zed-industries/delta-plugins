@@ -60,6 +60,10 @@ const respond: FauxResponseFactory = async (context, options) => {
   }
 
   const text = extractText(last && "content" in last ? last.content : undefined).trim();
+  if (text === "hit the output token limit") {
+    return fauxAssistantMessage("A partial reply.", { stopReason: "length" });
+  }
+
   if (text.startsWith("resume child ")) {
     return fauxAssistantMessage(
       [

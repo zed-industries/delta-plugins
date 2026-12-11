@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { producerId } from "../core/ids.ts";
 import type { OpId, ProducerId, ThreadId, WorktreeRef } from "../core/ids.ts";
 import { isNonEmptyString, isRecord } from "../core/json.ts";
-import type { DeltaCli } from "../core/runtime/cli.ts";
+import type { DeltaCli, RecordedStopReason } from "../core/runtime/cli.ts";
 import type { Session, SessionThreadEvent } from "../core/session.ts";
 import type { CommandError, Effect, RemoteMessage, SavedThreadState, StepResult, ThreadEvent } from "../core/thread.ts";
 import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
@@ -104,7 +104,7 @@ export class DeltaPiThread {
     const last = entries.findLast((entry) => readTurnEntry(entry) !== null);
     const turn = last === undefined ? null : readTurnEntry(last);
     if (turn?.tag === "start" && entries.at(-1)?.id === ctx.sessionManager.getLeafId()) {
-      this.#writeTurn({ tag: "finish", id: turn.id, aborted: true }, ctx);
+      this.#writeTurn({ tag: "finish", id: turn.id, stopReason: null }, ctx);
     }
 
     this.run(effects, ctx);
@@ -165,7 +165,14 @@ export class DeltaPiThread {
     const id = this.#liveTurnId;
     if (id !== null) {
       this.#liveTurnId = null;
-      this.#writeTurn({ tag: "finish", id, aborted }, ctx);
+      this.#writeTurn(
+        {
+          tag: "finish",
+          id,
+          stopReason: aborted ? "cancelled" : recordedStopReason(this.#branch.entries(ctx) ?? [], id),
+        },
+        ctx,
+      );
     }
   }
 
@@ -777,6 +784,29 @@ async function readSessionHeader(path: string): Promise<{ id: string; cwd: strin
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function recordedStopReason(entries: readonly SessionEntry[], id: string): RecordedStopReason | null {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    if (readTurnEntry(entry)?.id === id) break;
+    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+    switch (entry.message.stopReason) {
+      case "stop":
+        return "end_turn";
+      case "aborted":
+        return "cancelled";
+      case "error":
+        return "error";
+      case "length":
+        return "max_tokens";
+      case "toolUse":
+      case "deferred":
+      case "pending":
+        return null;
+    }
+  }
+  return null;
 }
 
 function processFailure(error: unknown): CommandError {
