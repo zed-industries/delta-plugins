@@ -103,14 +103,16 @@ export default function delta(pi: ExtensionAPI): void {
     session = null;
   });
 
-  // TODO: Include _meta.delta live-turn telemetry.
-  // TODO: Call delta thread capture start/stop around editing tools (bash/edit/write) once worktree mounts exist, and generate post-turn search summaries.
+  // TODO: Include _meta.delta live-turn telemetry and generate post-turn search summaries.
   // Read saved history; message_end runs before Pi saves the final message.
   const recordSavedMessages = (_event: unknown, ctx: ExtensionContext) => session?.checkMessages(ctx);
   pi.on("message_start", recordSavedMessages);
   pi.on("context", recordSavedMessages);
   pi.on("tool_execution_start", (event, ctx) => {
     recordSavedMessages(event, ctx);
+    if (event.parentToolCallId === undefined) {
+      session?.startEditCapture(event.toolCallId, event.toolName);
+    }
     if (event.toolName === "subagent" || event.toolName === "subagent_resume") {
       session?.startChild(event.toolCallId, ctx);
     }
@@ -121,6 +123,7 @@ export default function delta(pi: ExtensionAPI): void {
     }
   });
   pi.on("tool_execution_end", (event, ctx) => {
+    session?.stopEditCapture(event.toolCallId);
     if (event.toolName === "subagent" || event.toolName === "subagent_resume") {
       session?.observeChild(event.toolCallId, event.result, true, ctx);
     }

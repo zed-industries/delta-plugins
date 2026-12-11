@@ -81,6 +81,7 @@ export class DeltaPiThread {
   #cli: DeltaCli;
   #pi: ExtensionAPI;
   #liveTurnId: string | null = null;
+  #editCaptures = new Map<string, ThreadId>();
   #remoteKeys: Set<string>;
   #pendingRemote = new Map<string, RemoteMessage>();
   #handles = new Map<OpId, () => void>();
@@ -159,11 +160,47 @@ export class DeltaPiThread {
   }
 
   #endTurn(aborted: boolean, ctx: ExtensionContext): void {
+    this.#stopEditCaptures();
+
     const id = this.#liveTurnId;
     if (id !== null) {
       this.#liveTurnId = null;
       this.#writeTurn({ tag: "finish", id, aborted }, ctx);
     }
+  }
+
+  startEditCapture(call: string, tool: string): void {
+    if ((tool !== "bash" && tool !== "edit" && tool !== "write") || this.#liveTurnId === null) return;
+    const state = this.#state;
+    if (state.tag !== "active" || state.thread.tag !== "ready") return;
+    const { mounts, threadId } = state.thread;
+    const mounted =
+      mounts.tag === "checkouts"
+        ? Object.values(mounts.checkouts).some((checkout) => checkout.tag === "mounted")
+        : mounts.state.tag === "mounted" && mounts.state.worktrees.length > 0;
+    if (!mounted || this.#editCaptures.has(call)) return;
+
+    this.#editCaptures.set(call, threadId);
+    this.#captureEdits(threadId, call, "start");
+  }
+
+  stopEditCapture(call: string): void {
+    const thread = this.#editCaptures.get(call);
+    if (thread === undefined) return;
+
+    this.#editCaptures.delete(call);
+    this.#captureEdits(thread, call, "stop");
+  }
+
+  #stopEditCaptures(): void {
+    for (const call of this.#editCaptures.keys()) {
+      this.stopEditCapture(call);
+    }
+  }
+
+  #captureEdits(thread: ThreadId, call: string, tag: "start" | "stop"): void {
+    // Delta pairs timestamped boundaries even if the stop command arrives first.
+    void this.#cli.captureEdits(thread, this.#branch.producerId, call, { tag, at: Date.now() }).catch(() => {});
   }
 
   #writeTurn(entry: TurnEntry, ctx: ExtensionContext): boolean {
@@ -268,6 +305,7 @@ export class DeltaPiThread {
     if (this.#closed) return;
 
     this.#closed = true;
+    this.#stopEditCaptures();
 
     try {
       const result = this.#branch.session.stepThread(this.#branch.producerId, { tag: "close" });

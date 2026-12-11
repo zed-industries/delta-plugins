@@ -205,6 +205,14 @@ export class DeltaPiSession {
     this.#turnThread?.startTurn(ctx);
   }
 
+  startEditCapture(call: string, tool: string): void {
+    this.#turnThread?.startEditCapture(call, tool);
+  }
+
+  stopEditCapture(call: string): void {
+    this.#turnThread?.stopEditCapture(call);
+  }
+
   finishTurn(aborted: boolean, ctx: ExtensionContext): void {
     const thread = this.#turnThread;
     thread?.finishTurn(aborted, ctx);

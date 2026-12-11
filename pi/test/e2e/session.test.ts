@@ -1372,6 +1372,64 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     }
   });
 
+  it("captures editing tool boundaries on the mounted checkout without waiting for Delta", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-capture-"));
+    tempDirs.push(dir);
+    const repo = makeCheckout(dir);
+    const calls = join(dir, "captures");
+    const release = join(dir, "release-capture");
+    const wrapper = join(dir, "delta-wrapper");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ "$2:$3" = "thread:capture" ]; then
+  printf '%s\\n' "$*" >> ${shellQuote(calls)}
+  while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done
+fi
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(join(repo, "pixel.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+    const pi = await startPi({ dir: repo, env: { ...delta.env, DELTA_CLI: wrapper } });
+    try {
+      const { sessionId } = await pi.client.getState();
+      await pi.client.prompt(share);
+      await pi.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      const thread = delta.listThreads().find((row) => row.external_id === sessionId)!.id;
+
+      await pi.client.promptAndWait("run tool workflow");
+      expect(await pi.client.getLastAssistantText()).toBe("Workflow complete.");
+      expect(readFileSync(join(repo, "note.txt"), "utf8")).toBe("after\n");
+      await waitUntil(
+        () => existsSync(calls) && readFileSync(calls, "utf8").trim().split("\n").length >= 6,
+        "the three editing tools' capture boundaries",
+      );
+      const toolIds = (await pi.client.getEntries()).entries.flatMap((entry) =>
+        entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName !== "read"
+          ? [entry.message.toolCallId]
+          : [],
+      );
+      expect(toolIds).toHaveLength(3);
+      const expected = toolIds.flatMap((id) =>
+        (["start", "stop"] as const).map(
+          (tag) =>
+            `--json thread capture ${tag} ${thread} --source pi --external-id ${sessionId} --tool-call-id ${id} --${tag === "start" ? "started" : "ended"}-at`,
+        ),
+      );
+      expect(
+        readFileSync(calls, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.replace(/ \d+$/, ""))
+          .sort(),
+      ).toEqual(expected.sort());
+    } finally {
+      writeFileSync(release, "");
+      await pi.stop();
+    }
+  });
+
   it("recovers a mid-batch append interrupted by Pi exiting and resumes cleanly", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);

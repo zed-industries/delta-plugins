@@ -12,7 +12,7 @@ import type {
   WatchUpdate,
 } from "../thread.ts";
 
-// TODO: Check delta thread contract version and add thread capture, share/unshare, invite, and CLI install/update methods.
+// TODO: Check delta thread contract version and add share/unshare, invite, and CLI install/update methods.
 export class DeltaCli {
   #source: ProducerSource;
   #producerName: string;
@@ -360,6 +360,36 @@ export class DeltaCli {
       retryable: true,
       reason: output.stderr.trim() || "Delta stopped sending thread activity.",
     };
+  }
+
+  async captureEdits(
+    thread: ThreadId,
+    producer: ProducerId,
+    toolCallId: string,
+    boundary: { tag: "start" | "stop"; at: number },
+  ): Promise<Result<void, CommandError>> {
+    const output = await this.#run([
+      "thread",
+      "capture",
+      boundary.tag,
+      thread,
+      "--source",
+      this.#source,
+      "--external-id",
+      producer,
+      "--tool-call-id",
+      toolCallId,
+      boundary.tag === "start" ? "--started-at" : "--ended-at",
+      String(boundary.at),
+    ]);
+    return parseOutput(output, (value) =>
+      value.operation === "capture" &&
+      value.thread_id === thread &&
+      value.tool_call_id === toolCallId &&
+      typeof value.capturing === "boolean"
+        ? { ok: true, value: undefined }
+        : null,
+    );
   }
 
   // TODO: Support turn/thread search summary envelopes and compactions in delta thread append.
