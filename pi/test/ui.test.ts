@@ -3,8 +3,8 @@ import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { getCapabilities, hyperlink, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
-import { describe, expect, test } from "vitest";
+import { getCapabilities, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
+import { describe, expect, test, vi } from "vitest";
 import { opId, producerId, Thread, threadId } from "../../core/index.ts";
 import type { Failure, Publication, ReadyMounts, ThreadMountState } from "../../core/index.ts";
 import { worktreeRef } from "../../core/ids.ts";
@@ -560,7 +560,6 @@ describe("Delta Pi status bar and failure copy", () => {
     session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "turn", turn: null } });
 
     const urlEvent = { tag: "thread_watch_update", opId: watch.opId, update: { tag: "url", url } } as const;
-    expect(session.step(urlEvent).notices).toEqual([{ tag: "thread_url_ready", url }]);
     expect(session.step(urlEvent).notices).toEqual([]);
     expect(session.threadLink()).toEqual({ ok: true, value: url });
     expect(render()).toEqual([syncing]);
@@ -576,7 +575,11 @@ describe("Delta Pi status bar and failure copy", () => {
     expect(session.url).toBeNull();
   });
 
-  test("renders right-aligned OSC 8 Open in Delta link in fullscreen and inline URL in regular non-hyperlink terminals", () => {
+  test("right-aligns Copy link with mouse support and the URL otherwise", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const url = "https://delta.dev/join/thread_abc";
     const session = new Thread({ now: () => 0 });
     const [create] = session.step({ tag: "share", producerId: producerId("p1"), publication: orgPub }).effects;
@@ -590,58 +593,58 @@ describe("Delta Pi status bar and failure copy", () => {
     const watch = created.effects.find((effect) => effect.tag === "watch_thread");
     if (!watch) throw new Error("expected watch_thread");
 
-    const ready = session.step({
-      tag: "thread_watch_update",
-      opId: watch.opId,
-      update: { tag: "url", url },
+    session.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "url", url } });
+
+    const copied: string[] = [];
+    const tui: { mode: "fullscreen" | "regular"; mouseEnabled?: boolean; requestRender(): void } = {
+      mode: "fullscreen",
+      requestRender() {},
+    };
+    const bar = createStatusBarComponent(session.state, tui, plainTheme, {
+      copyLink: async (link) => {
+        copied.push(link);
+        return copied.length !== 1;
+      },
     });
-    expect(formatNotice(ready.notices[0]!)).toBe(`Syncing to ${url}`);
-
-    const fullscreen = createStatusBarComponent(
-      session.state,
-      { mode: "fullscreen", requestRender: () => {} },
-      plainTheme,
-      { supportsHyperlinks: false },
-    );
-
-    const width = 68;
-    const [row] = fullscreen.render(width);
-    expect(row).toBeDefined();
-    expect(visibleWidth(row!)).toBe(width);
-    expect(row).toContain(hyperlink("Open in Delta", url));
-    expect(stripVTControlCharacters(row!)).toMatch(/^ ● Delta · Acme · Syncing \(conversation\) {2,}Open in Delta $/);
-
-    fullscreen.update(session.state, true);
-    expect(stripVTControlCharacters(fullscreen.render(100)[0]!)).toMatch(
-      /^ ● Delta · Acme · Syncing \(conversation\) · Prompt here to fork {2,}Open in Delta $/,
-    );
-
-    // Narrow widths wrap cleanly without overflowing.
-    for (const line of fullscreen.render(24)) {
-      expect(visibleWidth(line)).toBeLessThanOrEqual(24);
+    const mouse = (type: "press" | "click", x: number, y: number, width: number) =>
+      bar.handleMouse!({
+        type,
+        button: "left",
+        x,
+        y,
+        screenX: x,
+        screenY: y,
+        width,
+        height: y + 1,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      });
+    bar.update(session.state, true);
+    const status = " ● Delta · Acme · Syncing (conversation) · Prompt here to fork";
+    expect(bar.render(100)).toEqual([status.padEnd(90) + "Copy link "]);
+    for (const width of [100, 48, 24]) {
+      const rows = bar.render(width);
+      expect(rows.every((line) => visibleWidth(line) <= width)).toBe(true);
+      const row = rows.length - 1;
+      expect(stripVTControlCharacters(rows[row]!).trimEnd()).toMatch(/Copy link$/);
+      expect(mouse("press", width - 5, row, width)?.handled).toBe(true);
+      expect(mouse("click", width - 5, row, width)?.handled).toBe(true);
+      expect(mouse("click", width - 11, row, width)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(0);
+      const feedback = bar.render(width)[row]!.trimEnd();
+      expect(feedback).toMatch(copied.length === 1 ? /Copy link$/ : /✓ Copied$/);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(bar.render(width)[row]!.trimEnd()).toMatch(/Copy link$/);
     }
-
-    // Regular (non-fullscreen) mode with OSC 8 support also uses the right-aligned link.
-    const regularHyperlink = createStatusBarComponent(
-      session.state,
-      { mode: "regular", requestRender: () => {} },
-      plainTheme,
-      { supportsHyperlinks: true },
-    );
-    expect(stripVTControlCharacters(regularHyperlink.render(width)[0]!)).toMatch(
-      /^ ● Delta · Acme · Syncing \(conversation\) {2,}Open in Delta $/,
-    );
-
-    // Regular mode without OSC 8 support shows the raw URL inline.
-    const regularPlain = createStatusBarComponent(
-      session.state,
-      { mode: "regular", requestRender: () => {} },
-      plainTheme,
-      { supportsHyperlinks: false },
-    );
-    expect(regularPlain.render(100).map(stripVTControlCharacters)).toEqual([
-      ` ● Delta · Acme · Syncing (conversation) · ${url}`,
-    ]);
+    expect(copied).toEqual([url, url, url]);
+    tui.mouseEnabled = false;
+    expect(bar.render(100)).toEqual([status.padEnd(99 - url.length) + url + " "]);
+    tui.mode = "regular";
+    delete tui.mouseEnabled;
+    expect(bar.render(100)).toEqual([status.padEnd(99 - url.length) + url + " "]);
+    expect(mouse("press", 95, 0, 100)).toBeUndefined();
+    expect(bar.render(24).every((line) => visibleWidth(line) <= 24)).toBe(true);
   });
 
   test("formats known failure codes without raw codes", () => {

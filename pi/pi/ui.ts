@@ -2,6 +2,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import {
+  copyToClipboard,
   getMarkdownTheme,
   renderDiff,
   truncateToVisualLines,
@@ -41,17 +42,42 @@ export type StatusBarOptions = { showUrl?: boolean; browsingHistory?: boolean };
 
 export type StatusBarComponent = Component & {
   update(state: Readonly<ThreadState>, browsingHistory: boolean): void;
+  dispose(): void;
 };
+
+export async function copyThreadLink(url: string, ctx: ExtensionContext): Promise<boolean> {
+  try {
+    await copyToClipboard(url);
+    return true;
+  } catch {
+    notify(`Couldn't copy the link. ${url}`, "warning", ctx);
+    return false;
+  }
+}
 
 export function createStatusBarComponent(
   initialState: Readonly<ThreadState>,
   tui: Pick<TUI, "mode" | "requestRender">,
   theme: StatusBarTheme,
-  options: { supportsHyperlinks?: boolean; browsingHistory?: boolean } = {},
+  options: { copyLink: (url: string) => Promise<boolean>; browsingHistory?: boolean },
 ): StatusBarComponent {
-  const supportsHyperlinks = options.supportsHyperlinks ?? getCapabilities().hyperlinks;
   let state = initialState;
   let browsingHistory = options.browsingHistory ?? false;
+  const copy = "Copy link";
+  let button: { url: string; row: number; end: number } | undefined;
+  let copied: { url: string; timer: ReturnType<typeof setTimeout> } | undefined;
+
+  async function copyLink(url: string) {
+    if (!(await options.copyLink(url)) || button?.url !== url) return;
+    clearTimeout(copied?.timer);
+    const timer = setTimeout(() => {
+      copied = undefined;
+      tui.requestRender();
+    }, 2000);
+    timer.unref();
+    copied = { url, timer };
+    tui.requestRender();
+  }
 
   return {
     update(next, nextBrowsingHistory) {
@@ -60,43 +86,64 @@ export function createStatusBarComponent(
       tui.requestRender();
     },
 
-    render(width) {
-      const innerWidth = Math.max(1, width - 2);
-      const url = threadUrlOf(state);
-
-      if (tui.mode !== "fullscreen" && !supportsHyperlinks) {
-        const lines = renderStatusBar(state, theme, { showUrl: true, browsingHistory });
-        if (lines === undefined) return [];
-        return lines.flatMap((line) => wrapTextWithAnsi(line, innerWidth).map((wrapped) => ` ${wrapped}`));
+    handleMouse({ type, button: mouseButton, x, y }) {
+      if (
+        !button ||
+        mouseButton !== "left" ||
+        y !== button.row ||
+        x < button.end - copy.length ||
+        x >= button.end ||
+        button.url !== threadUrlOf(state)
+      )
+        return;
+      // Pi generates a click only if the component handled the press.
+      if (type === "click") {
+        void copyLink(button.url);
+      } else if (type !== "press") {
+        return;
       }
-
-      const lines = renderStatusBar(state, theme, { browsingHistory });
-      if (lines === undefined) return [];
-
-      const [firstLine = "", ...restLines] = lines;
-      const wrappedRest = restLines.flatMap((line) =>
-        wrapTextWithAnsi(line, innerWidth).map((wrapped) => ` ${wrapped}`),
-      );
-
-      if (url === null) {
-        const wrappedFirst = wrapTextWithAnsi(firstLine, innerWidth).map((wrapped) => ` ${wrapped}`);
-        return [...wrappedFirst, ...wrappedRest];
-      }
-
-      const link = hyperlink(theme.fg("muted", "Open in Delta"), url);
-      const leftWidth = visibleWidth(firstLine);
-      const linkWidth = visibleWidth(link);
-
-      if (leftWidth + 2 + linkWidth <= innerWidth) {
-        const gap = innerWidth - leftWidth - linkWidth;
-        return [` ${firstLine}${" ".repeat(gap)}${link} `, ...wrappedRest];
-      }
-
-      const wrappedFirst = wrapTextWithAnsi(firstLine, innerWidth).map((wrapped) => ` ${wrapped}`);
-      const pad = Math.max(0, innerWidth - linkWidth);
-      return [...wrappedFirst, ` ${" ".repeat(pad)}${link}`, ...wrappedRest];
+      return { handled: true };
     },
 
+    render(width) {
+      button = undefined;
+      const lines = renderStatusBar(state, theme, { browsingHistory });
+      if (!lines || width < 1) return [];
+
+      const padding = width > 2 ? " " : "";
+      const innerWidth = width - 2 * padding.length;
+      const wrap = (line: string) => wrapTextWithAnsi(line, innerWidth).map((part) => padding + part);
+      const [firstLine = "", ...restLines] = lines;
+      const rows = wrap(firstLine);
+      const url = threadUrlOf(state);
+      if (url !== null) {
+        // Pi enables mouse reporting by default in fullscreen only. The
+        // renderer's opt-out isn't exposed on the public TUI interface.
+        const showButton =
+          tui.mode === "fullscreen" && Reflect.get(tui, "mouseEnabled") !== false && innerWidth >= copy.length;
+        const right =
+          showButton && copied?.url === url
+            ? theme.fg("success", " ✓ Copied")
+            : theme.fg("accent", showButton ? copy : url);
+        const gap = innerWidth - visibleWidth(firstLine) - visibleWidth(right);
+        if (gap >= 2) {
+          rows[0] = `${padding}${firstLine}${" ".repeat(gap)}${right}${padding}`;
+        } else {
+          for (const part of wrapTextWithAnsi(right, innerWidth)) {
+            rows.push(padding + " ".repeat(innerWidth - visibleWidth(part)) + part);
+          }
+        }
+        if (showButton) {
+          button = { url, row: rows.length - 1, end: width - padding.length };
+        }
+      }
+      return [...rows, ...restLines.flatMap(wrap)];
+    },
+
+    dispose() {
+      button = undefined;
+      clearTimeout(copied?.timer);
+    },
     invalidate() {},
   };
 }
@@ -634,7 +681,6 @@ const NOTICE_LEVEL = {
   checkout_already_opening: "info",
   link_no_destination: "info",
   link_pending: "info",
-  thread_url_ready: "info",
 } as const;
 
 export function formatNotice(notice: Notice): string {
@@ -653,9 +699,6 @@ export function formatNotice(notice: Notice): string {
 
     case "record_messages_failed":
       return `Stopped syncing. ${formatFailure(notice.error, "/delta-resume")}`;
-
-    case "thread_url_ready":
-      return `Syncing to ${notice.url}`;
 
     case "checkout_failed":
       return `Repository isn't syncing (${notice.directory}). ${formatFailure(notice.error, "/delta-attach")} Chat sync is unaffected.`;

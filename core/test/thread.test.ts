@@ -552,12 +552,10 @@ describe("Thread lifecycle", () => {
               : undefined;
           if (watchedUrl !== undefined) {
             expect(runtime.session.url).toBe(watchedUrl);
+            expect(result.notices).toEqual([]);
           } else if (beforeUrl !== null) {
             expect(runtime.session.url).toBe(beforeUrl);
           }
-          expect(result.notices.filter((notice) => notice.tag === "thread_url_ready")).toEqual(
-            watchedUrl != null && watchedUrl !== beforeUrl ? [{ tag: "thread_url_ready", url: watchedUrl }] : [],
-          );
 
           // Invariant 1: pause succeeds unconditionally from every active state.
           if (event.tag === "pause" && before.tag === "active") {

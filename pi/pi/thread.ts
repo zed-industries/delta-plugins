@@ -21,7 +21,7 @@ import { readSessionState, tryLockSession } from "./session-state.ts";
 import { chooseDestination } from "./sharing.ts";
 import { advanceCursor, readTurnEntry, sequenceEntries, translateEntries, TURN_ENTRY } from "./transcript.ts";
 import type { TurnEntry } from "./transcript.ts";
-import { createStatusBarComponent, notify, notifyNotice, renderStatusBar } from "./ui.ts";
+import { copyThreadLink, createStatusBarComponent, notify, notifyNotice, renderStatusBar } from "./ui.ts";
 import type { StatusBarComponent } from "./ui.ts";
 
 const INITIAL_MOUNT_WAIT_MS = 2_000;
@@ -359,7 +359,10 @@ export class DeltaPiThread {
     ctx.ui.setWidget(
       "delta",
       (tui, theme) => {
-        mounted = createStatusBarComponent(state, tui, theme, { browsingHistory });
+        mounted = createStatusBarComponent(state, tui, theme, {
+          browsingHistory,
+          copyLink: (url) => copyThreadLink(url, ctx),
+        });
         return mounted;
       },
       { placement: "aboveEditor" },

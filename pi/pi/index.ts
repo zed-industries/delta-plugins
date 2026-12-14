@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { copyToClipboard, SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../../core/ids.ts";
 import { DeltaCli } from "../../core/runtime/cli.ts";
@@ -16,7 +16,7 @@ import { sessionStatePath, writeSessionState } from "./session-state.ts";
 import { repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
 import { prepareJoinedResume, releaseJoinedCheckouts } from "./thread.ts";
 import type { DeltaPiThread } from "./thread.ts";
-import { formatFailure, notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
+import { copyThreadLink, formatFailure, notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
   const cli = new DeltaCli({
@@ -393,12 +393,8 @@ export default function delta(pi: ExtensionAPI): void {
         return;
       }
 
-      const url = link.value;
-      try {
-        await copyToClipboard(url);
-        notify(`Copied link: ${url}`, "info", ctx);
-      } catch {
-        notify(url, "info", ctx);
+      if (await copyThreadLink(link.value, ctx)) {
+        notify(link.value, "info", ctx);
       }
     },
   });

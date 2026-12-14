@@ -314,8 +314,7 @@ export type Notice =
         | "checkout_not_found"
         | "detach_not_ready"
         | "joined_checkouts_managed";
-    }
-  | { tag: "thread_url_ready"; url: string };
+    };
 
 export type StepResult = {
   effects: Effect[];
@@ -759,12 +758,7 @@ export class Thread {
           }
 
           case "url":
-            if (thread.url !== update.url) {
-              thread.url = update.url;
-              if (update.url !== null) {
-                notices.push({ tag: "thread_url_ready", url: update.url });
-              }
-            }
+            thread.url = update.url;
             break;
 
           case "upload":

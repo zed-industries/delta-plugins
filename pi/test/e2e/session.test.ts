@@ -982,7 +982,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     },
   );
 
-  it("shows upload progress and announces the watched link once across restarts without thread status", async () => {
+  it("shows the watched link across restarts but only announces it on /delta-link", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);
 
@@ -1035,16 +1035,11 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
       writeFileSync(publish, "");
       await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
-      const linkNotice = `Delta · Syncing to ${publishedUrl}`;
-      await waitUntil(() => first.notices().includes(linkNotice), "initial link notice");
-      expect(first.notices().filter((notice) => notice === linkNotice)).toHaveLength(1);
+      expect(first.notices().some((notice) => notice.includes(publishedUrl))).toBe(false);
 
       await first.client.prompt("/delta-link");
       await waitUntil(
-        () =>
-          first
-            .notices()
-            .some((notice) => notice.includes(publishedUrl) && notice !== `Delta · Syncing to ${publishedUrl}`),
+        () => first.notices().some((notice) => notice.includes(publishedUrl)),
         "/delta-link notice with URL",
       );
     } finally {
@@ -1055,7 +1050,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
       await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
-      expect(second.notices()).not.toContain(`Delta · Syncing to ${publishedUrl}`);
+      expect(second.notices().some((notice) => notice.includes(publishedUrl))).toBe(false);
       expect(existsSync(statusCalled)).toBe(false);
     } finally {
       await second.stop();
