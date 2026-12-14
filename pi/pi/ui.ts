@@ -822,7 +822,7 @@ export function formatFailure(error: Failure, retry: RetryCommand): string {
       return `The Delta CLI isn't installed or isn't on your PATH. Install it from https://delta.dev, then run ${retry}.`;
 
     case "authentication_required":
-      return `You're not signed in to Delta. Run delta auth login (or sign in via the Delta app), then run ${retry}.`;
+      return `You're not signed in to Delta. Run /delta-login, then run ${retry}.`;
 
     case "wrong_account":
       return `You're signed in to a different Delta account than the one this session started with. Switch back in Delta, then run ${retry}.`;

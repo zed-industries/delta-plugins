@@ -43,6 +43,10 @@ export default function delta(pi: ExtensionAPI): void {
 
   async function prepare(ctx: ExtensionContext): Promise<boolean> {
     if (!ctx.hasUI) return true;
+    return runSetup(ctx, (ui, signal) => setup.prepare(ui, signal));
+  }
+
+  async function runSetup(ctx: ExtensionContext, action: CliSetup["prepare"]): Promise<boolean> {
     if (preparing) {
       notify("Delta setup is already in progress. Run /delta-pause to stop waiting.", "info", ctx);
       return false;
@@ -60,7 +64,7 @@ export default function delta(pi: ExtensionAPI): void {
     };
     signal.addEventListener("abort", clear, { once: true });
     try {
-      const result = await setup.prepare(
+      const result = await action(
         {
           ask: async (question, action) => (await ctx.ui.select(question, [action, "Not now"], { signal })) === action,
           progress: (message, detail) => {
@@ -86,6 +90,11 @@ export default function delta(pi: ExtensionAPI): void {
         return false;
       }
       return result.value;
+    } catch (error: unknown) {
+      if (!signal.aborted && currentThread() === thread) {
+        reportError(ctx, error);
+      }
+      return false;
     } finally {
       clear();
       if (preparing === controller) {
@@ -341,6 +350,43 @@ export default function delta(pi: ExtensionAPI): void {
             ...(statePath === null ? [] : [unlink(statePath)]),
           ]);
         }
+      }
+    },
+  });
+
+  pi.registerCommand("delta-login", {
+    description: "Sign in to Delta without sharing this session",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        notify("Run delta auth login in a terminal to sign in.", "info", ctx);
+        return;
+      }
+      if (await prepare(ctx)) {
+        notify("Signed in to Delta.", "info", ctx);
+      }
+    },
+  });
+
+  pi.registerCommand("delta-logout", {
+    description: "Sign out of the Delta app and remove its saved credentials",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        notify("Run delta auth logout in a terminal to sign out of the Delta app.", "info", ctx);
+        return;
+      }
+      const signedOut = await runSetup(ctx, async (ui, signal) => {
+        const confirmed = await ui.ask(
+          "Sign out of the Delta app and remove its saved credentials? This affects other sessions using the same app.",
+          "Sign out",
+        );
+        if (!confirmed || signal.aborted) return { ok: true, value: false };
+        ui.progress("Signing out…");
+        const result = await cli.logout(signal);
+        if (!result.ok) return { ok: false, error: `Couldn't confirm sign-out. ${result.error.reason}` };
+        return { ok: true, value: true };
+      });
+      if (signedOut) {
+        notify("Signed out of Delta. Run /delta-login to sign back in.", "info", ctx);
       }
     },
   });

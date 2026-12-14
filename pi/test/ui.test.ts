@@ -352,10 +352,10 @@ describe("Delta Pi status bar and failure copy", () => {
     });
     expect(renderStatusBar(session.state, plainTheme)).toEqual([
       "✕ Delta · Couldn't share",
-      "You're not signed in to Delta. Run delta auth login (or sign in via the Delta app), then run /delta-share.",
+      "You're not signed in to Delta. Run /delta-login, then run /delta-share.",
     ]);
     expect(formatNotice(shareFailed.notices[0]!)).toBe(
-      "Couldn't share this session. You're not signed in to Delta. Run delta auth login (or sign in via the Delta app), then run /delta-share.",
+      "Couldn't share this session. You're not signed in to Delta. Run /delta-login, then run /delta-share.",
     );
 
     const [create2] = session.step({ tag: "share", producerId: producerId("p1"), publication: unnamedOrgPub }).effects;

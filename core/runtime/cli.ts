@@ -27,6 +27,12 @@ export class DeltaCli {
     this.#resolveExecutable = options.resolveExecutable ?? (async () => "delta");
   }
 
+  async logout(signal: AbortSignal): Promise<Result<void, CommandError>> {
+    return parseOutput(await this.#run(["auth", "logout"], signal), (value) =>
+      value.status === "signed_out" ? { ok: true, value: undefined } : null,
+    );
+  }
+
   async listOrganizations(signal?: AbortSignal): Promise<Result<Organization[], CommandError>> {
     return parseOutput(await this.#run(["org", "list"], signal), (value) => {
       const organizations: unknown = value.organizations;
