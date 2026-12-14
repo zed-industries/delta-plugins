@@ -15,6 +15,8 @@ pi -ne -e "$repo/pi"
 
 Run `/delta-share` to sync the conversation and the Git repository Pi started in, including local changes. Choose whether they should be private or visible to the selected Delta organization. Without dialogs, pass the destination explicitly: `/delta-share <org-id> <private|organization>`.
 
+In interactive Pi, `/delta-setup`, `/delta-share`, and `/delta-join` install the Delta app and CLI if missing (with confirmation on Windows) and offer browser sign-in. Background sync and headless sessions never install or start sign-in. Set `DELTA_CLI` to use a specific executable instead of discovery and installation. `/delta-pause` stops waiting without interrupting an installer already running.
+
 If the Pi session has no name, its main Delta thread uses the first nonblank line of your first text prompt, shortened to 80 characters. Renaming the session in Pi updates the Delta title.
 
 Sharing a session includes all branches in its Pi session tree. If you start sharing from a fork, Pi asks you to confirm sharing the whole tree. Canceling leaves the entire session unshared.

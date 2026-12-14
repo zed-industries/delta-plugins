@@ -12,6 +12,10 @@ it("shows the Delta bar during preparation and lets Pi keep working or cancel", 
     cli,
     `#!/bin/sh
 set -eu
+if [ "$2:$3" = auth:status ]; then
+  echo '{"status":"signed_in"}'
+  exit 0
+fi
 test "$2:$3" = org:list
 while [ ! -f "\${0%/*}/release" ]; do sleep 0.05; done
 printf '%s\\n' '{"organizations":[{"id":"org_demo","name":"Demo","current":true}]}'

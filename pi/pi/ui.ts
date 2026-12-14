@@ -13,6 +13,7 @@ import {
   Box,
   getCapabilities,
   hyperlink,
+  Loader,
   Markdown,
   styleTextWithAnsi,
   Text,
@@ -52,6 +53,47 @@ export async function copyThreadLink(url: string, ctx: ExtensionContext): Promis
   } catch {
     notify(`Couldn't copy the link. ${url}`, "warning", ctx);
     return false;
+  }
+}
+
+// Keep setup separate from the current thread's status: setup can also run
+// while another thread is syncing. Never save a login URL in Pi history.
+export function showSetupProgress(ctx: ExtensionContext, message: string | null, detail?: string): void {
+  const key = "delta-setup";
+  if (message === null) {
+    ctx.ui.setWidget(key, undefined);
+    return;
+  }
+
+  let mounted = false;
+  ctx.ui.setWidget(
+    key,
+    (tui, theme) => {
+      mounted = true;
+      const loader = new Loader(
+        tui,
+        (frame) => theme.fg("accent", frame),
+        (text) => `${theme.bold("Delta")}${theme.fg("dim", " · ")}${text}`,
+        message,
+      );
+      const instructions = detail ? new Text(detail, 1, 0) : null;
+      return {
+        render(width: number) {
+          return [...loader.render(width), ...(instructions?.render(width) ?? [])];
+        },
+        invalidate() {
+          loader.invalidate();
+          instructions?.invalidate();
+        },
+        dispose: () => loader.stop(),
+      };
+    },
+    { placement: "aboveEditor" },
+  );
+
+  // RPC clients only support plain lines.
+  if (!mounted) {
+    ctx.ui.setWidget(key, [`◌ Delta · ${message}`, ...(detail?.split("\n") ?? [])], { placement: "aboveEditor" });
   }
 }
 
@@ -777,11 +819,9 @@ export function formatNotice(notice: Notice): string {
 export function formatFailure(error: Failure, retry: RetryCommand): string {
   switch (error.code) {
     case "cli_not_found":
-      // TODO: Auto-install Delta like delta-claude instead of asking the user to install it manually.
       return `The Delta CLI isn't installed or isn't on your PATH. Install it from https://delta.dev, then run ${retry}.`;
 
     case "authentication_required":
-      // TODO: Support in-plugin sign-in (delta auth login --no-wait / wait) like delta-claude.
       return `You're not signed in to Delta. Run delta auth login (or sign in via the Delta app), then run ${retry}.`;
 
     case "wrong_account":

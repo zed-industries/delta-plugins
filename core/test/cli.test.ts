@@ -85,6 +85,10 @@ test("detach waits for an already-sent attach even after its caller is cancelled
     stdout: JSON.stringify({ operation, thread_id: THREAD, reference }),
     stderr: "",
   });
+  let markSent!: () => void;
+  const sent = new Promise<void>((resolve) => {
+    markSent = resolve;
+  });
   let finishAttach!: (result: ProcessOutput) => void;
   const attaching = new Promise<ProcessOutput>((resolve) => {
     finishAttach = resolve;
@@ -95,16 +99,18 @@ test("detach waits for an already-sent attach even after its caller is cancelled
     runProcess: (argv, { signal }) => {
       expect(signal).toBeUndefined();
       calls.push(argv);
-      return argv.includes("attach") ? attaching : Promise.resolve(reply("detached"));
+      if (!argv.includes("attach")) return Promise.resolve(reply("detached"));
+      markSent();
+      return attaching;
     },
   });
 
   const controller = new AbortController();
   const attach = cli.attachWorktree(THREAD, reference, controller.signal);
-  await Promise.resolve();
+  await sent;
   controller.abort();
   const detach = cli.detachWorktree(THREAD, reference, new AbortController().signal);
-  await Promise.resolve();
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
   expect(calls).toEqual([["delta", "--json", "worktree", "attach", reference, "--thread", THREAD]]);
 
   finishAttach(reply("attached"));

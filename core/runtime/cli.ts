@@ -12,19 +12,19 @@ import type {
   WatchUpdate,
 } from "../thread.ts";
 
-// TODO: Check delta thread contract version and add share/unshare, invite, and CLI install/update methods.
+// TODO: Add share/unshare, invite, and CLI update methods.
 export class DeltaCli {
   #source: ProducerSource;
   #producerName: string;
   #runProcess: RunProcess;
-  #executable: string;
+  #resolveExecutable: () => Promise<string | null>;
   #worktreeChanges = new Map<ThreadId, Promise<Result<void, CommandError>>>();
 
   constructor(options: DeltaCliOptions) {
     this.#source = options.source;
     this.#producerName = options.producerName;
     this.#runProcess = options.runProcess;
-    this.#executable = options.executable ?? "delta";
+    this.#resolveExecutable = options.resolveExecutable ?? (async () => "delta");
   }
 
   async listOrganizations(signal?: AbortSignal): Promise<Result<Organization[], CommandError>> {
@@ -151,18 +151,10 @@ export class DeltaCli {
     startProcess: StartCliStream,
     signal: AbortSignal,
   ): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> }, CommandError>> {
+    const executable = await this.#resolve(signal);
+    if (typeof executable !== "string") return { ok: false, error: processError(executable) };
     const process = startProcess(
-      [
-        this.#executable,
-        "--json",
-        "worktree",
-        "mount",
-        reference,
-        directory,
-        "--existing-checkout",
-        "--thread",
-        threadId,
-      ],
+      [executable, "--json", "worktree", "mount", reference, directory, "--existing-checkout", "--thread", threadId],
       { env: { DELTA_CLI_INTEGRATION: this.#source }, signal },
     );
     const value = tryParseJson(await process.firstLine);
@@ -188,7 +180,9 @@ export class DeltaCli {
     startProcess: StartCliStream,
     signal: AbortSignal,
   ): Promise<Result<MountedThread, CommandError>> {
-    const argv = [this.#executable, "--json", "thread", "mount", locator, "--owner", owner];
+    const executable = await this.#resolve(signal);
+    if (typeof executable !== "string") return { ok: false, error: processError(executable) };
+    const argv = [executable, "--json", "thread", "mount", locator, "--owner", owner];
     if (options.join) {
       argv.push("--join");
     }
@@ -259,8 +253,10 @@ export class DeltaCli {
     let snapshot = forkedFrom === null ? null : new Map<string, ForkSnapshotEntry>();
 
     // Hide this producer's own records without joining as a participant.
+    const executable = await this.#resolve(signal);
+    if (typeof executable !== "string") return processError(executable);
     const argv = [
-      this.#executable,
+      executable,
       "--json",
       "thread",
       "watch",
@@ -444,8 +440,21 @@ export class DeltaCli {
     return resultFor(null);
   }
 
-  #run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
-    return this.#runProcess([this.#executable, "--json", ...args], {
+  async #resolve(signal?: AbortSignal): Promise<string | Exclude<ProcessOutput, { tag: "exited" }>> {
+    try {
+      if (signal?.aborted) return { tag: "aborted" };
+      const path = await this.#resolveExecutable();
+      if (signal?.aborted) return { tag: "aborted" };
+      return path ?? { tag: "not_found" };
+    } catch (error) {
+      return { tag: "failed", reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  async #run(args: string[], signal?: AbortSignal, stdin?: string): Promise<ProcessOutput> {
+    const executable = await this.#resolve(signal);
+    if (typeof executable !== "string") return executable;
+    return this.#runProcess([executable, "--json", ...args], {
       env: { DELTA_CLI_INTEGRATION: this.#source },
       timeoutMs: COMMAND_TIMEOUT_MS,
       signal,
@@ -468,7 +477,7 @@ export type DeltaCliOptions = {
   source: ProducerSource;
   producerName: string;
   runProcess: RunProcess;
-  executable?: string;
+  resolveExecutable?: () => Promise<string | null>;
 };
 
 export type ProducerSource = "pi" | "claude-code";

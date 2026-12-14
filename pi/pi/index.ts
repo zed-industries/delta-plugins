@@ -3,27 +3,30 @@ import { randomUUID } from "node:crypto";
 import { mkdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { producerId } from "../../core/ids.ts";
 import { DeltaCli } from "../../core/runtime/cli.ts";
 import type { MountedThread, ProcessOutput, RunProcessOptions } from "../../core/runtime/cli.ts";
+import { CliSetup } from "../../core/runtime/setup.ts";
 import { importChildMessages } from "./children.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 import { DeltaPiSession } from "./session.ts";
 import { sessionStatePath, writeSessionState } from "./session-state.ts";
-import { repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
+import { parseShareArgs, repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
 import { prepareJoinedResume, releaseJoinedCheckouts } from "./thread.ts";
 import type { DeltaPiThread } from "./thread.ts";
-import { copyThreadLink, formatFailure, notify, notifyNotice, renderRemoteMessage } from "./ui.ts";
+import { copyThreadLink, formatFailure, notify, notifyNotice, renderRemoteMessage, showSetupProgress } from "./ui.ts";
 
 export default function delta(pi: ExtensionAPI): void {
+  const setup = new CliSetup(runProcess, "pi", process.platform === "win32", process.env.DELTA_CLI);
   const cli = new DeltaCli({
     source: "pi",
     producerName: "Pi",
     runProcess,
-    executable: process.env.DELTA_CLI,
+    resolveExecutable: () => setup.resolve(),
   });
 
   // The launcher records. A resumed child only reads Delta into its own context.
@@ -36,6 +39,65 @@ export default function delta(pi: ExtensionAPI): void {
   const currentThread = () => session?.current ?? null;
   let pendingAutomaticShare: DeltaPiThread | null = null;
   let joining = false;
+  let preparing: AbortController | null = null;
+
+  async function prepare(ctx: ExtensionContext): Promise<boolean> {
+    if (!ctx.hasUI) return true;
+    if (preparing) {
+      notify("Delta setup is already in progress. Run /delta-pause to stop waiting.", "info", ctx);
+      return false;
+    }
+    const thread = currentThread();
+    const controller = new AbortController();
+    preparing = controller;
+    const { signal } = controller;
+    let visible = false;
+    const clear = () => {
+      if (visible) {
+        showSetupProgress(ctx, null);
+        visible = false;
+      }
+    };
+    signal.addEventListener("abort", clear, { once: true });
+    try {
+      const result = await setup.prepare(
+        {
+          ask: async (question, action) => (await ctx.ui.select(question, [action, "Not now"], { signal })) === action,
+          progress: (message, detail) => {
+            if (signal.aborted) return;
+            visible = message !== null;
+            showSetupProgress(ctx, message, detail);
+          },
+          open: async (url) => {
+            const command =
+              process.platform === "win32"
+                ? ["rundll32.exe", "url.dll,FileProtocolHandler"]
+                : [process.platform === "darwin" ? "/usr/bin/open" : "xdg-open"];
+            const output = await runProcess([...command, url], { signal, timeoutMs: 10_000 });
+            return output.tag === "exited" && output.exitCode === 0;
+          },
+          sleep: (ms, signal) => sleep(ms, undefined, { signal }),
+        },
+        signal,
+      );
+      if (signal.aborted || currentThread() !== thread) return false;
+      if (!result.ok) {
+        notify(result.error, "error", ctx);
+        return false;
+      }
+      return result.value;
+    } finally {
+      clear();
+      if (preparing === controller) {
+        preparing = null;
+      }
+    }
+  }
+
+  function cancelSetup() {
+    preparing?.abort();
+    preparing = null;
+  }
 
   pi.registerMessageRenderer(REMOTE_MESSAGE_TYPE, (message, options, theme) =>
     renderRemoteMessage(message, options, theme, (reference) => currentThread()?.checkoutDirectory(reference) ?? null),
@@ -48,6 +110,7 @@ export default function delta(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (event, ctx) => {
+    cancelSetup();
     pendingAutomaticShare = null;
     await session?.close(ctx);
     session = null;
@@ -98,6 +161,7 @@ export default function delta(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    cancelSetup();
     pendingAutomaticShare = null;
     await session?.close(ctx);
     session = null;
@@ -151,10 +215,24 @@ export default function delta(pi: ExtensionAPI): void {
         return Promise.resolve();
       }
 
-      thread.dispatch(
-        { tag: "choose_destination", producerId: producerId(ctx.sessionManager.getSessionId()), args },
-        ctx,
-      );
+      const share = () =>
+        thread.dispatch(
+          { tag: "choose_destination", producerId: producerId(ctx.sessionManager.getSessionId()), args },
+          ctx,
+        );
+      const plan = thread.planShare(!!args.trim());
+      if (!plan.ok || !parseShareArgs(args).ok) {
+        share();
+        return Promise.resolve();
+      }
+      // Sign-in can outlive a turn. Keep the prompt and /delta-pause available.
+      void prepare(ctx)
+        .then((ready) => {
+          if (ready && currentThread() === thread) {
+            share();
+          }
+        })
+        .catch((error: unknown) => reportError(ctx, error));
       return Promise.resolve();
     },
   });
@@ -176,12 +254,6 @@ export default function delta(pi: ExtensionAPI): void {
         return;
       }
 
-      const currentJoined = thread.joinedThread();
-      if (currentJoined !== null && (target === currentJoined.threadId || target === currentJoined.url)) {
-        thread.dispatch({ tag: "resume" }, ctx);
-        return;
-      }
-
       if (joining) {
         notify("Already joining a Delta thread.", "info", ctx);
         return;
@@ -196,6 +268,12 @@ export default function delta(pi: ExtensionAPI): void {
       let switched = false;
 
       try {
+        if (!(await prepare(ctx))) return;
+        const currentJoined = thread.joinedThread();
+        if (currentJoined !== null && (target === currentJoined.threadId || target === currentJoined.url)) {
+          thread.dispatch({ tag: "resume" }, ctx);
+          return;
+        }
         notify("Joining Delta thread...", "info", ctx);
         const owner = randomUUID();
         const mounted = await cli.mountThread(target, owner, { join: true }, startCliStream, controller.signal);
@@ -272,7 +350,12 @@ export default function delta(pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       const thread = currentThread();
       try {
-        const result = await setupRepository(cli, ctx, () => currentThread() === thread);
+        const result = await setupRepository(
+          cli,
+          ctx,
+          () => currentThread() === thread,
+          () => prepare(ctx),
+        );
         if (currentThread() !== thread) return;
         if (!result.ok) {
           notify(result.error, "error", ctx);
@@ -291,6 +374,7 @@ export default function delta(pi: ExtensionAPI): void {
     description: "Pause syncing this Pi session to Delta",
     handler: async (_args, ctx) => {
       pendingAutomaticShare = null;
+      cancelSetup();
       currentThread()?.dispatch({ tag: "pause" }, ctx);
     },
   });

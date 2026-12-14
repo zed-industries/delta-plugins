@@ -1318,7 +1318,18 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);
 
-    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: join(dir, "missing-delta") } });
+    // Simulate a CLI disappearing between authentication and thread creation.
+    const cli = join(dir, "delta");
+    writeFileSync(
+      cli,
+      `#!/bin/sh
+test "$2:$3" = auth:status || exit 2
+rm "$0"
+echo '{"status":"signed_in"}'
+`,
+      { mode: 0o700 },
+    );
+    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: cli } });
     try {
       await pi.client.prompt(share);
       await pi.waitForWidget([
@@ -1331,6 +1342,52 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
       await pi.client.promptAndWait("still works");
       expect(await pi.client.getLastAssistantText()).toBe("Echo: still works");
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("signs in on demand, then continues the original share", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "delta-pi-auth-"));
+    tempDirs.push(dir);
+    const cli = join(dir, "delta");
+    const log = join(dir, "commands");
+    writeFileSync(
+      cli,
+      `#!/bin/sh
+echo "$2:$3:$4" >> ${shellQuote(log)}
+case "$2:$3" in
+  auth:status) echo '{"status":"signed_out"}'; exit 1 ;;
+  auth:login) test "$4" = --no-wait || exit 2
+    echo '{"status":"pending","login_id":"attempt","url":"https://example.invalid/login","expires_at":"2030-01-01T00:00:00Z"}'; exit 0 ;;
+  auth:wait) test "$4" = attempt || exit 2
+    while [ ! -f "\${0%/*}/release" ]; do sleep 0.05; done
+    echo '{"status":"signed_in"}'; exit 0 ;;
+esac
+exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: cli } });
+    try {
+      expect(existsSync(log)).toBe(false);
+      await pi.promptWithSelections(share, ["Not now"]);
+      expect(readFileSync(log, "utf8")).not.toContain("auth:login");
+      await pi.promptWithSelections(share, ["Sign in"]);
+      await waitUntil(
+        () => pi.widget("delta-setup")?.includes("https://example.invalid/login") === true,
+        "browser sign-in link",
+      );
+      expect(pi.widgetPlacement("delta-setup")).toBe("aboveEditor");
+      expect(pi.widget("delta-setup")?.[0]).toBe("◌ Delta · Waiting for Delta sign-in…");
+      expect(pi.widget("delta-setup")?.[1]).toContain("2030-01-01T00:00:00Z");
+      await pi.client.prompt("/delta-pause");
+      await waitUntil(() => pi.widget("delta-setup") === undefined, "dismissed sign-in");
+      await pi.promptWithSelections(share, ["Sign in"]);
+      writeFileSync(join(dir, "release"), "");
+      await pi.waitForWidget([withUploadProgress(`● Delta · Organization · ${CONVERSATION_ONLY}`)]);
+      expect(pi.widget("delta-setup")).toBeUndefined();
+      expect(readFileSync(log, "utf8")).toContain("auth:login:--no-wait\nauth:wait:attempt\n");
     } finally {
       await pi.stop();
     }
@@ -2225,7 +2282,7 @@ exec ${shellQuote(realDelta)} "$@"
 function writeStallOnceWrapper(dir: string, pidFile: string, realDelta: string): string {
   const wrapperPath = join(dir, "delta-wrapper.sh");
   const script = `#!/bin/sh
-if [ ! -f ${shellQuote(pidFile)} ]; then
+if [ "$2:$3" = thread:create ] && [ ! -f ${shellQuote(pidFile)} ]; then
   echo $$ > ${shellQuote(pidFile)}
   exec sleep 30
 fi

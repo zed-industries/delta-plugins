@@ -44,24 +44,28 @@ export async function chooseDestination(
   };
 }
 
+export function parseShareArgs(args: string): Result<Publication | null, string> {
+  const input = args.trim();
+  if (!input) return { ok: true, value: null };
+  const [organizationId, visibility, ...extra] = input.split(/\s+/);
+  if (
+    !organizationId?.startsWith("org_") ||
+    (visibility !== "private" && visibility !== "organization") ||
+    extra.length
+  ) {
+    return { ok: false, error: "Usage: /delta-share or /delta-share <org-id> <private|organization>" };
+  }
+  return { ok: true, value: { organizationId, organizationName: null, visibility } };
+}
+
 async function choosePublication(
   args: string,
   cli: DeltaCli,
   ctx: ExtensionContext,
   signal: AbortSignal,
 ): Promise<Result<Publication | null, string>> {
-  const input = args.trim();
-  if (input) {
-    const [organizationId, visibility, ...extra] = input.split(/\s+/);
-    if (
-      !organizationId?.startsWith("org_") ||
-      (visibility !== "private" && visibility !== "organization") ||
-      extra.length
-    ) {
-      return { ok: false, error: "Usage: /delta-share or /delta-share <org-id> <private|organization>" };
-    }
-    return { ok: true, value: { organizationId, organizationName: null, visibility } };
-  }
+  const parsed = parseShareArgs(args);
+  if (!parsed.ok || parsed.value) return parsed;
 
   if (!ctx.hasUI) {
     return { ok: false, error: "Run /delta-share <org-id> <private|organization> when Pi has no interactive UI." };
@@ -108,6 +112,7 @@ export async function setupRepository(
   cli: DeltaCli,
   ctx: ExtensionContext,
   isCurrent: () => boolean,
+  prepare: () => Promise<boolean>,
 ): Promise<Result<string | null, string>> {
   if (!ctx.hasUI) return { ok: false, error: "Open an interactive Pi session to run /delta-setup." };
 
@@ -120,6 +125,7 @@ export async function setupRepository(
     };
   }
 
+  if (!isCurrent() || !(await prepare())) return { ok: true, value: null };
   const choice = await chooseOrganization(
     cli,
     ctx,
