@@ -14,5 +14,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["core/**/*.ts", "pi/**/*.ts", "test/**/*.ts", "*.config.ts"]
+  "include": ["core/**/*.ts", "pi/pi/**/*.ts", "pi/test/**/*.ts", "pi/*.config.ts"]
 }

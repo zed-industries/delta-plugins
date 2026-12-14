@@ -1,10 +1,10 @@
 import fc from "fast-check";
 import { expect, test } from "vitest";
-import { entryId, producerId, threadId } from "../core/ids.ts";
-import type { EntryId } from "../core/ids.ts";
-import { parseSavedSessionState, Session } from "../core/session.ts";
-import type { History } from "../core/session.ts";
-import type { SavedThreadState } from "../core/thread.ts";
+import { entryId, producerId, threadId } from "../ids.ts";
+import type { EntryId } from "../ids.ts";
+import { parseSavedSessionState, Session } from "../session.ts";
+import type { History } from "../session.ts";
+import type { SavedThreadState } from "../thread.ts";
 
 const root = producerId("local-session");
 const clock = { now: () => 0 };

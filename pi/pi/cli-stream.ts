@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import type { ProcessOutput, StartCliStream } from "../core/runtime/cli.ts";
+import type { ProcessOutput, StartCliStream } from "../../core/runtime/cli.ts";
 
 const CAPTURE_LIMIT = 64 * 1024;
 // Bound each line independently so an oversized snapshot frame cannot block the rest of the stream.

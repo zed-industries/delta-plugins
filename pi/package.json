@@ -25,26 +25,17 @@
   "publishConfig": {
     "access": "public"
   },
-  "files": [
-    "core",
-    "pi",
-    "README.md",
-    "LICENSE"
-  ],
   "pi": {
     "extensions": [
       "./pi/index.ts"
     ]
   },
   "scripts": {
-    "check": "tsc --noEmit",
-    "lint": "eslint .",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
-    "verify": "npm run format:check && npm run check && npm run lint && npm test",
-    "prepublishOnly": "npm run verify"
+    "test:package": "node scripts/pack.mjs --test",
+    "pack:release": "node scripts/pack.mjs",
+    "prepack": "node scripts/pack.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -58,14 +49,7 @@
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0",
-    "@eslint/js": "10.0.1",
-    "@types/node": "^22.19.0",
-    "eslint": "10.14.0",
     "fast-check": "4.11.0",
-    "pi-subagents": "0.90.0",
-    "prettier": "3.9.10",
-    "typescript": "5.9.3",
-    "typescript-eslint": "8.72.1",
-    "vitest": "5.1.0"
+    "pi-subagents": "0.90.0"
   }
 }

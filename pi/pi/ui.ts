@@ -20,11 +20,11 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
-import { worktreeRef } from "../core/ids.ts";
-import type { WorktreeRef } from "../core/ids.ts";
-import { isRecord } from "../core/json.ts";
-import { readLandMetadata } from "../core/land-result.ts";
-import { threadUrlOf } from "../core/thread.ts";
+import { worktreeRef } from "../../core/ids.ts";
+import type { WorktreeRef } from "../../core/ids.ts";
+import { isRecord } from "../../core/json.ts";
+import { readLandMetadata } from "../../core/land-result.ts";
+import { threadUrlOf } from "../../core/thread.ts";
 import type {
   Failure,
   Notice,
@@ -32,7 +32,7 @@ import type {
   ThreadConnectionState,
   ThreadMountState,
   ThreadState,
-} from "../core/thread.ts";
+} from "../../core/thread.ts";
 import type { RemoteDisplay } from "./remote.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;

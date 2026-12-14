@@ -1,7 +1,7 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { entryId } from "../core/ids.ts";
-import type { EntryId } from "../core/ids.ts";
-import type { BranchRef, History } from "../core/session.ts";
+import { entryId } from "../../core/ids.ts";
+import type { EntryId } from "../../core/ids.ts";
+import type { BranchRef, History } from "../../core/session.ts";
 
 export const ROOT = { tag: "root" } as const;
 

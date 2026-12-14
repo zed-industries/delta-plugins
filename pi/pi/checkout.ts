@@ -1,8 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { WorktreeRef } from "../core/ids.ts";
-import { isRecord } from "../core/json.ts";
-import type { DeltaCli } from "../core/runtime/cli.ts";
-import type { CommandError, Effect, Result } from "../core/thread.ts";
+import type { WorktreeRef } from "../../core/ids.ts";
+import { isRecord } from "../../core/json.ts";
+import type { DeltaCli } from "../../core/runtime/cli.ts";
+import type { CommandError, Effect, Result } from "../../core/thread.ts";
 import { readRepositorySettings } from "./sharing.ts";
 import { startCliStream } from "./cli-stream.ts";
 

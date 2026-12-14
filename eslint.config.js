@@ -70,7 +70,7 @@ const localPlugin = {
 };
 
 export default tseslint.config(
-  { ignores: ["node_modules/"] },
+  { ignores: ["**/node_modules/"] },
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
   {
@@ -96,6 +96,7 @@ export default tseslint.config(
   },
   {
     files: ["core/**/*.ts"],
+    ignores: ["core/test/**"],
     rules: {
       "no-restricted-imports": "off",
       "@typescript-eslint/no-restricted-imports": [
@@ -132,7 +133,7 @@ export default tseslint.config(
   },
   {
     files: ["core/**/*.ts"],
-    ignores: ["core/runtime/**/*.ts"],
+    ignores: ["core/runtime/**/*.ts", "core/test/**"],
     rules: {
       "no-restricted-syntax": ["error", ...syncCoreRestrictedSyntax],
     },

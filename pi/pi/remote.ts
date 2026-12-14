@@ -1,9 +1,9 @@
 import { stripVTControlCharacters } from "node:util";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { WorktreeRef } from "../core/ids.ts";
-import { isNonEmptyString, isRecord } from "../core/json.ts";
-import type { LandMetadataField } from "../core/land-result.ts";
-import type { RemoteMessage, RemoteOutputBlock } from "../core/thread.ts";
+import type { WorktreeRef } from "../../core/ids.ts";
+import { isNonEmptyString, isRecord } from "../../core/json.ts";
+import type { LandMetadataField } from "../../core/land-result.ts";
+import type { RemoteMessage, RemoteOutputBlock } from "../../core/thread.ts";
 
 export const REMOTE_MESSAGE_TYPE = "delta-remote-message";
 

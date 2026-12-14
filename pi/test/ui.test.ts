@@ -5,9 +5,9 @@ import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-age
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, hyperlink, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "vitest";
-import { opId, producerId, Thread, threadId } from "../core/index.ts";
-import type { Failure, Publication, ReadyMounts, ThreadMountState } from "../core/index.ts";
-import { worktreeRef } from "../core/ids.ts";
+import { opId, producerId, Thread, threadId } from "../../core/index.ts";
+import type { Failure, Publication, ReadyMounts, ThreadMountState } from "../../core/index.ts";
+import { worktreeRef } from "../../core/ids.ts";
 import { remoteMessageEntry } from "../pi/remote.ts";
 import {
   createStatusBarComponent,

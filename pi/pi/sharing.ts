@@ -9,10 +9,10 @@ import {
   parseProjectPolicy,
   parseProjectSettings,
   serializeProjectPolicy,
-} from "../core/project-policy.ts";
-import type { RecordingMode } from "../core/project-policy.ts";
-import type { DeltaCli, Organization } from "../core/runtime/cli.ts";
-import type { Effect, Publication, Result, ThreadEvent } from "../core/thread.ts";
+} from "../../core/project-policy.ts";
+import type { RecordingMode } from "../../core/project-policy.ts";
+import type { DeltaCli, Organization } from "../../core/runtime/cli.ts";
+import type { Effect, Publication, Result, ThreadEvent } from "../../core/thread.ts";
 import { formatFailure, notify } from "./ui.ts";
 import type { RetryCommand } from "./ui.ts";
 

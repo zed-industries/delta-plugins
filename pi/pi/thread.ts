@@ -1,12 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { access, open } from "node:fs/promises";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { producerId } from "../core/ids.ts";
-import type { OpId, ProducerId, ThreadId, WorktreeRef } from "../core/ids.ts";
-import { isNonEmptyString, isRecord } from "../core/json.ts";
-import type { DeltaCli, RecordedStopReason } from "../core/runtime/cli.ts";
-import type { Session, SessionThreadEvent } from "../core/session.ts";
-import type { CommandError, Effect, RemoteMessage, SavedThreadState, StepResult, ThreadEvent } from "../core/thread.ts";
+import { producerId } from "../../core/ids.ts";
+import type { OpId, ProducerId, ThreadId, WorktreeRef } from "../../core/ids.ts";
+import { isNonEmptyString, isRecord } from "../../core/json.ts";
+import type { DeltaCli, RecordedStopReason } from "../../core/runtime/cli.ts";
+import type { Session, SessionThreadEvent } from "../../core/session.ts";
+import type {
+  CommandError,
+  Effect,
+  RemoteMessage,
+  SavedThreadState,
+  StepResult,
+  ThreadEvent,
+} from "../../core/thread.ts";
 import { findOrCreateWorktreeRef, mountWorktree } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { remoteDeliveryKey, remoteMessageEntry, remoteMessageKeys } from "./remote.ts";

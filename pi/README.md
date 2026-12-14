@@ -7,10 +7,10 @@ This is the `v2` rewrite of `@zed-industries/delta-pi`, built around the shared 
 Install the plugin's dependencies, then run Pi from the project you want to work in. Use the absolute path to the `pi/` package in your `delta-plugins` checkout:
 
 ```sh
-plugin=/path/to/delta-plugins/pi
-npm --prefix "$plugin" ci
+repo=/path/to/delta-plugins
+npm --prefix "$repo" ci
 cd /path/to/your/project
-pi -ne -e "$plugin"
+pi -ne -e "$repo/pi"
 ```
 
 Run `/delta-share` to sync the conversation and the Git repository Pi started in, including local changes. Choose whether they should be private or visible to the selected Delta organization. Without dialogs, pass the destination explicitly: `/delta-share <org-id> <private|organization>`.
@@ -47,4 +47,10 @@ Delta uploads the thread in the background. `Delta: recording` means the app acc
 
 ### End-to-end tests
 
-Run `DELTA_CLI=/path/to/mock-auth/delta npm run test:e2e` with a `delta-app` built with `--features mock-auth` beside the CLI. This checks upload intent and local recording with an isolated database. Set `DELTA_REMOTE_URL` to a running loopback mock-auth server to check confirmed publication and visibility as well.
+From the repository root, run `DELTA_CLI=/path/to/mock-auth/delta npm run test:e2e -w pi` with a `delta-app` built with `--features mock-auth` beside the CLI. This checks upload intent and local recording with an isolated database. Set `DELTA_REMOTE_URL` to a running loopback mock-auth server to check confirmed publication and visibility as well.
+
+### Package a release
+
+From the repository root, run `npm run verify` and `npm run test:package -w pi`. The second command installs the packed extension into a clean Pi profile outside the checkout and checks that Pi loads it.
+
+Run `npm run pack:release -w pi` to create the release tarball in `pi/`. Publish that tarball, not the `pi/` source directory: the tarball contains both the Pi adapter and the shared `core/` source. The npm package is still `@zed-industries/delta-pi`.

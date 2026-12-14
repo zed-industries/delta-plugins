@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, test } from "vitest";
-import { parseProjectPolicy, parseProjectSettings, serializeProjectPolicy } from "../core/project-policy.ts";
-import type { RecordingMode } from "../core/project-policy.ts";
+import { parseProjectPolicy, parseProjectSettings, serializeProjectPolicy } from "../project-policy.ts";
+import type { RecordingMode } from "../project-policy.ts";
 
 test("repairs invalid recording settings without replacing unrelated settings", () => {
   fc.assert(

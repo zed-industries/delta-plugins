@@ -3,8 +3,8 @@ import { describe, expect, test } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { RecordingUpdate } from "../core/runtime/cli.ts";
-import type { RecordingCursor } from "../core/thread.ts";
+import type { RecordingUpdate } from "../../core/runtime/cli.ts";
+import type { RecordingCursor } from "../../core/thread.ts";
 import { advanceCursor, readTurnEntry, sequenceEntries, translateEntries, TURN_ENTRY } from "../pi/transcript.ts";
 import type { TurnEntry } from "../pi/transcript.ts";
 

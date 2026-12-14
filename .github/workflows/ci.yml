@@ -17,9 +17,6 @@ jobs:
     name: CI Pass
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: pi
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,6 +25,6 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: pi/package-lock.json
       - run: npm ci
       - run: npm run verify
+      - run: npm run test:package -w pi

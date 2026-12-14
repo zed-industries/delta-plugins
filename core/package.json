@@ -1,0 +1,11 @@
+{
+  "name": "@zed-industries/delta-core",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0"
+  }
+}

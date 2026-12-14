@@ -1,0 +1,29 @@
+{
+  "name": "delta-plugins",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "core",
+    "pi"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "eslint core pi eslint.config.js",
+    "format": "prettier --write core pi eslint.config.js package.json tsconfig.json .prettierrc.json",
+    "format:check": "prettier --check core pi eslint.config.js package.json tsconfig.json .prettierrc.json",
+    "test": "npm test --workspaces",
+    "verify": "npm run format:check && npm run check && npm run lint && npm test"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "^22.19.0",
+    "eslint": "10.14.0",
+    "prettier": "3.9.10",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.72.1",
+    "vitest": "5.1.0"
+  }
+}

@@ -14,9 +14,9 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { producerId } from "../../core/ids.ts";
-import type { RecordingUpdate } from "../../core/runtime/cli.ts";
-import { parseSavedSessionState } from "../../core/session.ts";
+import { producerId } from "../../../core/ids.ts";
+import type { RecordingUpdate } from "../../../core/runtime/cli.ts";
+import { parseSavedSessionState } from "../../../core/session.ts";
 import { startDelta } from "./delta.ts";
 import type { DeltaHandle, DeltaOrganization } from "./delta.ts";
 import { startPi } from "./pi.ts";

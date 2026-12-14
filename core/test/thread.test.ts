@@ -1,8 +1,8 @@
 import fc from "fast-check";
 import { describe, expect, test } from "vitest";
-import { opId, producerId, Thread, threadId } from "../core/index.ts";
-import type { Effect, OpId, ThreadEvent, ThreadId, ThreadState, Visibility } from "../core/index.ts";
-import { worktreeRef } from "../core/ids.ts";
+import { worktreeRef } from "../ids.ts";
+import { opId, producerId, Thread, threadId } from "../index.ts";
+import type { Effect, OpId, ThreadEvent, ThreadId, ThreadState, Visibility } from "../index.ts";
 
 const outcomeArb = fc.constantFrom("ok", "transient", "permanent");
 const directoryArb = fc.constantFrom("/repo", "/other-repo");

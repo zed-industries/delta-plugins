@@ -4,10 +4,10 @@ import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ProducerId } from "../core/ids.ts";
-import { isRecord } from "../core/json.ts";
-import { parseSavedSessionState } from "../core/session.ts";
-import type { SavedSessionState } from "../core/session.ts";
+import type { ProducerId } from "../../core/ids.ts";
+import { isRecord } from "../../core/json.ts";
+import { parseSavedSessionState } from "../../core/session.ts";
+import type { SavedSessionState } from "../../core/session.ts";
 
 export function sessionStatePath(root: ProducerId): string {
   return join(getAgentDir(), "delta", "sessions", `${encodeURIComponent(root)}.json`);

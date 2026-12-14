@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../core/json.ts";
+import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../../core/json.ts";
 import type {
   AppendRecord,
   ContentBlock,
@@ -11,8 +11,8 @@ import type {
   ToolCallContent,
   ToolKind,
   ToolLocation,
-} from "../core/runtime/cli.ts";
-import type { RecordingCursor } from "../core/thread.ts";
+} from "../../core/runtime/cli.ts";
+import type { RecordingCursor } from "../../core/thread.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 
 export const TURN_ENTRY = "delta-turn";

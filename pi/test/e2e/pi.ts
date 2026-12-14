@@ -2,7 +2,7 @@ import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { RpcClient } from "@earendil-works/pi-coding-agent";
 import type { RpcExtensionUIRequest, RpcExtensionUIResponse } from "@earendil-works/pi-coding-agent";
@@ -42,7 +42,7 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
     args.push("-e", join(import.meta.dirname, "fixtures", "tree-navigation.ts"));
   }
   if (options.subagents) {
-    args.push("-e", join(REPO_ROOT, "node_modules", "pi-subagents", "bundle", "index.js"));
+    args.push("-e", fileURLToPath(import.meta.resolve("pi-subagents")));
     mkdirSync(join(agentDir, "agents"), { recursive: true });
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions: [FAUX_MODEL_PATH, EXTENSION_PATH] }));
     writeFileSync(
@@ -125,9 +125,8 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
   };
 }
 
-const REPO_ROOT = join(import.meta.dirname, "..", "..");
-const PI_CLI_PATH = join(REPO_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
-const EXTENSION_PATH = join(REPO_ROOT, "pi", "index.ts");
+const PI_CLI_PATH = fileURLToPath(new URL("./cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
+const EXTENSION_PATH = join(import.meta.dirname, "..", "..", "pi", "index.ts");
 const FAUX_MODEL_PATH = join(import.meta.dirname, "faux-model.ts");
 const ISOLATED_HOME_URL = pathToFileURL(join(import.meta.dirname, "fixtures", "isolated-home.mjs")).href;
 

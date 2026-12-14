@@ -1,8 +1,8 @@
 import { describe, expect, test } from "vitest";
-import { producerId, threadId, worktreeRef } from "../core/ids.ts";
-import { DeltaCli } from "../core/runtime/cli.ts";
-import type { AppendRecord, ProcessOutput } from "../core/runtime/cli.ts";
-import type { WatchUpdate } from "../core/thread.ts";
+import { producerId, threadId, worktreeRef } from "../ids.ts";
+import { DeltaCli } from "../runtime/cli.ts";
+import type { AppendRecord, ProcessOutput } from "../runtime/cli.ts";
+import type { WatchUpdate } from "../thread.ts";
 
 const THREAD = threadId("thread_1");
 const PRODUCER = producerId("session_1");

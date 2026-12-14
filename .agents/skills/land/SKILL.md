@@ -19,12 +19,12 @@ materially changes after approval, ask again before landing.
 
 ## 1. Prepare and verify
 
-- Run `npm --prefix pi run format` before committing.
+- Run `npm run format` from the repository root before committing.
 - Rebase onto current `origin/main` and squash to one commit. Keep `pi/package.json`'s version
   unchanged
 - Explain the motivation and the change in the commit message. If the Delta thread is shared,
   add its share URL as a `Delta-Thread:` trailer.
-- Run `npm --prefix pi run verify` on the exact commit.
+- Run `npm run verify` and `npm run test:package -w pi` on the exact commit.
 - If a local Delta checkout is available, also run the [Pi end-to-end suite](../../../pi/README.md#end-to-end-tests)
   on that commit **before pushing it anywhere**, including to the review branch. Prefer the attached
   Delta worktree. Use a matching mock-auth `delta` and `delta-app` from that checkout; build them if
@@ -32,7 +32,7 @@ materially changes after approval, ask again before landing.
   arguments if Corgi is unavailable). Pass the absolute path to the CLI as `DELTA_CLI`:
 
   ```sh
-  env -u DELTA_DATABASE_DIR -u DELTA_REMOTE_URL DELTA_CLI=/path/to/mock-auth/delta npm --prefix pi run test:e2e
+  env -u DELTA_DATABASE_DIR -u DELTA_REMOTE_URL DELTA_CLI=/path/to/mock-auth/delta npm run test:e2e -w pi
   ```
 
   This uses an isolated database and no server. If no local Delta checkout is available, report
