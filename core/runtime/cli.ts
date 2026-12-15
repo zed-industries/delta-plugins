@@ -5,6 +5,7 @@ import { readLandMetadata } from "../land-result.ts";
 import { OVERSIZED_TRUNCATION_NOTICE } from "../thread.ts";
 import type {
   CommandError,
+  Invitation,
   MountedCheckout,
   RemoteMessage,
   RemoteOutputBlock,
@@ -13,7 +14,7 @@ import type {
   WatchUpdate,
 } from "../thread.ts";
 
-// TODO: Add share/unshare, invite, and CLI update methods.
+// TODO: Add share/unshare and CLI update methods.
 export class DeltaCli {
   #source: ProducerSource;
   #producerName: string;
@@ -87,6 +88,32 @@ export class DeltaCli {
         ? { ok: true, value: threadId(value.thread_id) }
         : null,
     );
+  }
+
+  async invite(
+    thread: ThreadId,
+    emails: readonly string[],
+    signal: AbortSignal,
+  ): Promise<Result<Invitation[], CommandError>> {
+    const output = await this.#run(["thread", "invite", thread, "--", ...emails], signal);
+    return parseOutput(output, (value) => {
+      if (value.operation !== "invited" || value.thread_id !== thread || !Array.isArray(value.results)) return null;
+
+      const pending = new Set(emails.map((email) => email.toLowerCase()));
+      const results: Invitation[] = [];
+      for (const entry of value.results) {
+        if (!isRecord(entry) || !isNonEmptyString(entry.email) || !pending.delete(entry.email.toLowerCase()))
+          return null;
+        if (entry.status === "invited") {
+          results.push({ email: entry.email, failure: null });
+        } else if (entry.status === "failed" && isNonEmptyString(entry.message)) {
+          results.push({ email: entry.email, failure: entry.message });
+        } else {
+          return null;
+        }
+      }
+      return pending.size ? null : { ok: true, value: results };
+    });
   }
 
   async findOrCreateCheckoutWorktree(

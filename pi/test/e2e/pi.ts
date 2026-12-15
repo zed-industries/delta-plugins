@@ -153,14 +153,14 @@ async function promptWithSelections(client: RpcClient, prompt: string, selection
   });
   const unsubscribe = client.onEvent((event) => {
     const request = asExtensionUiRequest(event);
-    if (request?.method !== "select") return;
+    if (request?.method !== "select" && request?.method !== "input") return;
 
     const value = selections[index++];
     let reply: RpcExtensionUIResponse;
-    if (value !== undefined && request.options.includes(value)) {
+    if (value !== undefined && (request.method === "input" || request.options.includes(value))) {
       reply = { type: "extension_ui_response", id: request.id, value };
     } else {
-      problem ??= `Unexpected Pi picker "${request.title}": wanted ${JSON.stringify(value)}, got ${JSON.stringify(request.options)}`;
+      problem ??= `Unexpected Pi dialog "${request.title}": wanted ${JSON.stringify(value)}, got ${JSON.stringify(request.method === "select" ? request.options : "input")}`;
       reply = { type: "extension_ui_response", id: request.id, cancelled: true };
     }
     input.write(`${JSON.stringify(reply)}\n`);

@@ -399,9 +399,9 @@ export default function delta(pi: ExtensionAPI): void {
   pi.on("session_tree", (event, ctx) => session?.select(ctx, event.oldLeafId));
   pi.on("session_info_changed", recordSavedMessages);
 
-  // TODO: Add /delta-unshare, /delta-invite, and /delta-org.
+  // TODO: Add /delta-unshare and /delta-org.
   pi.registerCommand("delta-share", {
-    description: "Share this session and its files with Delta",
+    description: "Share this session and its files or invite people: /delta-share [<email>…]",
     handler: async (input, ctx) => {
       const parsed = parseShareArgs(input);
       if (!parsed.ok) {

@@ -24,6 +24,12 @@ Start Pi in your project, or run `/reload` in an open Pi session.
 
 If you shared with your whole organization, any member can open the link. If you chose **Just me**, only you and people you invite can open it. Sending the link doesn't grant access on its own.
 
+### Invite people by email
+
+Run `/delta-share ada@example.com` or choose **Invite by email** when sharing a new session. Separate multiple addresses with spaces, commas, or semicolons. Choose the organization that will store the session. Delta creates a private thread and invites only the people you named. Invitees can edit the thread and its synced files.
+
+On an existing thread, `/delta-share ada@example.com bo@example.com` adds people without changing who already has access. It doesn't create a new thread or resume paused syncing. Pi reports the result for each address. If you pause syncing or restart Pi before you see the result, you can run the command again.
+
 ### What gets shared?
 
 `/delta-share` syncs the entire saved conversation, including earlier messages, other branches, and [linked subagent conversations](#record-subagents-live). If you started Pi in a Git repository, Delta also syncs its files, including uncommitted changes. Outside Git, only the conversation syncs.
@@ -109,6 +115,7 @@ Pass the organization and visibility directly to `/delta-share`. Add `--yes` (or
 
 ```text
 /delta-share org_123 private --yes
+/delta-share org_123 private ada@example.com --yes
 ```
 
 Replace `private` with `organization` to share with the organization. `--yes` doesn't change the scope of sharing or skip sign-in or repository policy checks.
@@ -168,7 +175,7 @@ Run `delta worktree list` in your terminal and look under `MANAGED CHECKOUT` for
 
 | Command | Description |
 | --- | --- |
-| [`/delta-share`](#share-your-first-session) | Share the current session and its files. |
+| [`/delta-share [<email>…]`](#share-your-first-session) | Share the current session and its files or [invite people by email](#invite-people-by-email). |
 | [`/delta-link`](#share-your-first-session) | Copy the link to the current thread. |
 | [`/delta-join <link-or-thread-id>`](#join-a-teammates-thread) | Join a thread in a new Pi session. |
 | [`/delta-pause`](#pause-and-resume) | Pause synchronization. |

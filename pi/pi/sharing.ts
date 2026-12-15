@@ -12,17 +12,19 @@ import {
 } from "../../core/project-policy.ts";
 import type { RecordingMode } from "../../core/project-policy.ts";
 import type { DeltaCli, Organization } from "../../core/runtime/cli.ts";
-import type { Effect, Publication, Result, ThreadEvent } from "../../core/thread.ts";
+import type { Effect, Publication, Result, ShareRequest, ThreadEvent } from "../../core/thread.ts";
 import { formatFailure, notify } from "./ui.ts";
 import type { RetryCommand } from "./ui.ts";
 
 export async function chooseDestination(
-  { publication, findCheckout }: Extract<Effect, { tag: "choose_destination" }>,
+  { publication, findCheckout, emails }: Extract<Effect, { tag: "choose_destination" }>,
   cli: DeltaCli,
   ctx: ExtensionContext,
   signal: AbortSignal,
 ): Promise<Extract<ThreadEvent, { tag: "choose_destination_result" }>["result"]> {
-  const choice = publication ? { ok: true as const, value: publication } : await choosePublication(cli, ctx, signal);
+  const choice = publication
+    ? { ok: true as const, value: { publication, emails } }
+    : await choosePublication(cli, ctx, signal, emails);
   if (!choice.ok) return choice;
   if (choice.value === null) return { ok: true, value: null };
 
@@ -40,35 +42,54 @@ export async function chooseDestination(
 
   return {
     ok: true,
-    value: { publication: choice.value, checkoutDirectories: directory === null ? [] : [directory] },
+    value: { ...choice.value, checkoutDirectories: directory === null ? [] : [directory] },
   };
 }
 
-export function parseShareArgs(args: string): Result<{ publication: Publication | null; confirmed: boolean }, string> {
+export function parseShareArgs(args: string): Result<ShareRequest, string> {
   const tokens = args.match(/\S+/g) ?? [];
   const positional = tokens.filter((token) => token !== "--yes" && token !== "-y");
   const flags = tokens.length - positional.length;
   const confirmed = flags === 1;
-  if (!positional.length && flags <= 1) return { ok: true, value: { publication: null, confirmed } };
   const [organizationId, visibility] = positional;
+  let publication: Publication | null = null;
   if (
-    !organizationId?.startsWith("org_") ||
-    (visibility !== "private" && visibility !== "organization") ||
-    positional.length !== 2 ||
-    flags > 1
+    organizationId &&
+    /^org_[\w-]+$/.test(organizationId) &&
+    (visibility === "private" || visibility === "organization")
   ) {
-    return { ok: false, error: "Usage: /delta-share [<org-id> <private|organization>] [--yes|-y]" };
+    publication = { organizationId, organizationName: null, visibility };
+    positional.splice(0, 2);
   }
-  return { ok: true, value: { publication: { organizationId, organizationName: null, visibility }, confirmed } };
+  const emails = positional.length ? parseEmails(positional.join(" ")) : [];
+  if (flags > 1 || !emails || (publication?.visibility === "organization" && emails.length)) {
+    return {
+      ok: false,
+      error: "Usage: /delta-share [<email>… | <org-id> private [<email>…] | <org-id> organization] [--yes|-y]",
+    };
+  }
+  return { ok: true, value: { publication, confirmed, emails } };
+}
+
+function parseEmails(text: string): string[] | null {
+  const addresses = text.split(/[\s,;]+/).filter(Boolean);
+  if (!addresses.length || addresses.some((email) => !/^[a-z0-9_+.'%-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email)))
+    return null;
+  return [...new Set(addresses.map((email) => email.toLowerCase()))];
 }
 
 async function choosePublication(
   cli: DeltaCli,
   ctx: ExtensionContext,
   signal: AbortSignal,
-): Promise<Result<Publication | null, string>> {
+  emails: readonly string[],
+): Promise<Result<{ publication: Publication; emails: readonly string[] } | null, string>> {
   if (!ctx.hasUI) {
-    return { ok: false, error: "Run /delta-share <org-id> <private|organization> when Pi has no interactive UI." };
+    return {
+      ok: false,
+      error:
+        "Run /delta-share <org-id> private [<email>…] or /delta-share <org-id> organization when Pi has no interactive UI.",
+    };
   }
 
   // TODO: Check for an existing thread upload intent before opening the /delta-share picker.
@@ -91,21 +112,32 @@ async function choosePublication(
   signal.throwIfAborted();
   const organizationAccess = `Members of ${organization.name}`;
   const privateAccess = "Just me";
+  const invite = "Invite by email";
+  const publication: Publication = {
+    organizationId: organization.id,
+    organizationName: organization.name,
+    visibility: "private",
+  };
+  if (emails.length) return { ok: true, value: { publication, emails } };
+
   const answer = await ctx.ui.select(
     "Who can open this session and its synced repository in Delta?",
-    [organizationAccess, privateAccess, "Cancel"],
+    [organizationAccess, privateAccess, invite, "Cancel"],
     { signal },
   );
+  if (answer === invite) {
+    signal.throwIfAborted();
+    const text = await ctx.ui.input("Email addresses to invite", "ada@example.com, bo@example.com", { signal });
+    if (!text?.trim()) return { ok: true, value: null };
+    const addresses = parseEmails(text);
+    if (!addresses) return { ok: false, error: "Enter valid email addresses. Nothing was shared." };
+    return { ok: true, value: { publication, emails: addresses } };
+  }
   if (answer !== organizationAccess && answer !== privateAccess) return { ok: true, value: null };
-
-  return {
-    ok: true,
-    value: {
-      organizationId: organization.id,
-      organizationName: organization.name,
-      visibility: answer === organizationAccess ? "organization" : "private",
-    },
-  };
+  if (answer === organizationAccess) {
+    publication.visibility = "organization";
+  }
+  return { ok: true, value: { publication, emails } };
 }
 
 export async function setupRepository(

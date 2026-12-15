@@ -5,13 +5,14 @@ import type { EntryId, ProducerId } from "../../core/ids.ts";
 import type { DeltaCli } from "../../core/runtime/cli.ts";
 import { inheritedBoundary, producerIdForBranch, Session } from "../../core/session.ts";
 import type { BranchRef, SavedSessionState } from "../../core/session.ts";
+import { boundThreadId } from "../../core/thread.ts";
 import type { ForkOrigin, ThreadOrigin } from "../../core/thread.ts";
 import type { ParentCheckout } from "./checkout.ts";
 import { findForkAnchor, HistoryIndex, localForkOrigin, ROOT } from "./history.ts";
 import type { ForkAnchor } from "./history.ts";
 import { readSessionState, tryLockSession, writeSessionState } from "./session-state.ts";
 import { Backfill, belongsTo, childState, readPiFile, reconcileChildren } from "./subagents.ts";
-import { boundThreadId, DeltaPiThread } from "./thread.ts";
+import { DeltaPiThread } from "./thread.ts";
 import { notify } from "./ui.ts";
 
 type WaitingFork = { branch: BranchRef; anchor: ForkAnchor };

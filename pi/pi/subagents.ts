@@ -10,7 +10,7 @@ import { isNonEmptyString, isRecord } from "../../core/json.ts";
 import type { DeltaCli } from "../../core/runtime/cli.ts";
 import { inheritedBoundary, producerIdForBranch } from "../../core/session.ts";
 import type { BranchRef, SavedSessionState } from "../../core/session.ts";
-import { backoffDelayMs } from "../../core/thread.ts";
+import { backoffDelayMs, boundThreadId } from "../../core/thread.ts";
 import type { SavedThreadState, ThreadOrigin } from "../../core/thread.ts";
 import type { ParentCheckout } from "./checkout.ts";
 import { findForkAnchor, forkPoint, HistoryIndex, localForkOrigin, ROOT } from "./history.ts";
@@ -23,7 +23,7 @@ import {
   writeSessionState,
 } from "./session-state.ts";
 import type { Child } from "./subagent-launches.ts";
-import { boundThreadId, readSessionHeader, recordHistory } from "./thread.ts";
+import { readSessionHeader, recordHistory } from "./thread.ts";
 import { formatFailure, notify } from "./ui.ts";
 
 type ChildOrigin = Extract<ThreadOrigin, { tag: "subagent" }>;

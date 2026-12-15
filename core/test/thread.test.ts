@@ -110,6 +110,79 @@ describe("Thread lifecycle", () => {
     checkouts: {},
   };
 
+  const invite = {
+    tag: "choose_destination",
+    producerId: producerId("pi"),
+    publication: null,
+    confirmed: false,
+    emails: ["ada@example.com"],
+  } as const;
+
+  test("inviting on a paused organization thread or a joined thread only targets its accepted ID", () => {
+    const cursor = { entryId: "entry", sequence: 4 };
+    const publication = { organizationId: "org_demo", organizationName: null, visibility: "organization" };
+    for (const saved of [
+      {
+        tag: "paused",
+        mode: "shared",
+        producerId: "pi",
+        binding: { tag: "accepted", threadId: "t", url: null },
+        origin: { tag: "root", publication },
+        cursor,
+        checkouts: {},
+        error: null,
+      },
+      { ...joined, cursor },
+    ]) {
+      const restored = Thread.restore(saved, { now: () => 0 });
+      if (!restored.ok) throw new Error(restored.error);
+      const { thread } = restored.value;
+      const { effects } = thread.step(invite);
+      expect(effects).toEqual([expect.objectContaining({ tag: "invite", threadId: "t", emails: invite.emails })]);
+      expect(thread.toSavedState()).toEqual(saved);
+      expect(thread.step(invite).effects).toEqual([]);
+      const [send] = effects;
+      if (send?.tag !== "invite") throw new Error("expected an invitation");
+      expect(thread.step({ tag: "pause" }).effects).toContainEqual({ tag: "cancel", opId: send.opId });
+      expect(thread.step({ tag: "invite_result", opId: send.opId, result: { ok: true, value: [] } }).notices).toEqual(
+        [],
+      );
+      expect(thread.step({ tag: "resume" }).effects.some((effect) => effect.tag === "invite")).toBe(false);
+    }
+  });
+
+  test.each(["pause", "restart"])("%s during creation never replays an invitation", (action) => {
+    let thread = new Thread({ now: () => 0 });
+    const [picker] = thread.step(invite).effects;
+    if (picker?.tag !== "choose_destination") throw new Error("expected picker");
+    const publication = { organizationId: "org_demo", organizationName: null, visibility: "private" } as const;
+    thread.step({
+      tag: "choose_destination_result",
+      opId: picker.opId,
+      result: { ok: true, value: { publication, emails: picker.emails, checkoutDirectories: [] } },
+    });
+    expect(thread.step(invite).effects).toEqual([]);
+    const saved = JSON.stringify(thread.toSavedState());
+    expect(saved).not.toContain("ada@example.com");
+    let effects: Effect[];
+    if (action === "restart") {
+      const restored = Thread.restore(JSON.parse(saved), { now: () => 0 });
+      if (!restored.ok) throw new Error(restored.error);
+      ({ thread, effects } = restored.value);
+    } else {
+      thread.step({ tag: "pause" });
+      effects = thread.step({ tag: "resume" }).effects;
+    }
+    const [create] = effects;
+    if (create?.tag !== "create_thread") throw new Error("expected creation");
+    const result = thread.step({
+      tag: "create_thread_result",
+      opId: create.opId,
+      result: { ok: true, value: threadId("t") },
+    });
+    expect(result.effects.some((effect) => effect.tag === "invite")).toBe(false);
+  });
+
   test.each([3, 4])("pause closes a claimed turn even if its receipt is missing (cursor %i)", (sequence) => {
     const cursor = { entryId: "entry", sequence, turn: { id: "local-run", sequence: 3 } };
     const restored = Thread.restore({ ...joined, cursor }, { now: () => 0 });
@@ -165,6 +238,7 @@ describe("Thread lifecycle", () => {
     const choose = {
       tag: "choose_destination",
       producerId: saved.producerId,
+      emails: [],
       publication: null,
       confirmed: false,
     } as const;
@@ -181,6 +255,7 @@ describe("Thread lifecycle", () => {
       value: {
         publication: { organizationId: "org", organizationName: null, visibility: "private" },
         checkoutDirectories: [],
+        emails: [],
       },
     };
     expect(session.step({ tag: "choose_destination_result", opId: first.opId, result }).effects).toEqual([]);
@@ -682,6 +757,7 @@ describe("Thread lifecycle", () => {
                 runtime.pendingDetaches.set(effect.opId, effect);
                 break;
 
+              case "invite":
               case "choose_destination":
               case "discover_checkout":
               case "release_checkout":
@@ -1376,6 +1452,7 @@ describe("Thread lifecycle", () => {
                 runtime.pendingTimers.delete(effect.opId);
                 break;
 
+              case "invite":
               case "choose_destination":
               case "create_thread":
               case "discover_checkout":

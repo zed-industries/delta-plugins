@@ -249,12 +249,19 @@ type SharePlan = { tag: "new" } | { tag: "pick_destination" } | { tag: "resume" 
 type ShareRefusal = { tag: "share_destination_set" | "already_syncing" | "share_in_progress" };
 type LinkUnavailable = { tag: "session_unshared" | "link_no_destination" | "link_pending" };
 
+export type Invitation = { email: string; failure: string | null };
+export type ShareRequest = { publication: Publication | null; confirmed: boolean; emails: readonly string[] };
+
 export type ThreadEvent =
-  | { tag: "choose_destination"; producerId: ProducerId; publication: Publication | null; confirmed: boolean }
+  | ({ tag: "choose_destination"; producerId: ProducerId } & ShareRequest)
+  | { tag: "invite_result"; opId: OpId; result: Result<Invitation[], CommandError> }
   | {
       tag: "choose_destination_result";
       opId: OpId;
-      result: Result<{ publication: Publication; checkoutDirectories: string[] } | null, string>;
+      result: Result<
+        { publication: Publication; checkoutDirectories: string[]; emails: readonly string[] } | null,
+        string
+      >;
     }
   | {
       tag: "share";
@@ -300,13 +307,12 @@ export type ThreadEvent =
 export type Effect =
   | { tag: "discover_checkout"; opId: OpId }
   | { tag: "release_checkout"; opId: OpId; leaseId: LeaseId }
-  | {
+  | ({
       tag: "choose_destination";
       opId: OpId;
-      publication: Publication | null;
       findCheckout: boolean;
-      confirmed: boolean;
-    }
+    } & ShareRequest)
+  | { tag: "invite"; opId: OpId; threadId: ThreadId; emails: readonly string[] }
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; origin: ThreadOrigin; binding: ThreadBinding }
   | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
   | { tag: "end_turn_recording" }
@@ -337,6 +343,9 @@ export type Effect =
   | { tag: "cancel"; opId: OpId };
 
 export type Notice =
+  | { tag: "invitations"; results: Invitation[] }
+  | { tag: "invite_failed"; error: Failure }
+  | { tag: "invite_pending" }
   | { tag: "destination_failed"; reason: string }
   | { tag: "share_cancelled" }
   | { tag: "thread_create_failed"; error: Failure; retry: "share" | "resume" }
@@ -390,6 +399,8 @@ export class Thread {
   #state: ThreadState;
   #clock: Clock;
   #watchRequested: boolean;
+  // Invitations are one-shot user actions, never replayed on restore or resume.
+  #invitation: { tag: "waiting"; emails: readonly string[] } | { tag: "sending"; opId: OpId } | null = null;
   #nextOpId = 1;
 
   constructor(clock: Clock, watchRequested = true) {
@@ -514,6 +525,24 @@ export class Thread {
 
     switch (event.tag) {
       case "choose_destination": {
+        if (event.emails.length && event.publication === null) {
+          if (this.#invitation || this.#state.tag === "choosing_destination") {
+            notices.push({ tag: "share_in_progress" });
+            break;
+          }
+
+          const saved = this.toSavedState();
+          const id = boundThreadId(saved);
+          if (id !== null) {
+            this.#invite(id, event.emails, effects);
+            break;
+          }
+          if (saved?.mode === "shared" && saved.origin !== null) {
+            notices.push({ tag: "invite_pending" });
+            break;
+          }
+        }
+
         const plan = this.planShare(event.publication !== null);
         if (!plan.ok) {
           notices.push(plan.error);
@@ -531,6 +560,7 @@ export class Thread {
           opId,
           publication: event.publication,
           findCheckout: previous.tag === "unbound",
+          emails: event.emails,
           confirmed: event.confirmed,
         });
         break;
@@ -544,8 +574,23 @@ export class Thread {
         if (!event.result.ok) {
           notices.push({ tag: "destination_failed", reason: event.result.error });
         } else if (event.result.value !== null) {
-          return this.step({ tag: "share", producerId: choice.producerId, ...event.result.value });
+          const { emails, publication, checkoutDirectories } = event.result.value;
+          if (emails.length) {
+            this.#invitation = { tag: "waiting", emails };
+          }
+          return this.step({ tag: "share", producerId: choice.producerId, publication, checkoutDirectories });
         }
+        break;
+      }
+
+      case "invite_result": {
+        if (this.#invitation?.tag !== "sending" || this.#invitation.opId !== event.opId) break;
+        this.#invitation = null;
+        notices.push(
+          event.result.ok
+            ? { tag: "invitations", results: event.result.value }
+            : { tag: "invite_failed", error: toFailure(event.result.error) },
+        );
         break;
       }
 
@@ -676,6 +721,9 @@ export class Thread {
         if (result.ok) {
           const url = binding.tag === "accepted" ? binding.url : null;
           this.#enterReady(sharedRecordingOf(this.#state), result.value, url, effects);
+          if (this.#invitation?.tag === "waiting") {
+            this.#invite(result.value, this.#invitation.emails, effects);
+          }
         } else if (result.error.retryable) {
           const timerOpId = this.#allocOp();
           const retryAt = this.#clock.now() + backoffDelayMs(attempt);
@@ -698,6 +746,7 @@ export class Thread {
           });
         } else {
           const error = toFailure(result.error);
+          this.#invitation = null;
           this.#pause(this.#state, error);
           notices.push({
             tag: "thread_create_failed",
@@ -1237,6 +1286,10 @@ export class Thread {
       }
 
       case "pause": {
+        if (this.#invitation?.tag === "sending") {
+          effects.push({ tag: "cancel", opId: this.#invitation.opId });
+        }
+        this.#invitation = null;
         if (this.#state.tag === "choosing_destination") {
           effects.push({ tag: "cancel", opId: this.#state.opId });
           this.#state = this.#state.previous;
@@ -1358,6 +1411,12 @@ export class Thread {
 
     this.#updateWatch(effects);
     return { effects, notices };
+  }
+
+  #invite(threadId: ThreadId, emails: readonly string[], effects: Effect[]): void {
+    const opId = this.#allocOp();
+    this.#invitation = { tag: "sending", opId };
+    effects.push({ tag: "invite", opId, threadId, emails });
   }
 
   #resumeShared(recording: SharedRecording, binding: ThreadBinding, effects: Effect[]): void {
@@ -1715,6 +1774,10 @@ export class Thread {
 
 function matchesPublication(a: WatchedPublication | null, b: WatchedPublication | null): boolean {
   return a?.organizationId === b?.organizationId && a?.visibility === b?.visibility;
+}
+
+export function boundThreadId(state: SavedThreadState | undefined | null): ThreadId | null {
+  return state?.mode === "joined" ? state.threadId : state?.binding.tag === "accepted" ? state.binding.threadId : null;
 }
 
 export function threadUrlOf(state: Readonly<ThreadState>): string | null {

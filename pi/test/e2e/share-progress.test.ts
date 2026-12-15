@@ -4,6 +4,68 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { startPi } from "./pi.ts";
 
+it("shares privately by email, then invites on the same thread without blocking prompts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "delta-pi-invite-"));
+  const cli = join(dir, "delta");
+  const commands = () => readFileSync(join(dir, "commands"), "utf8").trim().split("\n");
+  writeFileSync(
+    cli,
+    `#!/bin/sh
+set -eu
+dir=\${0%/*}
+case "$2:$3" in
+  auth:status) echo '{"status":"signed_in"}' ;;
+  org:list) echo '{"organizations":[{"id":"org_demo","name":"Demo","current":true}]}' ;;
+  thread:create)
+    echo "$*" >> "$dir/commands"
+    echo '{"operation":"created","thread_id":"thread_demo","created":true}' ;;
+  thread:invite)
+    echo "$*" >> "$dir/commands"
+    if [ "$6" = ada@example.com ]; then
+      while [ ! -f "$dir/release" ]; do sleep 0.05; done
+      echo '{"operation":"invited","thread_id":"thread_demo","results":[{"status":"invited","email":"ada@example.com"}]}'
+    else
+      echo '{"operation":"invited","thread_id":"thread_demo","results":[{"status":"invited","email":"bo@example.com"},{"status":"failed","email":"cy@example.com","reason":"already_member","message":"already a member"}]}'
+    fi ;;
+  thread:share) echo "$*" >> "$dir/commands"; exit 2 ;;
+  *) exit 2 ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  const pi = await startPi({ dir, env: { DELTA_CLI: cli } });
+  try {
+    await pi.client.prompt("/delta-share org_demo organization ada@example.com");
+    await vi.waitFor(() => expect(pi.notices()).toContainEqual(expect.stringContaining("Usage: /delta-share")));
+    await pi.promptWithSelections("/delta-share", ["Use Demo", "Invite by email", "not-an-address"]);
+    await vi.waitFor(() => expect(pi.notices()).toContain("Delta · Enter valid email addresses. Nothing was shared."));
+    await pi.promptWithSelections("/delta-share ada@example.com", ["Use Demo"]);
+    await vi.waitFor(() => expect(commands()).toHaveLength(2), { timeout: 5000 });
+    await pi.client.promptAndWait("chat during invitation");
+    expect(await pi.client.getLastAssistantText()).toBe("Echo: chat during invitation");
+    writeFileSync(join(dir, "release"), "");
+    await vi.waitFor(() => expect(pi.notices()).toContain("Delta · Invited ada@example.com."));
+
+    await pi.client.prompt("/delta-share bo@example.com, cy@example.com;BO@example.com");
+    await vi.waitFor(() =>
+      expect(pi.notices()).toContain(
+        "Delta · Invited bo@example.com. Couldn't invite cy@example.com: already a member",
+      ),
+    );
+    expect(commands()).toEqual([
+      expect.stringMatching(
+        /^--json thread create --source pi --external-id \S+ --organization org_demo --visibility private$/,
+      ),
+      "--json thread invite thread_demo -- ada@example.com",
+      "--json thread invite thread_demo -- bo@example.com cy@example.com",
+    ]);
+  } finally {
+    writeFileSync(join(dir, "release"), "");
+    await pi.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("offers an update without installing, then streams progress without blocking prompts", async () => {
   const dir = mkdtempSync(join(tmpdir(), "delta-pi-update-"));
   const cli = join(dir, "delta");

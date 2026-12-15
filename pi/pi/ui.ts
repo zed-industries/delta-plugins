@@ -804,6 +804,9 @@ export function notifyNotice(notice: Notice, ctx: ExtensionContext, subagent = f
 }
 
 const NOTICE_LEVEL = {
+  invitations: "info",
+  invite_failed: "error",
+  invite_pending: "warning",
   destination_failed: "error",
   share_in_progress: "info",
   share_cancelled: "info",
@@ -842,6 +845,17 @@ type FailureContext = { subagent?: boolean; interactive?: boolean };
 
 export function formatNotice(notice: Notice, context: FailureContext = {}): string {
   switch (notice.tag) {
+    case "invitations":
+      return notice.results
+        .map(({ email, failure }) => (failure === null ? `Invited ${email}.` : `Couldn't invite ${email}: ${failure}`))
+        .join(" ");
+
+    case "invite_failed":
+      return `Couldn't confirm invitations. ${formatFailure(notice.error, null, context)}`;
+
+    case "invite_pending":
+      return "The Delta thread isn't ready. Resume syncing if paused, then run /delta-share with the addresses again.";
+
     case "destination_failed":
       return notice.reason;
 

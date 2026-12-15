@@ -6,7 +6,7 @@ import type { OpId, ProducerId, ThreadId, WorktreeRef } from "../../core/ids.ts"
 import { isNonEmptyString, isRecord } from "../../core/json.ts";
 import type { DeltaCli, RecordedStopReason } from "../../core/runtime/cli.ts";
 import type { Session, SessionThreadEvent } from "../../core/session.ts";
-import { joinedCheckouts, pendingShutdown } from "../../core/thread.ts";
+import { boundThreadId, joinedCheckouts, pendingShutdown } from "../../core/thread.ts";
 import type {
   CommandError,
   Effect,
@@ -462,6 +462,19 @@ export class DeltaPiThread {
             .then((result) => {
               this.#handles.delete(effect.opId);
               this.dispatch({ tag: "choose_destination_result", opId: effect.opId, result }, ctx);
+            });
+          break;
+        }
+
+        case "invite": {
+          const controller = new AbortController();
+          this.#handles.set(effect.opId, () => controller.abort());
+          void this.#cli
+            .invite(effect.threadId, effect.emails, controller.signal)
+            .catch((error: unknown) => ({ ok: false as const, error: processFailure(error) }))
+            .then((result) => {
+              this.#handles.delete(effect.opId);
+              this.dispatch({ tag: "invite_result", opId: effect.opId, result }, ctx);
             });
           break;
         }
@@ -926,10 +939,6 @@ export async function recordHistory(
     if (!pass.result.ok) return pass.result.error;
     if (!pass.needsAnotherPass) return;
   }
-}
-
-export function boundThreadId(state: SavedThreadState | undefined | null): ThreadId | null {
-  return state?.mode === "joined" ? state.threadId : state?.binding.tag === "accepted" ? state.binding.threadId : null;
 }
 
 export async function readSessionHeader(
