@@ -22,8 +22,6 @@ Start Pi in your project, or run `/reload` in an open Pi session.
 2. Choose a Delta organization. Select **Just me** to try it privately, or share with members of that organization.
 3. Keep prompting Pi as usual. Once the thread is available, click **Copy link** in the status bar or run `/delta-link`.
 
-![Pi showing an edit to search.ts and the Copy link button in the Delta status bar](https://raw.githubusercontent.com/zed-industries/delta-plugins/main/pi/images/share.png)
-
 If you shared with your whole organization, any member can open the link. If you chose **Just me**, only you and people you invite can open it. Sending the link doesn't grant access on its own.
 
 ### What gets shared?
@@ -181,6 +179,37 @@ Run `delta worktree list` in your terminal and look under `MANAGED CHECKOUT` for
 | [`/delta-login`](#use-pi-non-interactively) | Sign in to Delta without sharing a session. |
 | `/delta-logout` | Sign out of Delta and remove saved credentials for **all sessions using the app**. To pause just this session, use [`/delta-pause`](#pause-and-resume). |
 | `/delta-update` | Update the Delta app and CLI. To update the Pi extension instead, run `pi update npm:@zed-industries/delta-pi` in your terminal. |
+
+## Development
+
+### Run the extension from source
+
+With Node.js 22.19 or later and [Pi](https://pi.dev) installed, start in the root of the [delta-plugins repository](https://github.com/zed-industries/delta-plugins):
+
+```sh
+npm ci
+repo="$PWD"
+cd /path/to/your/project
+pi -ne -e "$repo/pi"
+```
+
+### Run tests
+
+Run the following commands from the repository root. Use `npm test -w pi` for the extension's unit tests or `npm test -w core` for the shared core.
+
+For end-to-end tests, build `delta` and `delta-app` with `--features mock-auth` and keep the two executables in the same directory:
+
+```sh
+DELTA_CLI=/path/to/mock-auth/delta npm run test:e2e -w pi
+```
+
+The tests use an isolated database to check local recording and whether the extension requests an upload. To check that threads are published with the intended visibility, set `DELTA_REMOTE_URL` to the address of a local mock-auth server on the loopback interface.
+
+### Package a release
+
+From the repository root, run `npm run verify` and `npm run test:package -w pi`. The second command installs the packed extension into a clean Pi profile outside the checkout and checks that Pi loads it.
+
+Run `npm run pack:release -w pi` to create the release tarball in `pi/`. Publish that tarball, not the `pi/` source directory: the tarball contains both the Pi adapter and the shared `core/` source.
 
 ## License
 

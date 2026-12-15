@@ -1,24 +1,25 @@
 # Delta plugins
 
-- [Delta for Pi](pi/README.md)
+[Delta](https://delta.dev) plugins give every agent thread a URL and record the conversation alongside changes to your Git checkout in [DeltaDB](https://delta.dev/deltadb).
 
-Install dependencies from the repository root with `npm ci`. Run `npm test -w core` for the shared core tests, `npm test -w pi` for the Pi adapter tests, or `npm run verify` for both workspaces and the format, type, and lint checks.
+Share the link with a teammate to collaborate in real time. They can follow the conversation, review edits as the agent makes them, and send prompts from their own coding agent or from Delta on the [web](https://delta.dev) or desktop.
 
-## Developing Delta for Pi
+Delta also tracks **code provenance**. With [Agent Blame](https://delta.dev/docs/agents/agent-blame), you can trace a line of code back to the tool call that changed it and read the conversation that explains why.
 
-To run the extension from this checkout, install dependencies at the repository root, then start Pi in a test project:
+## Get started
+
+- [Delta for Pi](pi/README.md) — install the extension, share your first session, and set up live recording for subagents.
+- [Delta for Claude Code](https://github.com/zed-industries/delta-claude) — install the plugin from the Claude Code marketplace.
+
+## Development
+
+The [shared TypeScript core](core/) manages thread synchronization, worktree attachments, and communication with the Delta CLI. Each plugin translates its agent harness's session history and live events into Delta records and provides commands and status updates in the harness.
+
+With Node.js 22.19 or later, run these commands from the repository root to install dependencies and check all workspaces:
 
 ```sh
-repo=/path/to/delta-plugins
-npm --prefix "$repo" ci
-cd /path/to/your/project
-pi -ne -e "$repo/pi"
+npm ci
+npm run verify
 ```
 
-For end-to-end tests, run `DELTA_CLI=/path/to/mock-auth/delta npm run test:e2e -w pi` from the repository root with a `delta-app` built with `--features mock-auth` beside the CLI. This checks upload intent and local recording with an isolated database. Set `DELTA_REMOTE_URL` to a running loopback mock-auth server to check confirmed publication and visibility as well.
-
-### Package a release
-
-Run `npm run verify` and `npm run test:package -w pi`. The second command installs the packed extension into a clean Pi profile outside the checkout and checks that Pi loads it.
-
-Run `npm run pack:release -w pi` to create the release tarball in `pi/`. Publish that tarball, not the `pi/` source directory: the tarball contains both the Pi adapter and the shared `core/` source.
+`npm run verify` checks formatting, types, and lint rules, then runs the unit tests. See each plugin's README for instructions on running it from source, testing it end to end, and packaging a release.
