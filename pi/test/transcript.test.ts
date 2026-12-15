@@ -72,6 +72,17 @@ function bashEntry(id: string, overrides: Partial<BashExecutionMessage>): Sessio
 }
 
 describe("translateEntries", () => {
+  test("a subagent's routing IDs never replace a deliberate rename", () => {
+    const name = (id: string, name: string): SessionEntry => ({ ...baseEntry(id), type: "session_info", name });
+    const entries = [
+      name("initial", "subagent-worker-77781cdc-0e1f-4fde-9cc8-aa0db8c9b83d-1"),
+      name("rename", "subagent-parser-investigation"),
+      name("revived", "subagent-worker-14391775-6bdc-4c8b-82da-54eac84570ec-1"),
+    ];
+    expect(translateEntries(entries, 0, CWD, { subagent: "worker" }).map((e) => e.entryId)).toEqual(["rename"]);
+    expect(translateEntries(entries, 0, CWD)).toHaveLength(3);
+  });
+
   test("uses the first prompt as a session title without changing its records after a rename", () => {
     const prompt = userEntry("prompt", [{ type: "text", text: `\n  Fix  ${"x".repeat(73)}😀 more\nIgnored` }]);
     const entries = [marker("start", { tag: "start", id: "turn" }), prompt, userEntry("later", "Follow up")];
@@ -366,28 +377,32 @@ describe("sequenceEntries and advanceCursor", () => {
     ]);
   });
 
-  test("claims each saved turn in order, even after it finished, and replays a claim the same way", () => {
+  test("a live claim survives finishing, restart and partial receipts; a later finished turn stays historical", () => {
     const entries = [
       userEntry("before", "before any turn"),
       marker("one-start", { tag: "start", id: "one" }),
-      userEntry("one-prompt", "first prompt"),
-      marker("one-finish", { tag: "finish", id: "one", aborted: false }),
+      assistantEntry("one-reply", [{ type: "text", text: "late output" }]),
+      marker("one-finish", { tag: "finish", id: "one", aborted: true }),
       marker("two-start", { tag: "start", id: "two" }),
-      userEntry("two-prompt", "second prompt"),
+      assistantEntry("two-reply", [{ type: "text", text: "second reply" }]),
       marker("two-finish", { tag: "finish", id: "two", aborted: true }),
       userEntry("after", "unscoped again"),
     ];
-    const plan = (cursor: RecordingCursor) =>
+    const plan = (cursor: RecordingCursor, liveTurnId: string | null = null) =>
       sequenceEntries(
-        translateEntries(entries, entries.findIndex(({ id }) => id === cursor.entryId) + 1, CWD),
+        translateEntries(
+          liveTurnId ? entries.slice(0, 3) : entries,
+          entries.findIndex(({ id }) => id === cursor.entryId) + 1,
+          CWD,
+        ),
         cursor,
-        true,
+        liveTurnId,
       );
     const initial: RecordingCursor = { entryId: null, sequence: 1 };
     const first = plan(initial);
     expect(first.needsAnotherPass).toBe(true);
     expect(first.records.map(({ sequence, turnSequence }) => [sequence, turnSequence])).toEqual([[1, undefined]]);
-    const claimOne = plan(advanceCursor(initial, first.records, 1)).claim;
+    const claimOne = plan(advanceCursor(initial, first.records, 1), "one").claim;
     if (claimOne === undefined) throw new Error("expected the first turn's claim");
 
     const one = plan(claimOne);
@@ -403,29 +418,52 @@ describe("sequenceEntries and advanceCursor", () => {
     }
 
     const claimTwo = plan(advanceCursor(claimOne, one.records, one.records.length)).claim;
-    if (claimTwo === undefined) throw new Error("expected the second turn's claim");
+    expect(claimTwo).toEqual({ entryId: "two-start", sequence: 5 });
+    if (claimTwo === undefined) throw new Error("expected to skip the second start");
     const two = plan(claimTwo);
     expect(two.needsAnotherPass).toBe(false);
-    expect(two.records.map(({ sequence, turnSequence }) => [sequence, turnSequence])).toEqual([
-      [5, 5],
-      [6, 5],
-      [7, 5],
-      [8, undefined],
+    expect(two.records.map(({ sequence, turnSequence, historical }) => [sequence, turnSequence, historical])).toEqual([
+      [5, undefined, true],
+      [6, undefined, undefined],
     ]);
   });
 
-  test("never claims a turn while finishing a recorded one", () => {
-    const entries = [
-      marker("start", { tag: "start", id: "turn" }),
-      userEntry("prompt", "prompt"),
-      marker("finish", { tag: "finish", id: "turn", aborted: false }),
-    ];
-    const { records, claim } = sequenceEntries(translateEntries(entries, 0, CWD), { entryId: null, sequence: 1 });
-    expect(claim).toBeUndefined();
-    expect(records.map(({ update }) => update.sessionUpdate)).toEqual(["user_message"]);
+  test("a lost historical receipt replays the same payload when a live writer takes over", () => {
+    fc.assert(
+      fc.property(fc.array(fc.string({ minLength: 1 }), { minLength: 1, maxLength: 8 }), fc.nat(), (prompts, lost) => {
+        const entries = [
+          marker("start", { tag: "start", id: "run" }),
+          ...prompts.map((text, i) => userEntry(`p${i}`, `prompt ${text}`)),
+          marker("finish", { tag: "finish", id: "run", stopReason: "end_turn" }),
+        ];
+        let cursor: RecordingCursor = { entryId: null, sequence: 1 };
+        const plan = (liveTurnId: string | null) =>
+          sequenceEntries(
+            translateEntries(entries, entries.findIndex((e) => e.id === cursor.entryId) + 1, CWD),
+            cursor,
+            liveTurnId,
+          );
+        const initial = plan(null);
+        if (initial.claim) {
+          cursor = structuredClone(initial.claim);
+        }
+        const sent = plan(null).records;
+        expect(sent).toHaveLength(prompts.length);
+        const count = lost % sent.length;
+        cursor = structuredClone(advanceCursor(cursor, sent, count));
+        expect(plan("run").records).toEqual(sent.slice(count));
+      }),
+    );
   });
 
-  test("scopes every turn's records to that turn, however late or partially the recorder catches up", () => {
+  test("an interrupted start is historical even without a finish marker", () => {
+    const entries = [marker("start", { tag: "start", id: "turn" }), userEntry("prompt", "prompt")];
+    const { records, claim } = sequenceEntries(translateEntries(entries, 0, CWD), { entryId: null, sequence: 1 });
+    expect(claim).toEqual({ entryId: "start", sequence: 1 });
+    expect(records).toEqual([]);
+  });
+
+  test("only claims the executing turn and preserves that decision across partial catch-up", () => {
     const turnArb = fc.record({ scoped: fc.boolean(), replies: fc.integer({ min: 0, max: 3 }) });
     const passArb = fc.record({ saved: fc.nat(), acknowledged: fc.integer({ min: 0, max: 6 }) });
 
@@ -457,35 +495,47 @@ describe("sequenceEntries and advanceCursor", () => {
           });
 
           const delivered = new Map<number, string>();
-          const startOf = new Map<number, string>();
+          const claims = new Map<string, number>();
           let cursor: RecordingCursor = { entryId: null, sequence: 1 };
           let saved = 0;
 
           function pass(savedCount: number, acknowledged: number): void {
             const visible = entries.slice(0, savedCount);
+            const lastMarker = visible
+              .map(readTurnEntry)
+              .filter((turn) => turn !== null)
+              .at(-1);
+            const liveTurnId = lastMarker?.tag === "start" ? lastMarker.id : null;
             for (;;) {
               const startIndex = visible.findIndex(({ id }) => id === cursor.entryId) + 1;
               const { records, claim, needsAnotherPass } = sequenceEntries(
                 translateEntries(visible, startIndex, CWD),
                 cursor,
-                true,
+                liveTurnId,
               );
               if (claim !== undefined) {
                 const start = visible.slice(startIndex).find((entry) => readTurnEntry(entry)?.tag === "start");
-                startOf.set(claim.turn!.sequence, readTurnEntry(start!)!.id);
+                const id = readTurnEntry(start!)!.id;
+                expect(claim.turn?.id ?? null).toBe(id === liveTurnId ? id : null);
+                if (claim.turn) {
+                  claims.set(id, claim.turn.sequence);
+                }
                 cursor = claim;
                 continue;
               }
-              const sent = records.slice(0, acknowledged);
-              for (const record of sent) {
-                const payload = JSON.stringify([record.turnSequence, record.update]);
+              // An entire batch may reach Delta even if Pi loses its receipt.
+              for (const record of records) {
+                if (record.update.sessionUpdate === "agent_message") {
+                  expect(record.historical === true).toBe(record.turnSequence === undefined);
+                }
+                const payload = JSON.stringify([record.turnSequence, record.update, record.historical]);
                 // Delta deduplicates a resent sequence, which must carry the same record.
                 expect(delivered.get(record.sequence) ?? payload).toBe(payload);
                 delivered.set(record.sequence, payload);
               }
-              cursor = advanceCursor(cursor, records, sent.length);
+              cursor = structuredClone(advanceCursor(cursor, records, acknowledged));
               // A partial receipt ends the pass; the next one retries from the cursor.
-              if (sent.length < records.length || !needsAnotherPass) return;
+              if (acknowledged < records.length || !needsAnotherPass) return;
             }
           }
 
@@ -498,14 +548,15 @@ describe("sequenceEntries and advanceCursor", () => {
           pass(entries.length, Number.MAX_SAFE_INTEGER);
 
           const replies = [...delivered.values()]
-            .map((payload) => JSON.parse(payload) as [number | null, RecordingUpdate])
+            .map((payload) => JSON.parse(payload) as [number | null, RecordingUpdate, true | null])
             .filter(([, update]) => update.sessionUpdate === "agent_message");
           expect(replies).toHaveLength(expectedTurn.size);
           for (const [turnSequence, update] of replies) {
             const text = JSON.stringify(update);
             const reply = [...expectedTurn.keys()].find((key) => text.includes(JSON.stringify(key)));
             expect(reply).toBeDefined();
-            expect(turnSequence === null ? null : startOf.get(turnSequence)).toBe(expectedTurn.get(reply!));
+            const id = expectedTurn.get(reply!);
+            expect(turnSequence).toBe(id ? (claims.get(id) ?? null) : null);
           }
         },
       ),

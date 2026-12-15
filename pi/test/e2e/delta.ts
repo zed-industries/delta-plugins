@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -46,7 +46,6 @@ export async function startDelta(): Promise<DeltaHandle> {
   }
 
   const rootDir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-db-"));
-  mkdirSync(join(rootDir, MOCK_USER_ID), { recursive: true });
   writeFileSync(join(rootDir, "current-user"), `${MOCK_USER_ID}\n`);
 
   const env = mockEnv(cli, rootDir);
@@ -137,7 +136,7 @@ async function waitForMockAuth(
   getStderr: () => string,
 ): Promise<void> {
   const deadline = Date.now() + 20_000;
-  const dbPath = join(rootDir, MOCK_USER_ID, "data.sqlite");
+  const dbPath = join(rootDir, "data.sqlite");
 
   // Wait for our spawned delta-app to open its database so the probe CLI connects to it
   // instead of racing to spawn a second daemon.

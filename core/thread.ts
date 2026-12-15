@@ -1,5 +1,5 @@
-import { matchesWorktreeRef, opId, producerId, threadId, worktreeRef } from "./ids.ts";
-import type { OpId, ProducerId, ThreadId, WorktreeRef } from "./ids.ts";
+import { entryId, matchesWorktreeRef, opId, producerId, threadId, worktreeRef } from "./ids.ts";
+import type { EntryId, LeaseId, OpId, ProducerId, ThreadId, WorktreeRef } from "./ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "./json.ts";
 import type { LandMetadataField } from "./land-result.ts";
 
@@ -52,7 +52,15 @@ export type ForkOrigin = {
   name: string | null;
 };
 
-export type ThreadOrigin = { tag: "root"; publication: Publication } | { tag: "fork"; fork: ForkOrigin };
+export type ThreadOrigin =
+  | { tag: "root"; publication: Publication }
+  | { tag: "fork"; fork: ForkOrigin }
+  | {
+      tag: "subagent";
+      parentThreadId: ThreadId;
+      name: string;
+      fork: { point: ForkPoint; copiedThrough: EntryId } | null;
+    };
 
 export type ThreadState =
   | { tag: "unbound" }
@@ -100,9 +108,21 @@ export type ThreadConnectionState =
       mounts: ReadyMounts;
     };
 
-export type ReadyMounts =
-  | { tag: "checkouts"; origin: ThreadOrigin; checkouts: Record<string, CheckoutState> }
-  | { tag: "thread"; owner: string; state: ThreadMountState };
+type Placement = { directory: string; shared: boolean };
+type ChildCheckout =
+  | { tag: "discovering" | "backoff"; opId: OpId; attempt: number; previous: Record<string, SavedCheckout> }
+  | { tag: "blocked"; previous: Record<string, SavedCheckout> }
+  | { tag: "closed"; release: OpId | null; previous: Record<string, SavedCheckout> }
+  | { tag: "located"; checkout: Placement | null };
+
+type Checkouts = {
+  tag: "checkouts";
+  origin: ThreadOrigin;
+  checkouts: Record<string, CheckoutState>;
+  child?: ChildCheckout;
+};
+
+export type ReadyMounts = Checkouts | { tag: "thread"; owner: string; state: ThreadMountState };
 
 export type MountedCheckout = { reference: WorktreeRef; directory: string };
 
@@ -186,8 +206,9 @@ type WatchState =
 type CheckoutState =
   | { tag: "blocked"; reference: WorktreeRef | null }
   | { tag: "waiting"; reference: WorktreeRef | null; attempt: number }
-  | { tag: "opening" | "backoff"; reference: WorktreeRef | null; opId: OpId; attempt: number }
-  | { tag: "mounted"; reference: WorktreeRef; opId: OpId }
+  | { tag: "backoff"; reference: WorktreeRef | null; opId: OpId; attempt: number }
+  | { tag: "opening"; reference: WorktreeRef | null; opId: OpId; attempt: number; leaseId?: LeaseId }
+  | { tag: "mounted"; reference: WorktreeRef; opId: OpId; leaseId?: LeaseId }
   | { tag: "detaching" | "detach_backoff"; reference: WorktreeRef; opId: OpId; attempt: number }
   | { tag: "detach_blocked"; reference: WorktreeRef };
 
@@ -218,7 +239,7 @@ type ShareRefusal = { tag: "share_destination_set" | "already_syncing" | "share_
 type LinkUnavailable = { tag: "session_unshared" | "link_no_destination" | "link_pending" };
 
 export type ThreadEvent =
-  | { tag: "choose_destination"; producerId: ProducerId; args: string }
+  | { tag: "choose_destination"; producerId: ProducerId; publication: Publication | null; confirmed: boolean }
   | {
       tag: "choose_destination_result";
       opId: OpId;
@@ -248,6 +269,10 @@ export type ThreadEvent =
   | { tag: "thread_watch_update"; opId: OpId; update: WatchUpdate }
   | { tag: "thread_watch_ended"; opId: OpId; error: CommandError }
   | { tag: "retry_thread_watch"; opId: OpId }
+  | { tag: "discover_checkout_result"; opId: OpId; result: Result<Placement | null, CommandError> }
+  | { tag: "retry_discovery"; opId: OpId }
+  | { tag: "checkout_lease"; directory: string; opId: OpId; leaseId: LeaseId }
+  | { tag: "release_checkout_result"; opId: OpId; result: Result<boolean, CommandError> }
   | { tag: "attach_checkout"; directory: string }
   | { tag: "connect_checkout_result"; directory: string; opId: OpId; result: Result<WorktreeRef, CommandError> }
   | { tag: "checkout_mount_ended"; directory: string; opId: OpId; error: CommandError }
@@ -262,7 +287,15 @@ export type ThreadEvent =
   | { tag: "close" };
 
 export type Effect =
-  | { tag: "choose_destination"; opId: OpId; args: string; findCheckout: boolean }
+  | { tag: "discover_checkout"; opId: OpId }
+  | { tag: "release_checkout"; opId: OpId; leaseId: LeaseId }
+  | {
+      tag: "choose_destination";
+      opId: OpId;
+      publication: Publication | null;
+      findCheckout: boolean;
+      confirmed: boolean;
+    }
   | { tag: "create_thread"; opId: OpId; producerId: ProducerId; origin: ThreadOrigin; binding: ThreadBinding }
   | { tag: "record_messages"; opId: OpId; threadId: ThreadId; producerId: ProducerId; cursor: RecordingCursor }
   | { tag: "end_turn_recording" }
@@ -297,7 +330,11 @@ export type Notice =
   | { tag: "share_cancelled" }
   | { tag: "thread_create_failed"; error: Failure; retry: "share" | "resume" }
   | { tag: "record_messages_failed"; error: Failure }
+  | { tag: "activity_failed"; error: Failure }
   | { tag: "checkout_failed"; directory: string; error: Failure }
+  | { tag: "checkout_discovery_failed"; error: Failure }
+  | { tag: "checkout_incomplete" }
+  | { tag: "checkout_release_failed"; reason: string }
   | { tag: "checkout_detached"; directory: string }
   | { tag: "checkout_stopped"; directory: string }
   | { tag: "checkout_detach_failed"; directory: string; error: Failure }
@@ -447,9 +484,26 @@ export class Thread {
     const effects: Effect[] = [];
     const notices: Notice[] = [];
 
+    // Releasing the lease ends the mount stream. Its exit must not schedule a remount.
+    const mounts =
+      this.#state.tag === "active" && this.#state.thread.tag === "ready" ? this.#state.thread.mounts : null;
+    if (mounts?.tag === "checkouts" && mounts.child?.tag === "closed") {
+      if (event.tag === "release_checkout_result" && event.opId === mounts.child.release) {
+        mounts.child.release = null;
+        if (!event.result.ok || !event.result.value) {
+          notices.push({
+            tag: "checkout_release_failed",
+            reason: event.result.ok ? "Another owner is still syncing this checkout." : event.result.error.reason,
+          });
+        }
+      }
+      return { effects, notices };
+    }
+    if (event.tag === "release_checkout_result") return { effects, notices };
+
     switch (event.tag) {
       case "choose_destination": {
-        const plan = this.planShare(event.args.trim().length > 0);
+        const plan = this.planShare(event.publication !== null);
         if (!plan.ok) {
           notices.push(plan.error);
           break;
@@ -461,7 +515,13 @@ export class Thread {
 
         const opId = this.#allocOp();
         this.#state = { tag: "choosing_destination", opId, producerId: event.producerId, previous };
-        effects.push({ tag: "choose_destination", opId, args: event.args, findCheckout: previous.tag === "unbound" });
+        effects.push({
+          tag: "choose_destination",
+          opId,
+          publication: event.publication,
+          findCheckout: previous.tag === "unbound",
+          confirmed: event.confirmed,
+        });
         break;
       }
 
@@ -558,7 +618,7 @@ export class Thread {
                       }
                     } else {
                       cancelWatch(thread.watch, effects);
-                      cancelCheckouts(thread.mounts.checkouts, effects);
+                      cancelCheckouts(thread.mounts, effects);
                       this.#ensureThread(sharedRecordingOf(this.#state), bindingOf(thread), effects);
                     }
                     break;
@@ -806,6 +866,7 @@ export class Thread {
         thread.upload = null;
         if (!event.error.retryable) {
           thread.watch = { tag: "unavailable" };
+          notices.push({ tag: "activity_failed", error: toFailure(event.error) });
           break;
         }
 
@@ -827,6 +888,61 @@ export class Thread {
         const { watch } = this.#state.thread;
         if (watch.tag === "backoff" && watch.opId === event.opId) {
           this.#startWatch(watch.attempt + 1, effects);
+        }
+        break;
+      }
+
+      case "retry_discovery":
+      case "discover_checkout_result": {
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
+        const { mounts } = this.#state.thread;
+        if (mounts.tag !== "checkouts") break;
+        const discovery = mounts.child;
+        if (!discovery || !("opId" in discovery) || discovery.opId !== event.opId) break;
+        const { previous, attempt } = discovery;
+        if (event.tag === "retry_discovery") {
+          if (discovery.tag === "backoff") {
+            this.#discoverCheckout(mounts, previous, attempt + 1, effects);
+          }
+          break;
+        }
+        if (discovery.tag !== "discovering") break;
+        if (!event.result.ok) {
+          const { error } = event.result;
+          if (error.retryable) {
+            const opId = this.#allocOp();
+            mounts.child = { tag: "backoff", opId, previous, attempt };
+            effects.push({
+              tag: "schedule_timer",
+              opId,
+              at: this.#clock.now() + backoffDelayMs(attempt),
+              event: { tag: "retry_discovery", opId },
+            });
+          } else {
+            mounts.child = { tag: "blocked", previous };
+            notices.push({ tag: "checkout_discovery_failed", error: toFailure(error) });
+          }
+          break;
+        }
+        const checkout = event.result.value;
+        mounts.child = { tag: "located", checkout };
+        if (checkout) {
+          const { directory } = checkout;
+          const saved = previous[directory];
+          mounts.checkouts[directory] =
+            saved && "detach" in saved
+              ? this.#startCheckoutDetach(this.#state.thread.threadId, directory, saved.reference, 1, effects)
+              : { tag: "waiting", reference: saved?.reference ?? null, attempt: 1 };
+          this.#connectWaitingCheckouts(effects, notices);
+        }
+        break;
+      }
+
+      case "checkout_lease": {
+        if (mounts?.tag !== "checkouts") break;
+        const checkout = mounts.checkouts[event.directory];
+        if (checkout?.tag === "opening" && checkout.opId === event.opId && checkout.reference !== null) {
+          checkout.leaseId ??= event.leaseId;
         }
         break;
       }
@@ -855,6 +971,11 @@ export class Thread {
           break;
         }
 
+        const discovery = state.thread.mounts.child;
+        if (discovery && (discovery.tag !== "located" || discovery.checkout?.directory !== event.directory)) {
+          notices.push({ tag: "attach_connecting" });
+          break;
+        }
         const { directory } = event;
         const checkout = state.thread.mounts.checkouts[directory];
         if (checkout !== undefined && referenceToDetach(checkout) !== null) {
@@ -899,7 +1020,7 @@ export class Thread {
             true,
           );
         } else {
-          checkouts[directory] = { tag: "mounted", reference: event.result.value, opId };
+          checkouts[directory] = { tag: "mounted", reference: event.result.value, opId, leaseId: checkout.leaseId };
         }
         break;
       }
@@ -1097,6 +1218,24 @@ export class Thread {
 
       case "close": {
         const state = this.#state;
+        if (state.tag === "active" && state.thread.tag !== "ready" && state.thread.origin.tag === "subagent") {
+          notices.push({ tag: "checkout_incomplete" });
+        }
+        if (mounts?.tag === "checkouts" && mounts.child) {
+          const placement = mounts.child.tag === "located" ? mounts.child.checkout : null;
+          const checkout = placement && mounts.checkouts[placement.directory];
+          let release: OpId | null = null;
+          if (!placement?.shared && checkoutPending(mounts)) {
+            notices.push({ tag: "checkout_incomplete" });
+          }
+          if (!placement?.shared && (checkout?.tag === "opening" || checkout?.tag === "mounted") && checkout.leaseId) {
+            release = this.#allocOp();
+            effects.push({ tag: "release_checkout", opId: release, leaseId: checkout.leaseId });
+          }
+          mounts.child = { tag: "closed", release, previous: savedCheckouts(mounts) };
+          mounts.checkouts = {};
+          return { effects, notices };
+        }
         if (state.tag === "active" && state.thread.tag === "ready" && state.thread.mounts.tag === "thread") {
           const { threadId, mounts } = state.thread;
           if (mounts.state.tag === "mounted") {
@@ -1135,7 +1274,7 @@ export class Thread {
           if (recording.tag === "recording" || recording.tag === "backoff") {
             effects.push({ tag: "cancel", opId: recording.opId });
           }
-          if (cursor.turn !== undefined && cursor.turn.sequence < cursor.sequence) {
+          if (cursor.turn !== undefined) {
             effects.push({
               tag: "finish_recorded_turn",
               opId: this.#allocOp(),
@@ -1146,7 +1285,7 @@ export class Thread {
           }
           cancelWatch(watch, effects);
           if (mounts.tag === "checkouts") {
-            cancelCheckouts(mounts.checkouts, effects);
+            cancelCheckouts(mounts, effects);
           } else {
             cancelThreadMount(mounts.state, effects);
           }
@@ -1188,6 +1327,15 @@ export class Thread {
               effects.push({ tag: "cancel", opId: thread.opId });
               this.#ensureThread(sharedRecordingOf(this.#state), thread.binding, effects);
             } else if (thread.tag === "ready") {
+              if (thread.mounts.tag === "checkouts") {
+                const discovery = thread.mounts.child;
+                if (discovery?.tag === "backoff" || discovery?.tag === "blocked") {
+                  if (discovery.tag === "backoff") {
+                    effects.push({ tag: "cancel", opId: discovery.opId });
+                  }
+                  this.#discoverCheckout(thread.mounts, discovery.previous, 1, effects);
+                }
+              }
               if (thread.recording.tag === "backoff") {
                 effects.push({ tag: "cancel", opId: thread.recording.opId });
                 this.#startRecordingPass(1, null, effects);
@@ -1231,8 +1379,20 @@ export class Thread {
     this.#enterReady(recording, binding.threadId, binding.url, effects);
   }
 
+  #discoverCheckout(
+    mounts: Checkouts,
+    previous: Record<string, SavedCheckout>,
+    attempt: number,
+    effects: Effect[],
+  ): void {
+    const opId = this.#allocOp();
+    mounts.child = { tag: "discovering", opId, attempt, previous };
+    effects.push({ tag: "discover_checkout", opId });
+  }
+
   #enterReady(recording: SharedRecording, id: ThreadId, url: string | null, effects: Effect[]): void {
     const { producerId, origin, cursor, checkouts } = recording;
+    const mounts: Checkouts = { tag: "checkouts", origin, checkouts: {} };
     const ready: Extract<ThreadConnectionState, { tag: "ready" }> = {
       tag: "ready",
       threadId: id,
@@ -1240,7 +1400,7 @@ export class Thread {
       url,
       watch: { tag: "idle" },
       upload: null,
-      mounts: { tag: "checkouts", origin, checkouts: {} },
+      mounts,
     };
     this.#state = {
       tag: "active",
@@ -1250,18 +1410,19 @@ export class Thread {
     };
 
     this.#startRecordingPass(1, null, effects);
-    ready.mounts = {
-      tag: "checkouts",
-      origin,
-      checkouts: Object.fromEntries<CheckoutState>(
-        Object.entries(checkouts).map(([directory, checkout]) => [
-          directory,
-          "detach" in checkout
-            ? this.#startCheckoutDetach(id, directory, checkout.reference, 1, effects)
-            : { tag: "waiting", reference: checkout.reference, attempt: 1 },
-        ]),
-      ),
-    };
+    // Only a live agent can confirm which of its saved paths it still uses.
+    if (origin.tag === "subagent") {
+      this.#discoverCheckout(mounts, checkouts, 1, effects);
+      return;
+    }
+    mounts.checkouts = Object.fromEntries<CheckoutState>(
+      Object.entries(checkouts).map(([directory, checkout]) => [
+        directory,
+        "detach" in checkout
+          ? this.#startCheckoutDetach(id, directory, checkout.reference, 1, effects)
+          : { tag: "waiting", reference: checkout.reference, attempt: 1 },
+      ]),
+    );
   }
 
   #enterJoined(recording: JoinedRecording, effects: Effect[]): void {
@@ -1452,6 +1613,10 @@ export class Thread {
     const { checkouts } = this.#state.thread.mounts;
     const { reference } = checkout;
     const detaching = referenceToDetach(checkout);
+    if (error.code === "parent_files_off" && detaching === null && this.#state.thread.mounts.child?.tag === "located") {
+      delete checkouts[directory];
+      return;
+    }
     if (error.retryable) {
       const opId = this.#allocOp();
       checkouts[directory] =
@@ -1533,10 +1698,7 @@ export class Thread {
     const thread = this.#state.thread;
     const { mounts, watch } = thread;
     // Connecting a checkout requires fresh publication and worktree metadata from the watch.
-    const needed =
-      this.#watchRequested ||
-      (mounts.tag === "checkouts" &&
-        Object.values(mounts.checkouts).some(({ tag }) => tag === "waiting" || tag === "opening" || tag === "backoff"));
+    const needed = this.#watchRequested || (mounts.tag === "checkouts" && checkoutPending(mounts));
     if (needed && watch.tag === "idle") {
       this.#startWatch(1, effects);
     } else if (!needed && watch.tag !== "idle") {
@@ -1550,8 +1712,15 @@ export class Thread {
 
     const opId = this.#allocOp();
     const { mounts } = this.#state.thread;
-    const forkedFrom =
-      mounts.tag === "checkouts" && mounts.origin.tag === "fork" ? mounts.origin.fork.parentThreadId : null;
+    let forkedFrom = null;
+    if (mounts.tag === "checkouts") {
+      const { origin } = mounts;
+      if (origin.tag === "fork") {
+        forkedFrom = origin.fork.parentThreadId;
+      } else if (origin.tag === "subagent" && origin.fork) {
+        forkedFrom = origin.parentThreadId;
+      }
+    }
     this.#state.thread.watch = { tag: "connecting", opId, attempt };
     effects.push({
       tag: "watch_thread",
@@ -1596,7 +1765,7 @@ export function threadUrlOf(state: Readonly<ThreadState>): string | null {
 const BASE_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
 
-function backoffDelayMs(attempt: number): number {
+export function backoffDelayMs(attempt: number): number {
   return Math.min(BASE_BACKOFF_MS * 2 ** Math.max(0, attempt - 1), MAX_BACKOFF_MS);
 }
 
@@ -1610,7 +1779,29 @@ function cancelWatch(watch: WatchState, effects: Effect[]): void {
   }
 }
 
-function cancelCheckouts(checkouts: Readonly<Record<string, CheckoutState>>, effects: Effect[]): void {
+function checkoutPending({ child, checkouts }: Checkouts): boolean {
+  return (
+    child?.tag === "discovering" ||
+    child?.tag === "backoff" ||
+    Object.values(checkouts).some(({ tag }) => tag === "waiting" || tag === "opening" || tag === "backoff")
+  );
+}
+
+export function pendingShutdown(state: Readonly<ThreadState>): "checkout" | "recording" | null {
+  if (state.tag !== "active") return null;
+  const { thread } = state;
+  if (thread.tag !== "ready") return thread.origin.tag === "subagent" ? "checkout" : "recording";
+  if (thread.mounts.tag === "checkouts") {
+    if (thread.mounts.child?.tag === "closed") return null;
+    if (checkoutPending(thread.mounts)) return "checkout";
+  }
+  return thread.recording.tag === "recording" ? "recording" : null;
+}
+
+function cancelCheckouts({ child, checkouts }: Checkouts, effects: Effect[]): void {
+  if (child && "opId" in child) {
+    effects.push({ tag: "cancel", opId: child.opId });
+  }
   for (const checkout of Object.values(checkouts)) {
     if ("opId" in checkout) {
       effects.push({ tag: "cancel", opId: checkout.opId });
@@ -1630,7 +1821,8 @@ function referenceToDetach(checkout: CheckoutState): WorktreeRef | null {
     : null;
 }
 
-function savedCheckouts(checkouts: Readonly<Record<string, CheckoutState>>): Record<string, SavedCheckout> {
+function savedCheckouts({ child, checkouts }: Checkouts): Record<string, SavedCheckout> {
+  if (child && "previous" in child) return child.previous;
   return Object.fromEntries(
     Object.entries(checkouts).map(([directory, checkout]) => {
       const detaching = referenceToDetach(checkout);
@@ -1651,7 +1843,7 @@ function sharedRecordingOf({ producerId, cursor, thread }: Extract<ThreadState, 
       producerId,
       origin: thread.mounts.origin,
       cursor,
-      checkouts: savedCheckouts(thread.mounts.checkouts),
+      checkouts: savedCheckouts(thread.mounts),
     };
   }
   return {
@@ -1673,7 +1865,7 @@ export function parseSavedThreadState(value: unknown): Result<SavedThreadState, 
   if (value.mode !== "shared" && value.mode !== "joined") return err("invalid mode");
   if (!isNonEmptyString(value.producerId)) return err("invalid producerId");
 
-  const cursor = parseRecordingCursor(value.cursor);
+  const cursor = parseCursor(value.cursor);
   if (!cursor.ok) return cursor;
 
   if (value.mode === "joined") {
@@ -1743,6 +1935,15 @@ function parsePublication(value: unknown): Result<Publication, string> {
 
 function parseOrigin(value: unknown): Result<ThreadOrigin, string> {
   if (!isRecord(value)) return err("invalid origin");
+
+  if (value.tag === "subagent" && isNonEmptyString(value.parentThreadId) && isNonEmptyString(value.name)) {
+    const origin = { tag: "subagent" as const, parentThreadId: threadId(value.parentThreadId), name: value.name };
+    if (value.fork === null) return ok({ ...origin, fork: null });
+    if (!isRecord(value.fork) || !isNonEmptyString(value.fork.copiedThrough)) return err("invalid subagent fork");
+    const point = parseForkPoint(value.fork.point);
+    if (!point.ok) return point;
+    return ok({ ...origin, fork: { point: point.value, copiedThrough: entryId(value.fork.copiedThrough) } });
+  }
 
   if (value.tag === "root") {
     const publication = parsePublication(value.publication);
@@ -1830,10 +2031,11 @@ function parseBinding(binding: unknown): Result<ThreadBinding, string> {
   return err("invalid thread binding");
 }
 
-export function parseRecordingCursor(value: unknown): Result<RecordingCursor, string> {
+function parseCursor(value: unknown): Result<RecordingCursor, string> {
   if (!isRecord(value) || !isPositiveSafeInt(value.sequence)) return err("invalid cursor.sequence");
   const { entryId, sequence, turn } = value;
-  if (sequence === 1 ? entryId !== null : !isNonEmptyString(entryId)) return err("invalid cursor.entryId");
+  // Backfill can consume a local turn marker before sending the first record.
+  if (entryId === null ? sequence !== 1 : !isNonEmptyString(entryId)) return err("invalid cursor.entryId");
   if (turn === undefined) return ok({ entryId: entryId as string | null, sequence });
   if (!isRecord(turn) || !isNonEmptyString(turn.id) || !isPositiveSafeInt(turn.sequence) || turn.sequence > sequence)
     return err("invalid cursor.turn");

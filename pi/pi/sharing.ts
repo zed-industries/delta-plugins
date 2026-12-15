@@ -17,12 +17,12 @@ import { formatFailure, notify } from "./ui.ts";
 import type { RetryCommand } from "./ui.ts";
 
 export async function chooseDestination(
-  { args, findCheckout }: Extract<Effect, { tag: "choose_destination" }>,
+  { publication, findCheckout }: Extract<Effect, { tag: "choose_destination" }>,
   cli: DeltaCli,
   ctx: ExtensionContext,
   signal: AbortSignal,
 ): Promise<Extract<ThreadEvent, { tag: "choose_destination_result" }>["result"]> {
-  const choice = await choosePublication(args, cli, ctx, signal);
+  const choice = publication ? { ok: true as const, value: publication } : await choosePublication(cli, ctx, signal);
   if (!choice.ok) return choice;
   if (choice.value === null) return { ok: true, value: null };
 
@@ -34,7 +34,7 @@ export async function chooseDestination(
     } catch (error: unknown) {
       signal.throwIfAborted();
       const detail = error instanceof Error ? error.message : String(error);
-      notify(`Couldn't find the Git repository: ${detail}. Chat will still sync.`, "warning", ctx);
+      notify(`Couldn't find the Git repository: ${detail}. The conversation will still sync.`, "warning", ctx);
     }
   }
 
@@ -44,29 +44,29 @@ export async function chooseDestination(
   };
 }
 
-export function parseShareArgs(args: string): Result<Publication | null, string> {
-  const input = args.trim();
-  if (!input) return { ok: true, value: null };
-  const [organizationId, visibility, ...extra] = input.split(/\s+/);
+export function parseShareArgs(args: string): Result<{ publication: Publication | null; confirmed: boolean }, string> {
+  const tokens = args.match(/\S+/g) ?? [];
+  const positional = tokens.filter((token) => token !== "--yes" && token !== "-y");
+  const flags = tokens.length - positional.length;
+  const confirmed = flags === 1;
+  if (!positional.length && flags <= 1) return { ok: true, value: { publication: null, confirmed } };
+  const [organizationId, visibility] = positional;
   if (
     !organizationId?.startsWith("org_") ||
     (visibility !== "private" && visibility !== "organization") ||
-    extra.length
+    positional.length !== 2 ||
+    flags > 1
   ) {
-    return { ok: false, error: "Usage: /delta-share or /delta-share <org-id> <private|organization>" };
+    return { ok: false, error: "Usage: /delta-share [<org-id> <private|organization>] [--yes|-y]" };
   }
-  return { ok: true, value: { organizationId, organizationName: null, visibility } };
+  return { ok: true, value: { publication: { organizationId, organizationName: null, visibility }, confirmed } };
 }
 
 async function choosePublication(
-  args: string,
   cli: DeltaCli,
   ctx: ExtensionContext,
   signal: AbortSignal,
 ): Promise<Result<Publication | null, string>> {
-  const parsed = parseShareArgs(args);
-  if (!parsed.ok || parsed.value) return parsed;
-
   if (!ctx.hasUI) {
     return { ok: false, error: "Run /delta-share <org-id> <private|organization> when Pi has no interactive UI." };
   }
@@ -254,16 +254,36 @@ export async function readRepositorySettings(
   const root = await repositoryRoot(cwd, signal);
   if (root === null) return null;
 
+  return settingsAtRoot(root);
+}
+
+export async function settingsAtRoot(root: string) {
   const path = join(root, SETTINGS_PATH);
   return { root, path, settings: await readSettings(path) };
+}
+
+export async function gitCheckout(cwd: string, signal: AbortSignal) {
+  let output: string;
+  try {
+    output = await git(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], signal);
+  } catch (error) {
+    if (outsideRepository(error)) return null;
+    throw error;
+  }
+  const [top, common, extra] = output.split(/\r?\n/);
+  if (!top || !common || extra !== undefined) throw new Error("Git didn't identify the repository Pi is using.");
+  return { root: await realpath(top), common: await realpath(common) };
+}
+
+function outsideRepository(error: unknown) {
+  return error instanceof Error && /not a git repository|must be run in a work tree/.test(error.message);
 }
 
 export async function repositoryRoot(cwd: string, signal?: AbortSignal): Promise<string | null> {
   try {
     return await realpath(await git(cwd, ["rev-parse", "--show-toplevel"], signal));
   } catch (error: unknown) {
-    if (isMissing(error)) return null;
-    if (error instanceof Error && /not a git repository|must be run in a work tree/.test(error.message)) return null;
+    if (isMissing(error) || outsideRepository(error)) return null;
     throw error;
   }
 }
@@ -272,7 +292,7 @@ async function readSettings(path: string): Promise<Record<string, unknown>> {
   try {
     return parseProjectSettings(await readOptionalFile(path));
   } catch (error: unknown) {
-    throw new Error(`could not read ${SETTINGS_PATH}: ${error instanceof Error ? error.message : String(error)}`, {
+    throw new Error(`Couldn't read ${path}: ${error instanceof Error ? error.message : String(error)}`, {
       cause: error,
     });
   }
@@ -280,7 +300,7 @@ async function readSettings(path: string): Promise<Record<string, unknown>> {
 
 async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
   const { stdout } = await execute("git", args, { cwd, env: { ...process.env, LC_ALL: "C" }, timeout: 5_000, signal });
-  return stdout.trimEnd();
+  return stdout.replace(/\r?\n$/, "");
 }
 
 async function readOptionalFile(path: string): Promise<string | undefined> {

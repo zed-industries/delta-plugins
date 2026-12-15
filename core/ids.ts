@@ -7,6 +7,11 @@ export type EntryId = Brand<string, "EntryId">;
 export type ThreadId = Brand<string, "ThreadId">;
 export type ProducerId = Brand<string, "ProducerId">;
 export type WorktreeRef = Brand<string, "WorktreeRef">;
+export type LeaseId = Brand<string, "LeaseId">;
+
+export function leaseId(value: string): LeaseId {
+  return value as LeaseId;
+}
 
 export function opId(value: number): OpId {
   return value as OpId;

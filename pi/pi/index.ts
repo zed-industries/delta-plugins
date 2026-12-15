@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -10,13 +11,15 @@ import { producerId } from "../../core/ids.ts";
 import { DeltaCli } from "../../core/runtime/cli.ts";
 import type { MountedThread, ProcessOutput, RunProcessOptions } from "../../core/runtime/cli.ts";
 import { CliSetup } from "../../core/runtime/setup.ts";
-import { importChildMessages } from "./children.ts";
+import { checkUpdate, installUpdate } from "../../core/runtime/update.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 import { DeltaPiSession } from "./session.ts";
-import { sessionStatePath, writeSessionState } from "./session-state.ts";
+import { readSessionState, sessionStatePath, writeSessionState } from "./session-state.ts";
 import { parseShareArgs, repositoryPublication, repositoryRoot, setupRepository } from "./sharing.ts";
-import { prepareJoinedResume, releaseJoinedCheckouts } from "./thread.ts";
+import { observeLaunch } from "./subagent-launches.ts";
+import { hasIndependentOrigin, watchParentSync } from "./subagents.ts";
+import { prepareJoinedResume, readSessionHeader, releaseJoinedCheckouts } from "./thread.ts";
 import type { DeltaPiThread } from "./thread.ts";
 import { copyThreadLink, formatFailure, notify, notifyNotice, renderRemoteMessage, showSetupProgress } from "./ui.ts";
 
@@ -29,17 +32,86 @@ export default function delta(pi: ExtensionAPI): void {
     resolveExecutable: () => setup.resolve(),
   });
 
-  // The launcher records. A resumed child only reads Delta into its own context.
-  if (process.env.PI_SUBAGENT_CHILD === "1") {
-    pi.on("session_start", (_event, ctx) => importChildMessages(cli, pi, ctx));
-    return;
-  }
-
   let session: DeltaPiSession | null = null;
+  let child: { controller: AbortController; ready: Promise<void> } | null = null;
+  const launches = new Map<string, Set<string>>();
+  let unsubscribe: (() => void) | undefined;
   const currentThread = () => session?.current ?? null;
   let pendingAutomaticShare: DeltaPiThread | null = null;
   let joining = false;
   let preparing: AbortController | null = null;
+  let updateCheck: AbortController | null = null;
+  let updating = false;
+  let updateView = new AbortController();
+
+  function showUpdate(ctx: ExtensionContext, message?: string) {
+    ctx.ui.setWidget("delta-update", message ? [`◌ Delta · ${message}`] : undefined, { placement: "aboveEditor" });
+  }
+
+  async function checkAtStartup(ctx: ExtensionContext) {
+    const controller = new AbortController();
+    updateCheck = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    try {
+      const path = await setup.resolve();
+      if (!path || signal.aborted) return;
+      const version = await checkUpdate(runProcess, path, "pi", signal);
+      if (version && !signal.aborted) {
+        session?.setUpdateAvailable(true, ctx);
+      }
+    } catch {
+      // An optional check must never interrupt a prompt or trigger installation.
+    }
+  }
+
+  async function updateDelta(ctx: ExtensionContext) {
+    if (updating || preparing) {
+      notify("Delta setup or an update is already in progress.", "info", ctx);
+      return;
+    }
+    updateCheck?.abort();
+    session?.setUpdateAvailable(false, ctx);
+    updating = true;
+    const { signal } = updateView;
+    const progress = (message?: string) => {
+      if (!signal.aborted) {
+        showUpdate(ctx, message);
+      }
+    };
+    try {
+      progress("Checking for updates…");
+      const path = await setup.resolve();
+      if (signal.aborted) return;
+      if (!path) throw new Error("Run /delta-login to install Delta first.");
+      const result = await installUpdate(runProcess, path, "pi", process.platform === "win32", progress);
+      if (signal.aborted) return;
+      switch (result.tag) {
+        case "current":
+          notify(`Version ${result.version} is already up to date.`, "info", ctx);
+          break;
+        case "updated":
+          notify(
+            `Updated to ${result.version}.${result.restart ? " Restart Windows to finish installation." : ""}`,
+            "info",
+            ctx,
+          );
+          break;
+        case "unsupported":
+          notify(result.message, "warning", ctx);
+          break;
+        case "available":
+          notify(`Version ${result.version} is available but wasn't installed.`, "warning", ctx);
+          break;
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        notify(`Couldn't update Delta. ${error instanceof Error ? error.message : String(error)}`, "error", ctx);
+      }
+    } finally {
+      updating = false;
+      progress();
+    }
+  }
 
   async function prepare(ctx: ExtensionContext): Promise<boolean> {
     if (!ctx.hasUI) return true;
@@ -47,6 +119,10 @@ export default function delta(pi: ExtensionAPI): void {
   }
 
   async function runSetup(ctx: ExtensionContext, action: CliSetup["prepare"]): Promise<boolean> {
+    if (updating) {
+      notify("Delta is updating. Try again when it finishes.", "info", ctx);
+      return false;
+    }
     if (preparing) {
       notify("Delta setup is already in progress. Run /delta-pause to stop waiting.", "info", ctx);
       return false;
@@ -119,12 +195,102 @@ export default function delta(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (event, ctx) => {
+    updateView = new AbortController();
+    launches.clear();
     cancelSetup();
     pendingAutomaticShare = null;
+    unsubscribe?.();
+    const complete = pi.events.on("subagent:async-complete", () => session?.backfillSubagents(ctx));
+    const terminal = pi.events.on("subagent:process-terminal", () => session?.backfillSubagents(ctx));
+    unsubscribe = () => {
+      complete();
+      terminal();
+    };
+    child?.controller.abort();
+    child = null;
     await session?.close(ctx);
     session = null;
-    const forked = event.reason === "fork" || (event.reason === "startup" && process.argv.includes("--fork"));
+    const parent = ctx.sessionManager.getHeader()?.parentSession;
+    const file = ctx.sessionManager.getSessionFile();
+    let forked = event.reason === "fork";
+    if (parent && file && !forked) {
+      // Foreground children share the parent's argv. Only honor --fork for
+      // the session it actually names, not for every descendant.
+      const index = process.argv.indexOf("--fork");
+      const target = index >= 0 && event.reason === "startup" ? process.argv[index + 1] : undefined;
+      if (target) {
+        forked =
+          resolve(target) === resolve(parent) || (await readSessionHeader(parent))?.id.startsWith(target) === true;
+      }
+    }
+    if (parent && file && !forked) {
+      let saved;
+      try {
+        saved = await readSessionState(producerId(ctx.sessionManager.getSessionId()));
+      } catch (error) {
+        reportError(ctx, error);
+        return;
+      }
+      if (hasIndependentOrigin(saved)) {
+        session = await DeltaPiSession.start(cli, pi, ctx, false);
+        return;
+      }
+      const controller = new AbortController();
+      const { signal } = controller;
+      let ready!: () => void;
+      child = {
+        controller,
+        ready: new Promise<void>((resolve) => {
+          ready = resolve;
+        }),
+      };
+      const discovery = watchParentSync(
+        parent,
+        file,
+        ctx.sessionManager.getEntries(),
+        signal,
+        async (origin, parents) => {
+          if (signal.aborted) return;
+          if (!origin) {
+            ready();
+            const previous = session;
+            session = null;
+            previous?.finishTurn(true, ctx);
+            await previous?.close(ctx);
+            return;
+          }
+          if (session) return;
+          const opened = await DeltaPiSession.start(cli, pi, ctx, false, origin, parents);
+          if (signal.aborted) {
+            await opened?.close(ctx);
+            return;
+          }
+          session = opened;
+          ready();
+          if (!ctx.isIdle()) {
+            opened?.startTurn(ctx);
+          }
+        },
+        (error) =>
+          notify(
+            `Couldn't sync this subagent with its parent session. ${error instanceof Error ? error.message : String(error)}`,
+            "warning",
+            ctx,
+          ),
+      );
+      pi.events.emit("subagent:acknowledge-extension", { id: "delta" });
+      // A new child can catch up from Pi. Only a resume needs a chance
+      // to receive collaborator messages before its first model request.
+      if (saved?.root) {
+        await Promise.race([discovery, sleep(1500, undefined, { ref: false })]);
+      }
+      return;
+    }
+    if (!parent && process.env.PI_SUBAGENT_RUNNER_PID === String(process.pid)) return;
     session = await DeltaPiSession.start(cli, pi, ctx, forked);
+    if (session && ctx.hasUI && !parent && event.reason === "startup" && !updateCheck && !updating) {
+      void checkAtStartup(ctx);
+    }
     const thread = currentThread();
 
     const { reason } = event;
@@ -170,9 +336,23 @@ export default function delta(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    updateCheck?.abort();
+    updateView.abort();
+    if (ctx.hasUI) {
+      showUpdate(ctx);
+    }
+    launches.clear();
     cancelSetup();
     pendingAutomaticShare = null;
-    await session?.close(ctx);
+    unsubscribe?.();
+    // pi-subagents may delete the checkout after five seconds in session_shutdown.
+    const deadline = performance.now() + 4500;
+    if (child) {
+      await Promise.race([child.ready, sleep(600, undefined, { ref: false })]);
+      child.controller.abort();
+      await session?.flushChildTurns(deadline);
+    }
+    await session?.close(ctx, deadline);
     session = null;
   });
 
@@ -186,34 +366,69 @@ export default function delta(pi: ExtensionAPI): void {
     if (event.parentToolCallId === undefined) {
       session?.startEditCapture(event.toolCallId, event.toolName);
     }
-    if (event.toolName === "subagent" || event.toolName === "subagent_resume") {
-      session?.startChild(event.toolCallId, ctx);
-    }
-  });
-  pi.on("tool_execution_update", (event, ctx) => {
-    if (event.toolName === "subagent") {
-      session?.observeChild(event.toolCallId, event.partialResult, false, ctx);
-    }
   });
   pi.on("tool_execution_end", (event, ctx) => {
     session?.stopEditCapture(event.toolCallId);
-    if (event.toolName === "subagent" || event.toolName === "subagent_resume") {
-      session?.observeChild(event.toolCallId, event.result, true, ctx);
+    if (event.toolName === "subagent") {
+      launches.delete(event.toolCallId);
+      session?.setPendingAgents(event.toolCallId, [], ctx);
     }
   });
-  pi.on("turn_end", recordSavedMessages);
+  pi.on("tool_execution_update", (event, ctx) => {
+    if (event.toolName !== "subagent") return;
+    try {
+      const seen = launches.get(event.toolCallId) ?? new Set<string>();
+      launches.set(event.toolCallId, seen);
+      const pending = observeLaunch(pi, event.toolCallId, event.partialResult, seen);
+      session?.setPendingAgents(event.toolCallId, pending, ctx);
+    } catch (error) {
+      reportError(ctx, error);
+    }
+  });
+  pi.on("turn_end", (event, ctx) => {
+    recordSavedMessages(event, ctx);
+    if (event.toolResults.some((result) => result.toolName === "subagent")) {
+      session?.backfillSubagents(ctx);
+    }
+  });
   pi.on("agent_start", (_event, ctx) => session?.startTurn(ctx));
-  pi.on("agent_settled", (event, ctx) => session?.finishTurn(event.aborted, ctx));
+  pi.on("agent_settled", (event, ctx) => {
+    launches.clear();
+    session?.finishTurn(event.aborted, ctx);
+  });
   pi.on("session_tree", (event, ctx) => session?.select(ctx, event.oldLeafId));
   pi.on("session_info_changed", recordSavedMessages);
 
-  // TODO: Add /delta-unshare, /delta-invite, /delta-org, and /delta-update.
+  // TODO: Add /delta-unshare, /delta-invite, and /delta-org.
   pi.registerCommand("delta-share", {
-    description: "Sync this Pi session and its Git repository to Delta",
-    handler: (args, ctx) => {
+    description: "Share this session and its files with Delta",
+    handler: async (input, ctx) => {
+      const parsed = parseShareArgs(input);
+      if (!parsed.ok) {
+        notify(parsed.error, "error", ctx);
+        return;
+      }
       pendingAutomaticShare = null;
+      if (child && !session) {
+        // A reopened, unshared Pi fork can have a parent header but no
+        // launch record. Only an explicit share may start a new root.
+        const id = producerId(ctx.sessionManager.getSessionId());
+        try {
+          if (await readSessionState(id)) {
+            notify("This subagent syncs with its parent session.", "info", ctx);
+            return;
+          }
+        } catch (error) {
+          reportError(ctx, error);
+          return;
+        }
+        if (session || !child || ctx.sessionManager.getSessionId() !== id) return;
+        child.controller.abort();
+        child = null;
+        session = await DeltaPiSession.start(cli, pi, ctx, false);
+      }
       const thread = currentThread();
-      if (thread === null) return Promise.resolve();
+      if (thread === null) return;
 
       if (!ctx.sessionManager.getSessionFile()) {
         notify(
@@ -221,16 +436,16 @@ export default function delta(pi: ExtensionAPI): void {
           "error",
           ctx,
         );
-        return Promise.resolve();
+        return;
       }
 
       const share = () =>
         thread.dispatch(
-          { tag: "choose_destination", producerId: producerId(ctx.sessionManager.getSessionId()), args },
+          { tag: "choose_destination", producerId: producerId(ctx.sessionManager.getSessionId()), ...parsed.value },
           ctx,
         );
-      const plan = thread.planShare(!!args.trim());
-      if (!plan.ok || !parseShareArgs(args).ok) {
+      const plan = thread.planShare(parsed.value.publication !== null);
+      if (!plan.ok) {
         share();
         return Promise.resolve();
       }
@@ -351,6 +566,17 @@ export default function delta(pi: ExtensionAPI): void {
           ]);
         }
       }
+    },
+  });
+
+  pi.registerCommand("delta-update", {
+    description: "Update the Delta app and CLI",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        notify("Open Pi interactively to update Delta.", "warning", ctx);
+        return;
+      }
+      void updateDelta(ctx);
     },
   });
 
@@ -594,6 +820,9 @@ function runProcess(argv: string[], options: RunProcessOptions): Promise<Process
         resolve({ tag: "failed", reason: stderr.trim() || error.message });
       },
     );
+    if (options.onStderrLine && child.stderr) {
+      createInterface({ input: child.stderr }).on("line", options.onStderrLine);
+    }
     if (child.stdin !== null) {
       // A cancelled or early-exiting CLI can close the pipe before the write finishes.
       child.stdin.on("error", () => {}); // Use execFile's exit result and any CLI error envelope.

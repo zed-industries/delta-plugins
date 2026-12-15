@@ -7,10 +7,27 @@ import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ProducerId } from "../../core/ids.ts";
 import { isRecord } from "../../core/json.ts";
 import { parseSavedSessionState } from "../../core/session.ts";
-import type { SavedSessionState } from "../../core/session.ts";
+import type { BranchRef, SavedSessionState } from "../../core/session.ts";
+
+export function activeParent(state: SavedSessionState | undefined, ref: BranchRef) {
+  if (state?.root?.tag !== "active") return null;
+  const thread = ref.tag === "root" ? state.root : state.forks[ref.firstEntry];
+  if (thread?.tag !== "active") return null;
+  const owner =
+    thread.mode === "shared" && thread.origin.tag === "fork" && !thread.origin.fork.withoutWorktrees
+      ? state.root
+      : thread;
+  return { thread, checkouts: owner.mode === "shared" ? owner.checkouts : {} };
+}
 
 export function sessionStatePath(root: ProducerId): string {
   return join(getAgentDir(), "delta", "sessions", `${encodeURIComponent(root)}.json`);
+}
+
+// A wakeup, not a second copy of the policy. Readers always consult the
+// atomic session file, including after a crash between these two writes.
+export function syncSignalPath(root: ProducerId): string {
+  return join(getAgentDir(), "delta", `${encodeURIComponent(root)}.sync`);
 }
 
 export async function tryLockSession(root: ProducerId): Promise<FileHandle | null> {
@@ -38,22 +55,40 @@ export async function readSessionState(root: ProducerId): Promise<SavedSessionSt
     if (isRecord(error) && error.code === "ENOENT") return undefined;
     throw error;
   }
-  const saved = parseSavedSessionState(root, JSON.parse(raw) as unknown);
-  if (saved === null) throw new Error("The saved Delta session state is invalid.");
+  let saved;
+  try {
+    saved = parseSavedSessionState(root, JSON.parse(raw) as unknown);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    saved = null;
+  }
+  if (saved === null) throw new Error("Delta's saved sync state is invalid. The conversation is still in Pi.");
   return saved;
 }
 
-export async function writeSessionState(root: ProducerId, state: SavedSessionState): Promise<void> {
-  await writeStateFile(sessionStatePath(root), state);
-}
+export async function writeSessionState(
+  root: ProducerId,
+  state: SavedSessionState,
+  wakeChildren = true,
+  lastPersistedJson?: string,
+): Promise<string> {
+  const json = `${JSON.stringify(state)}\n`;
+  if (!wakeChildren && json === lastPersistedJson) return json;
 
-export async function writeStateFile(path: string, value: unknown): Promise<void> {
-  const json = `${JSON.stringify(value)}\n`;
+  const path = sessionStatePath(root);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temp, json, { flag: "wx", mode: 0o600 });
     await rename(temp, path);
+    if (wakeChildren) {
+      const signal = syncSignalPath(root);
+      // Never follow a pre-existing link when publishing a wakeup.
+      await writeFile(temp, "", { flag: "wx", mode: 0o600 })
+        .then(() => rename(temp, signal))
+        .catch(() => unlink(temp).catch(() => {}));
+    }
+    return json;
   } catch (error: unknown) {
     await unlink(temp).catch(() => {});
     throw error;

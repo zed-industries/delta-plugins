@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, test } from "vitest";
-import { worktreeRef } from "../ids.ts";
+import { leaseId, worktreeRef } from "../ids.ts";
+import { pendingShutdown } from "../thread.ts";
 import { opId, producerId, Thread, threadId } from "../index.ts";
 import type { Effect, OpId, ThreadEvent, ThreadId, ThreadState, Visibility } from "../index.ts";
 
@@ -98,7 +99,7 @@ function statePublication(state: ThreadState) {
 }
 
 describe("Thread lifecycle", () => {
-  test.each([3, 4])("pause ends local turn recording before flushing an acknowledged start (cursor %i)", (sequence) => {
+  test.each([3, 4])("pause closes a claimed turn even if its receipt is missing (cursor %i)", (sequence) => {
     const cursor = { entryId: "entry", sequence, turn: { id: "local-run", sequence: 3 } };
     const restored = Thread.restore(
       { tag: "active", mode: "joined", producerId: "pi", threadId: "t", url: null, owner: "owner", cursor },
@@ -110,11 +111,7 @@ describe("Thread lifecycle", () => {
     const { effects } = session.step({ tag: "pause" });
     const [end, finish, ...remaining] = effects.filter((effect) => effect.tag !== "cancel");
     expect(end).toEqual({ tag: "end_turn_recording" });
-    if (sequence === 4) {
-      expect(finish).toMatchObject({ tag: "finish_recorded_turn", threadId: "t", producerId: "pi", cursor });
-    } else {
-      expect(finish).toBeUndefined();
-    }
+    expect(finish).toMatchObject({ tag: "finish_recorded_turn", threadId: "t", producerId: "pi", cursor });
     expect(remaining).toEqual([]);
   });
 
@@ -160,7 +157,12 @@ describe("Thread lifecycle", () => {
     const restored = Thread.restore(saved, { now: () => 0 });
     if (!restored.ok) throw new Error(restored.error);
     const { thread: session } = restored.value;
-    const choose = { tag: "choose_destination", producerId: saved.producerId, args: "" } as const;
+    const choose = {
+      tag: "choose_destination",
+      producerId: saved.producerId,
+      publication: null,
+      confirmed: false,
+    } as const;
     const [first] = session.step(choose).effects;
     if (first?.tag !== "choose_destination") throw new Error("expected a destination choice");
     expect(session.toSavedState()).toEqual(saved);
@@ -252,16 +254,172 @@ describe("Thread lifecycle", () => {
     if (watch === undefined) throw new Error("expected a watch to start on restore");
     expect(session.step({ tag: "resume" })).toEqual({ effects: [], notices: [{ tag: "already_syncing" }] });
 
-    session.step({
+    const stopped = session.step({
       tag: "thread_watch_ended",
       opId: watch.opId,
       error: { code: "not_visible", reason: "Access changed", retryable: false },
     });
+    expect(stopped.notices).toEqual([
+      { tag: "activity_failed", error: { code: "not_visible", reason: "Access changed" } },
+    ]);
     expect(session.isSyncing).toBe(true);
     expect(session.step({ tag: "resume" })).toEqual({
       effects: [expect.objectContaining({ tag: "watch_thread", threadId: "thread" })],
       notices: [],
     });
+  });
+
+  test("a child retries discovery without restoring a stale directory or releasing another mount", () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom("retry", "pause", "pause_backoff", "restart"), { maxLength: 12 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom("opening", "attaching", "mounted", "paused"),
+        outcomeArb,
+        (failures, shared, samePath, watchFirst, stopAt, outcome) => {
+          const directory = "/live";
+          const reference = worktreeRef("worktree#t=1");
+          const error = { code: "io", reason: "busy", retryable: true };
+          let now = 0;
+          const restore = (saved: unknown) => {
+            const result = Thread.restore(saved, { now: () => now });
+            if (!result.ok) throw new Error(result.error);
+            return result.value;
+          };
+          let { thread, effects } = restore({
+            tag: "active",
+            mode: "shared",
+            producerId: "child",
+            origin: { tag: "subagent", parentThreadId: "parent", name: "worker", fork: null },
+            binding: { tag: "accepted", threadId: "thread", url: null },
+            cursor: { sequence: 1, entryId: null },
+            checkouts: { [samePath ? directory : "/deleted"]: { reference } },
+          });
+          const initial = thread.toSavedState();
+          const begin = (steps: Effect[]) => {
+            const watch = steps.find((e) => e.tag === "watch_thread")!;
+            const recording = steps.find((e) => e.tag === "record_messages")!;
+            thread.step({
+              tag: "record_messages_result",
+              opId: recording.opId,
+              cursor: recording.cursor,
+              needsAnotherPass: false,
+              result: { ok: true, value: undefined },
+            });
+            const live = () => {
+              thread.step({ tag: "thread_watch_update", opId: watch.opId, update: { tag: "live" } });
+              thread.step({
+                tag: "thread_watch_update",
+                opId: watch.opId,
+                update: { tag: "publication", publication: { organizationId: "org", visibility: "private" } },
+              });
+              return thread.step({
+                tag: "thread_watch_update",
+                opId: watch.opId,
+                update: { tag: "worktrees", worktrees: [] },
+              }).effects;
+            };
+            if (watchFirst) {
+              expect(live()).toEqual([]);
+            }
+            return { live, discover: steps.find((e) => e.tag === "discover_checkout")! };
+          };
+          let { live, discover } = begin(effects);
+          for (const fault of failures) {
+            expect(pendingShutdown(thread.state)).toBe("checkout");
+            expect(thread.toSavedState()).toEqual(initial);
+            if (fault === "restart") {
+              ({ thread, effects } = restore(JSON.parse(JSON.stringify(thread.toSavedState()))));
+              ({ live, discover } = begin(effects));
+              continue;
+            }
+            const stale: ThreadEvent = {
+              tag: "discover_checkout_result",
+              opId: discover.opId,
+              result: { ok: true, value: { directory: "/deleted", shared: false } },
+            };
+            let cancel = discover.opId;
+            if (fault !== "pause") {
+              const [timer] = thread.step({
+                tag: "discover_checkout_result",
+                opId: discover.opId,
+                result: { ok: false, error },
+              }).effects;
+              if (timer?.tag !== "schedule_timer") throw new Error("missing discovery retry");
+              expect(timer.at - now).toBeGreaterThan(0);
+              expect(timer.at - now).toBeLessThanOrEqual(30000);
+              now = timer.at;
+              if (fault === "retry") {
+                discover = thread.step(timer.event).effects.find((e) => e.tag === "discover_checkout")!;
+                expect(thread.step(timer.event).effects).toEqual([]);
+                expect(thread.step(stale).effects).toEqual([]);
+                continue;
+              }
+              cancel = timer.opId;
+            }
+            expect(thread.step({ tag: "pause" }).effects).toContainEqual({ tag: "cancel", opId: cancel });
+            expect(pendingShutdown(thread.state)).toBeNull();
+            ({ live, discover } = begin(thread.step({ tag: "resume" }).effects));
+            expect(thread.step(stale).effects).toEqual([]);
+          }
+          const located = thread.step({
+            tag: "discover_checkout_result",
+            opId: discover.opId,
+            result: { ok: true, value: { directory, shared } },
+          });
+          let [open] = watchFirst ? located.effects : live();
+          if (open?.tag !== "connect_checkout") throw new Error("not connected after recovery");
+          expect(open.checkout).toEqual({ directory, reference: samePath ? reference : null });
+          if (!samePath) {
+            [open] = thread.step({
+              tag: "connect_checkout_result",
+              directory,
+              opId: open.opId,
+              result: { ok: true, value: reference },
+            }).effects;
+          }
+          if (open?.tag !== "connect_checkout") throw new Error("missing mount");
+          const opId = open.opId;
+          const id = leaseId("live-lease");
+          thread.step({ tag: "checkout_lease", opId: discover.opId, directory, leaseId: leaseId("stale") });
+          if (stopAt !== "opening") {
+            thread.step({ tag: "checkout_lease", opId, directory, leaseId: id });
+          }
+          if (stopAt === "mounted") {
+            thread.step({ tag: "connect_checkout_result", directory, opId, result: { ok: true, value: reference } });
+          }
+          if (stopAt === "paused") {
+            thread.step({ tag: "pause" });
+          }
+          expect(pendingShutdown(thread.state)).toBe(
+            stopAt === "opening" || stopAt === "attaching" ? "checkout" : null,
+          );
+          const saved = thread.toSavedState();
+          expect(JSON.stringify(saved)).not.toContain(id);
+          const release = !shared && (stopAt === "attaching" || stopAt === "mounted");
+          const { effects: closing, notices } = thread.step({ tag: "close" });
+          expect(pendingShutdown(thread.state)).toBeNull();
+          expect(notices).toEqual(
+            !shared && (stopAt === "opening" || stopAt === "attaching") ? [{ tag: "checkout_incomplete" }] : [],
+          );
+          const releaseId = closing.find((e) => e.tag === "release_checkout")?.opId;
+          expect(closing).toEqual(release ? [{ tag: "release_checkout", opId: releaseId, leaseId: id }] : []);
+          expect(thread.step({ tag: "checkout_mount_ended", directory, opId, error }).effects).toEqual([]);
+          expect(thread.step({ tag: "close" }).effects).toEqual([]);
+          const result =
+            outcome === "transient" ? { ok: false as const, error } : { ok: true as const, value: outcome === "ok" };
+          const receipt: ThreadEvent = { tag: "release_checkout_result", opId: releaseId ?? opId, result };
+          expect(thread.step({ ...receipt, opId: discover.opId }).notices).toEqual([]);
+          expect(thread.step(receipt).notices.map((n) => n.tag)).toEqual(
+            release && outcome !== "ok" ? ["checkout_release_failed"] : [],
+          );
+          expect(thread.step(receipt).notices).toEqual([]);
+          expect(thread.toSavedState()).toEqual(saved);
+        },
+      ),
+    );
   });
 
   test("a background checkout can recover without keeping a watch open after mounting", () => {
@@ -520,6 +678,8 @@ describe("Thread lifecycle", () => {
                 break;
 
               case "choose_destination":
+              case "discover_checkout":
+              case "release_checkout":
               case "mount_thread":
               case "release_thread_checkouts":
                 throw new Error(`unexpected effect in the shared session property: ${effect.tag}`);
@@ -1161,6 +1321,8 @@ describe("Thread lifecycle", () => {
 
               case "choose_destination":
               case "create_thread":
+              case "discover_checkout":
+              case "release_checkout":
               case "connect_checkout":
               case "detach_checkout":
                 throw new Error(`joined session should not emit ${effect.tag}`);

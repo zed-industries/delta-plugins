@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { CustomMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { getCapabilities, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
+import { getCapabilities, hyperlink, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
 import { opId, producerId, Thread, threadId } from "../../core/index.ts";
 import type { Failure, Publication, ReadyMounts, ThreadMountState } from "../../core/index.ts";
@@ -518,7 +518,7 @@ describe("Delta Pi status bar and failure copy", () => {
     });
     expect(renderStatusBar(session.state, plainTheme)).toEqual([
       "✕ Delta · Organization · Stopped syncing",
-      "Delta and the Pi plugin are out of sync. Update Delta, then run /delta-resume.",
+      "Run /delta-update to update Delta, then run /delta-resume.",
     ]);
 
     const resumed = session.step({ tag: "resume" });
@@ -529,11 +529,11 @@ describe("Delta Pi status bar and failure copy", () => {
   test.each<{ checkouts: Extract<ReadyMounts, { tag: "checkouts" }>["checkouts"]; status: string }>([
     {
       checkouts: { "/repo": { tag: "waiting", reference: null, attempt: 1 } },
-      status: "Starting repository sync",
+      status: "Starting file sync",
     },
     {
       checkouts: { "/repo": { tag: "opening", reference: null, opId: opId(2), attempt: 1 } },
-      status: "Starting repository sync",
+      status: "Starting file sync",
     },
     {
       checkouts: {
@@ -544,7 +544,7 @@ describe("Delta Pi status bar and failure copy", () => {
     },
     {
       checkouts: { "/repo": { tag: "backoff", reference: null, opId: opId(2), attempt: 1 } },
-      status: "Retrying repository sync",
+      status: "Retrying file sync",
     },
     {
       checkouts: {
@@ -555,14 +555,14 @@ describe("Delta Pi status bar and failure copy", () => {
     },
     {
       checkouts: { "/repo": { tag: "blocked", reference: null } },
-      status: "Repository not syncing",
+      status: "Files not syncing",
     },
     {
       checkouts: {
         "/work/delta": { tag: "blocked", reference: null },
         "/work/pi": { tag: "blocked", reference: null },
       },
-      status: "Repositories not syncing",
+      status: "Files not syncing",
     },
     {
       checkouts: {
@@ -621,7 +621,7 @@ describe("Delta Pi status bar and failure copy", () => {
       mount: { tag: "mounting", opId: opId(2), attempt: 1 },
       publication: null,
       worktrees: null,
-      expected: "● Delta · Starting repository sync",
+      expected: "● Delta · Starting file sync",
     },
     {
       mount: { tag: "mounted", opId: opId(2), worktrees: [{ reference: worktreeRef("w"), directory: "/repo" }] },
@@ -639,13 +639,13 @@ describe("Delta Pi status bar and failure copy", () => {
       mount: { tag: "backoff", opId: opId(2), attempt: 1 },
       publication: null,
       worktrees: null,
-      expected: "● Delta · Retrying repository sync",
+      expected: "● Delta · Retrying file sync",
     },
     {
       mount: { tag: "blocked" },
       publication: null,
       worktrees: null,
-      expected: "● Delta · Repository not syncing",
+      expected: "● Delta · Files not syncing",
     },
   ])("shows $expected for joined thread mount state", ({ mount, publication, worktrees, expected }) => {
     const lines = renderStatusBar(
@@ -762,7 +762,24 @@ describe("Delta Pi status bar and failure copy", () => {
         alt: false,
         ctrl: false,
       });
-    bar.update(session.state, true);
+    const setup = hyperlink(
+      "(record live)",
+      "https://github.com/zed-industries/delta-plugins/blob/main/pi/README.md#record-subagents-live",
+    );
+    bar.update(session.state, { pendingAgents: ["scout"], updateAvailable: true });
+    expect(bar.render(78)).toEqual([
+      ` ● Delta · Acme · Syncing (conversation) · Update available`.padEnd(68) + "Copy link ",
+      `   scout syncs on exit ${setup}`,
+    ]);
+    expect(bar.render(53)).toEqual([
+      ` ● Delta · Acme · Syncing (conversation)`.padEnd(43) + "Copy link ",
+      `   scout syncs on exit ${setup}`,
+    ]);
+    bar.update(session.state, { pendingAgents: ["scout", "worker"] });
+    expect(bar.render(120)[1]).toContain(`2 subagents sync on exit ${setup}`);
+    bar.update(session.state, { retryingAgents: ["scout"] });
+    expect(bar.render(120)[0]).toContain("Retrying sync for scout");
+    bar.update(session.state, { browsingHistory: true });
     const status = " ● Delta · Acme · Syncing (conversation) · Prompt here to fork";
     expect(bar.render(100)).toEqual([status.padEnd(90) + "Copy link "]);
     for (const width of [100, 48, 24]) {
@@ -787,6 +804,18 @@ describe("Delta Pi status bar and failure copy", () => {
     expect(bar.render(100)).toEqual([status.padEnd(99 - url.length) + url + " "]);
     expect(mouse("press", 95, 0, 100)).toBeUndefined();
     expect(bar.render(24).every((line) => visibleWidth(line) <= 24)).toBe(true);
+  });
+
+  test("offers interactive recovery without telling a subagent to change its audience", () => {
+    const auth = { code: "authentication_required", reason: "signed out" };
+    expect(formatFailure(auth, "/delta-resume", { subagent: true })).toContain("/delta-login, then run /delta-resume");
+    expect(formatFailure(auth, "/delta-resume", { subagent: true, interactive: false })).not.toContain("/delta-");
+    expect(
+      formatFailure({ code: "organization_not_member", reason: "denied" }, null, { subagent: true }),
+    ).not.toContain("/delta-share");
+    expect(formatFailure({ code: "missing_lease", reason: "old" }, null, { subagent: true })).toContain(
+      "/delta-update",
+    );
   });
 
   test("formats known failure codes without raw codes", () => {

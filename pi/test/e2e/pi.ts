@@ -19,18 +19,19 @@ export type PiHandle = {
 
 export type StartPiOptions = {
   dir: string;
+  profile?: string;
   home?: string;
   env?: Record<string, string>;
   sessionFile?: string;
   forkFrom?: string;
   treeNavigation?: boolean;
   withoutDelta?: boolean;
-  subagents?: boolean;
+  subagents?: boolean | "parent-only";
 };
 
 export async function startPi(options: StartPiOptions): Promise<PiHandle> {
-  const sessionDir = join(options.dir, "sessions");
-  const agentDir = join(options.dir, "agent");
+  const sessionDir = join(options.profile ?? options.dir, "sessions");
+  const agentDir = join(options.profile ?? options.dir, "agent");
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(agentDir, { recursive: true });
 
@@ -44,11 +45,17 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
   if (options.subagents) {
     args.push("-e", fileURLToPath(import.meta.resolve("pi-subagents")));
     mkdirSync(join(agentDir, "agents"), { recursive: true });
-    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions: [FAUX_MODEL_PATH, EXTENSION_PATH] }));
-    writeFileSync(
-      join(agentDir, "agents", "test-child.md"),
-      "---\nname: test-child\ndescription: Exercise the test recorder\nmodel: faux/faux-1\n---\nExercise the test model.\n",
-    );
+    const parentOnly = options.withoutDelta || options.subagents === "parent-only";
+    const extensions = parentOnly ? [FAUX_MODEL_PATH] : [FAUX_MODEL_PATH, EXTENSION_PATH];
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions }));
+    for (const name of ["worker", "leaf", "offline-worker"]) {
+      const childExtension =
+        name === "offline-worker" || parentOnly ? "" : `subagentOnlyExtensions: ${EXTENSION_PATH}\n`;
+      writeFileSync(
+        join(agentDir, "agents", `${name}.md`),
+        `---\nname: ${name}\ndescription: Check recording\nmodel: faux/faux-1\nallowNestedSubagents: true\n${childExtension}---\nRun the test.\n`,
+      );
+    }
   }
   if (options.forkFrom !== undefined) {
     args.push("--fork", options.forkFrom);

@@ -42,10 +42,18 @@ import type { RemoteDisplay } from "./remote.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;
 export type RetryCommand = "/delta-share" | "/delta-join" | "/delta-resume" | "/delta-setup" | "/delta-attach";
-export type StatusBarOptions = { showUrl?: boolean; browsingHistory?: boolean };
+const SUBAGENT_SETUP = "https://github.com/zed-industries/delta-plugins/blob/main/pi/README.md#record-subagents-live";
+export type StatusBarOptions = {
+  updateAvailable?: boolean;
+  showUrl?: boolean;
+  browsingHistory?: boolean;
+  pendingAgents?: readonly string[];
+  subagent?: boolean;
+  retryingAgents?: readonly string[];
+};
 
 export type StatusBarComponent = Component & {
-  update(state: Readonly<ThreadState>, browsingHistory: boolean): void;
+  update(state: Readonly<ThreadState>, options: StatusBarOptions): void;
   dispose(): void;
 };
 
@@ -104,10 +112,10 @@ export function createStatusBarComponent(
   initialState: Readonly<ThreadState>,
   tui: Pick<TUI, "mode" | "requestRender">,
   theme: StatusBarTheme,
-  options: { copyLink: (url: string) => Promise<boolean>; browsingHistory?: boolean },
+  options: StatusBarOptions & { copyLink: (url: string) => Promise<boolean> },
 ): StatusBarComponent {
   let state = initialState;
-  let browsingHistory = options.browsingHistory ?? false;
+  let status: StatusBarOptions = options;
   const copy = "Copy link";
   let button: { url: string; row: number; end: number } | undefined;
   let copied: { url: string; timer: ReturnType<typeof setTimeout> } | undefined;
@@ -125,9 +133,9 @@ export function createStatusBarComponent(
   }
 
   return {
-    update(next, nextBrowsingHistory) {
+    update(next, nextOptions) {
       state = next;
-      browsingHistory = nextBrowsingHistory;
+      status = nextOptions;
       tui.requestRender();
     },
 
@@ -152,20 +160,24 @@ export function createStatusBarComponent(
 
     render(width) {
       button = undefined;
-      const lines = renderStatusBar(state, theme, { browsingHistory });
+      const lines = renderStatusBar(state, theme, status);
       if (!lines || width < 1) return [];
 
       const padding = width > 2 ? " " : "";
       const innerWidth = width - 2 * padding.length;
       const wrap = (line: string) => wrapTextWithAnsi(line, innerWidth).map((part) => padding + part);
-      const [firstLine = "", ...restLines] = lines;
-      const rows = wrap(firstLine);
+      const [first = "", ...restLines] = lines;
+      let firstLine = first;
       const url = threadUrlOf(state);
+      const update = theme.fg("muted", " · Update available");
+      const showButton =
+        tui.mode === "fullscreen" && Reflect.get(tui, "mouseEnabled") !== false && innerWidth >= copy.length;
+      const reserved = url ? 2 + (showButton ? copy.length : visibleWidth(url)) : 0;
+      if (status.updateAvailable && visibleWidth(firstLine + update) + reserved <= innerWidth) {
+        firstLine += update;
+      }
+      const rows = wrap(firstLine);
       if (url !== null) {
-        // Pi enables mouse reporting by default in fullscreen only. The
-        // renderer's opt-out isn't exposed on the public TUI interface.
-        const showButton =
-          tui.mode === "fullscreen" && Reflect.get(tui, "mouseEnabled") !== false && innerWidth >= copy.length;
         const right =
           showButton && copied?.url === url
             ? theme.fg("success", " ✓ Copied")
@@ -223,6 +235,11 @@ export function renderStatusBar(
       } else if (watch.tag === "backoff" || (watch.tag === "connecting" && watch.attempt > 1)) {
         parts.push(theme.fg("muted", "Activity retrying"));
       }
+      const retrying = options?.retryingAgents;
+      if (retrying?.length) {
+        const target = retrying.length === 1 ? truncateToWidth(retrying[0]!, 24) : `${retrying.length} subagents`;
+        parts.push(theme.fg("warning", `Retrying sync for ${target}`));
+      }
     }
     if (options?.browsingHistory) {
       parts.push(theme.fg("muted", "Prompt here to fork"));
@@ -248,7 +265,7 @@ export function renderStatusBar(
         const retry: RetryCommand = state.origin === null ? "/delta-share" : "/delta-resume";
         return [
           line(theme.fg("error", "✕"), audience, theme.fg("error", "Couldn't share")),
-          theme.fg("muted", formatFailure(state.error, retry)),
+          theme.fg("muted", formatFailure(state.error, retry, options)),
         ];
       }
 
@@ -260,7 +277,7 @@ export function renderStatusBar(
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
       const syncing = ({ upload, url, watch, mounts }: Extract<ThreadConnectionState, { tag: "ready" }>): string[] => {
         const mountStatus =
-          mounts.tag === "checkouts" ? checkoutStatus(mounts.checkouts, watch) : threadMountStatus(mounts.state);
+          mounts.tag === "checkouts" ? checkoutStatus(mounts, watch) : threadMountStatus(mounts.state);
         let status: string;
         if (mountStatus !== null) {
           const uploadError = upload?.tag === "failed" ? `${sep}${theme.fg("warning", "Upload failed")}` : "";
@@ -279,6 +296,15 @@ export function renderStatusBar(
           status = uploading ? theme.fg("muted", `Uploading${scope}`) : theme.fg("success", `Syncing${scope}`);
         }
         const lines = [line(theme.fg("success", "●"), audience, status)];
+        const agents = options?.pendingAgents;
+        if (agents?.length) {
+          const label =
+            agents.length === 1
+              ? `${truncateToWidth(stripVTControlCharacters(agents[0]!).replace(/\s+/g, " "), 24)} syncs on exit`
+              : `${agents.length} subagents sync on exit`;
+          const setup = options?.showUrl ? "" : ` ${hyperlink(theme.fg("accent", "(record live)"), SUBAGENT_SETUP)}`;
+          lines.push(`  ${theme.fg("warning", label)}${setup}`);
+        }
         if (upload?.tag === "failed" && upload.error !== null) {
           lines.push(theme.fg("muted", upload.error.reason));
         }
@@ -310,7 +336,7 @@ export function renderStatusBar(
             case "blocked":
               return [
                 line(theme.fg("error", "✕"), audience, theme.fg("error", "Stopped syncing")),
-                theme.fg("muted", formatFailure(recording.error, "/delta-resume")),
+                theme.fg("muted", formatFailure(recording.error, "/delta-resume", options)),
               ];
           }
         }
@@ -320,9 +346,12 @@ export function renderStatusBar(
 }
 
 function checkoutStatus(
-  checkouts: Extract<Extract<ThreadConnectionState, { tag: "ready" }>["mounts"], { tag: "checkouts" }>["checkouts"],
+  { checkouts, child }: Extract<Extract<ThreadConnectionState, { tag: "ready" }>["mounts"], { tag: "checkouts" }>,
   watch: Extract<ThreadConnectionState, { tag: "ready" }>["watch"],
 ): { color: "muted" | "warning"; text: string } | null {
+  if (child?.tag === "blocked") return { color: "warning", text: "Files not syncing" };
+  if (child?.tag === "backoff") return { color: "warning", text: "Retrying file sync" };
+  if (child?.tag === "discovering") return { color: "muted", text: "Starting file sync" };
   const entries = Object.entries(checkouts).map(([directory, checkout]) => ({
     directory,
     phase: checkout.tag === "waiting" ? (watch.tag === "unavailable" ? "blocked" : "opening") : checkout.tag,
@@ -341,23 +370,19 @@ function checkoutStatus(
       return { color: "warning", text: `Couldn't detach ${names}` };
 
     case "blocked":
-      return {
-        color: "warning",
-        text:
-          entries.length === 1 ? "Repository not syncing" : all ? "Repositories not syncing" : `${names} not syncing`,
-      };
+      return { color: "warning", text: all ? "Files not syncing" : `${names} not syncing` };
 
     case "detach_backoff":
       return { color: "warning", text: `Retrying detach of ${names}` };
 
     case "backoff":
-      return { color: "warning", text: all ? "Retrying repository sync" : `Retrying ${names} sync` };
+      return { color: "warning", text: all ? "Retrying file sync" : `Retrying ${names} sync` };
 
     case "detaching":
       return { color: "muted", text: `Detaching ${names}` };
 
     case "opening":
-      return { color: "muted", text: all ? "Starting repository sync" : `Starting ${names} sync` };
+      return { color: "muted", text: all ? "Starting file sync" : `Starting ${names} sync` };
   }
 }
 
@@ -367,13 +392,13 @@ function threadMountStatus(state: ThreadMountState): { color: "muted" | "warning
       return null;
 
     case "mounting":
-      return { color: "muted", text: "Starting repository sync" };
+      return { color: "muted", text: "Starting file sync" };
 
     case "backoff":
-      return { color: "warning", text: "Retrying repository sync" };
+      return { color: "warning", text: "Retrying file sync" };
 
     case "blocked":
-      return { color: "warning", text: "Repository not syncing" };
+      return { color: "warning", text: "Files not syncing" };
   }
 }
 
@@ -774,8 +799,8 @@ function personColor(key: string): string {
   return `\x1b[${colors[hash % colors.length]!}m`;
 }
 
-export function notifyNotice(notice: Notice, ctx: ExtensionContext): void {
-  notify(formatNotice(notice), NOTICE_LEVEL[notice.tag], ctx);
+export function notifyNotice(notice: Notice, ctx: ExtensionContext, subagent = false): void {
+  notify(formatNotice(notice, { subagent, interactive: ctx.hasUI }), NOTICE_LEVEL[notice.tag], ctx);
 }
 
 const NOTICE_LEVEL = {
@@ -784,7 +809,11 @@ const NOTICE_LEVEL = {
   share_cancelled: "info",
   thread_create_failed: "error",
   record_messages_failed: "error",
+  activity_failed: "warning",
   checkout_failed: "warning",
+  checkout_discovery_failed: "warning",
+  checkout_incomplete: "warning",
+  checkout_release_failed: "warning",
   checkout_detached: "info",
   checkout_stopped: "info",
   checkout_detach_failed: "warning",
@@ -810,7 +839,9 @@ const NOTICE_LEVEL = {
   link_pending: "info",
 } as const;
 
-export function formatNotice(notice: Notice): string {
+type FailureContext = { subagent?: boolean; interactive?: boolean };
+
+export function formatNotice(notice: Notice, context: FailureContext = {}): string {
   switch (notice.tag) {
     case "destination_failed":
       return notice.reason;
@@ -822,13 +853,22 @@ export function formatNotice(notice: Notice): string {
       return "Share cancelled.";
 
     case "thread_create_failed":
-      return `Couldn't share this session. ${formatFailure(notice.error, notice.retry === "share" ? "/delta-share" : "/delta-resume")}`;
+      return `Couldn't share this session. ${formatFailure(notice.error, notice.retry === "share" ? "/delta-share" : "/delta-resume", context)}`;
 
     case "record_messages_failed":
-      return `Stopped syncing. ${formatFailure(notice.error, "/delta-resume")}`;
+      return `Stopped syncing. ${formatFailure(notice.error, "/delta-resume", context)}`;
 
+    case "activity_failed":
+      return `Stopped receiving Delta activity. ${formatFailure(notice.error, "/delta-resume", context)}`;
+
+    case "checkout_discovery_failed":
+      return `Files aren't syncing. ${notice.error.reason}`;
+    case "checkout_incomplete":
+      return "The child finished before Delta connected its checkout. Check Pi's handoff for unsynced edits.";
+    case "checkout_release_failed":
+      return `Couldn't confirm the final checkout sync (${notice.reason}). Check Pi's handoff before discarding changes.`;
     case "checkout_failed":
-      return `Repository isn't syncing (${notice.directory}). ${formatFailure(notice.error, "/delta-attach")} Chat sync is unaffected.`;
+      return `Files aren't syncing${context.subagent ? "" : ` (${notice.directory})`}. ${formatFailure(notice.error, context.subagent ? null : "/delta-attach", context)}`;
 
     case "checkout_detached":
       return `Removed ${notice.directory} from this Delta thread. Local files are unchanged.`;
@@ -849,7 +889,7 @@ export function formatNotice(notice: Notice): string {
       return "Start syncing this session before detaching a repository.";
 
     case "thread_mount_failed":
-      return `Repository isn't syncing. ${formatFailure(notice.error, "/delta-resume")} Chat sync is unaffected.`;
+      return `Files aren't syncing. ${formatFailure(notice.error, "/delta-resume", context)}`;
 
     case "joined_checkouts_managed":
       return "This joined session's repositories are managed by Delta. Attach or detach repositories in Delta.";
@@ -901,52 +941,72 @@ export function formatNotice(notice: Notice): string {
   }
 }
 
-export function formatFailure(error: Failure, retry: RetryCommand): string {
+export function formatFailure(
+  error: Failure,
+  retry: RetryCommand | null,
+  { subagent, interactive = true }: FailureContext = {},
+): string {
+  const again = interactive && retry ? `, then run ${retry}` : "";
   switch (error.code) {
     case "cli_not_found":
-      return `The Delta CLI isn't installed or isn't on your PATH. Install it from https://delta.dev, then run ${retry}.`;
+      if (process.env.DELTA_CLI) return "Couldn't find the Delta CLI. Check the path in DELTA_CLI.";
+      return interactive
+        ? "Run /delta-login to install Delta and sign in."
+        : "The Delta CLI isn't installed. Run /delta-login in interactive Pi.";
 
     case "authentication_required":
-      return `You're not signed in to Delta. Run /delta-login, then run ${retry}.`;
+      return interactive
+        ? `You're not signed in to Delta. Run /delta-login${again}.`
+        : "Sign in with delta auth login.";
 
     case "wrong_account":
-      return `You're signed in to a different Delta account than the one this session started with. Switch back in Delta, then run ${retry}.`;
+      return `You're signed in to a different Delta account than the one this session started with. Switch back in Delta${again}.`;
 
     case "organization_required":
+      if (subagent) return "The parent session has no Delta organization.";
       return "No Delta organization is selected. Run /delta-share to pick one.";
 
     case "organization_not_member":
+      if (subagent) return "Your account doesn't have access to the parent session's organization.";
       return "Your Delta account doesn't have access to that organization. Check your account in Delta or run /delta-share to pick another.";
 
     case "organization_mismatch":
     case "visibility_mismatch":
-      // TODO: Allow switching a session's organization or visibility once Delta supports it.
-      return "This session is already linked to a different organization or visibility in Delta. Start a new Pi session to use a different destination.";
+      return subagent
+        ? "This subagent's sharing settings don't match its parent session."
+        : "This session is already linked to a different organization or visibility in Delta.";
 
     case "not_visible":
       return "Delta can't access this session anymore. It may have been deleted or your access changed.";
 
     case "invalid_reference":
+      if (subagent) return "Couldn't find the parent thread or message in Delta.";
       return "That isn't a valid Delta thread link or ID.";
 
     case "not_shared":
+      if (subagent) return "The parent thread is no longer shared.";
       return "This session is no longer shared in Delta. Run /delta-share to share it again.";
 
+    case "missing_lease":
     case "incompatible_app":
+      return interactive
+        ? `Run /delta-update to update Delta${again}.`
+        : "Run /delta-update in interactive Pi to update Delta.";
+
     case "invalid_invocation":
     case "invalid_record":
-      return `Delta and the Pi plugin are out of sync. Update Delta, then run ${retry}.`;
+      return error.reason || "Delta rejected the recording request.";
 
     case "reload_required":
       // TODO: Offer first-class conflict resolution (Fork & Restore / Discard) like delta-claude.
-      return `Delta rejected local changes for this session. Open it in Delta to resolve the conflict, then run ${retry}.`;
+      return `Delta rejected local changes for this session. Open it in Delta to resolve the conflict${again}.`;
 
     case "sequence_gap":
     case "history_reset":
-      return "Delta's copy of this session fell out of sync with Pi's history. Start a new Pi session to sync to Delta.";
+      return "This conversation's history no longer matches Delta.";
 
     case "history_missing":
-      return "A previously synced message is missing from Pi's history. Start a new Pi session to sync to Delta.";
+      return "A previously synced message is missing from Pi's history.";
 
     case "session_not_saved":
       return "This session doesn't save history (started with --no-session). Start Pi without --no-session to sync to Delta.";

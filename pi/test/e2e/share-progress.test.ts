@@ -4,6 +4,50 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { startPi } from "./pi.ts";
 
+it("offers an update without installing, then streams progress without blocking prompts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "delta-pi-update-"));
+  const cli = join(dir, "delta");
+  const log = join(dir, "commands");
+  writeFileSync(
+    cli,
+    `#!/bin/sh
+set -eu
+dir=\${0%/*}
+echo "$*" >> "$dir/commands"
+case "$*" in
+  "--json update --check") status=update_available ;;
+  "--json update")
+    echo '{"schema_version":1,"type":"progress","phase":"downloading","version":"1.1","percent":45}' >&2
+    while [ ! -f "$dir/release" ]; do sleep 0.05; done
+    status=updated ;;
+  *) exit 2 ;;
+esac
+printf '{"schema_version":1,"status":"%s","current_version":"1.0","latest_version":"1.1","can_install":true,"message":"ok"}\\n' "$status"
+`,
+    { mode: 0o700 },
+  );
+  const pi = await startPi({ dir, env: { DELTA_CLI: cli } });
+  try {
+    await vi.waitFor(() => expect(readFileSync(log, "utf8")).toBe("--json update --check\n"), {
+      timeout: 10_000,
+    });
+    expect(pi.widget("delta-update")).toBeUndefined();
+    await pi.client.prompt("/delta-update");
+    await vi.waitFor(() => expect(pi.widget("delta-update")?.[0]).toContain("Downloading Delta 1.1 · 45%"));
+    await pi.client.prompt("/delta-update");
+    await pi.client.promptAndWait("still working");
+    expect(await pi.client.getLastAssistantText()).toBe("Echo: still working");
+    writeFileSync(join(dir, "release"), "");
+    await vi.waitFor(() => expect(pi.notices()).toContain("Delta · Updated to 1.1."));
+    expect(pi.widget("delta-update")).toBeUndefined();
+    expect(readFileSync(log, "utf8")).toBe("--json update --check\n--json update\n");
+  } finally {
+    writeFileSync(join(dir, "release"), "");
+    await pi.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("requires confirmation to sign out and signs back in without sharing", async () => {
   const dir = mkdtempSync(join(tmpdir(), "delta-pi-account-"));
   const cli = join(dir, "delta");
@@ -13,6 +57,7 @@ it("requires confirmation to sign out and signs back in without sharing", async 
     cli,
     `#!/bin/sh
 set -eu
+test "$2" = auth || exit 2
 echo "$*" >> "\${0%/*}/commands"
 case "$2:$3" in
   auth:logout)

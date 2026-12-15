@@ -1,5 +1,5 @@
-import { matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
-import type { ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
+import { leaseId, matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
+import type { LeaseId, ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
 import { readLandMetadata } from "../land-result.ts";
 import { OVERSIZED_TRUNCATION_NOTICE } from "../thread.ts";
@@ -53,13 +53,16 @@ export class DeltaCli {
         args.push("--organization", origin.publication.organizationId, "--visibility", origin.publication.visibility);
         break;
 
+      case "subagent":
       case "fork": {
-        const { fork } = origin;
-        args.push("--parent", fork.parentThreadId);
-        const name = fork.name?.trim();
+        const child = origin.tag === "fork" ? origin.fork : origin;
+        args.push("--parent", child.parentThreadId);
+        const name = child.name?.trim();
         if (name) {
           args.push("--name", name);
         }
+        const { fork } = origin;
+        if (!fork) break;
         switch (fork.point.tag) {
           case "recorded":
             args.push("--fork-after", fork.point.after, "--fork-external-id", fork.point.externalId);
@@ -69,35 +72,21 @@ export class DeltaCli {
             args.push("--fork-after-item", fork.point.itemId);
             break;
         }
-        if (fork.withoutWorktrees) {
+        if (origin.tag === "subagent") {
+          args.push("--agent-spawned", "--no-worktrees");
+        } else if (origin.fork.withoutWorktrees) {
           args.push("--no-worktrees");
         }
         break;
       }
     }
 
-    return parseOutput(await this.#run(args, signal), (value) => {
-      const id = createdThreadId(value);
-      return id === null ? null : { ok: true, value: id };
-    });
-  }
-
-  async createChild(
-    parent: ThreadId,
-    producer: ProducerId,
-    name: string,
-    signal: AbortSignal,
-  ): Promise<Result<RecordedChild, CommandError>> {
-    const output = await this.#run(
-      ["thread", "create", "--source", this.#source, "--external-id", producer, "--parent", parent, "--name", name],
-      signal,
+    const output = await this.#run(args, signal);
+    return parseOutput(output, (value) =>
+      value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
+        ? { ok: true, value: threadId(value.thread_id) }
+        : null,
     );
-    return parseOutput(output, (value) => {
-      const id = createdThreadId(value);
-      return id === null || !isNonEmptyString(value.reference)
-        ? null
-        : { ok: true, value: { threadId: id, reference: value.reference } };
-    });
   }
 
   async findOrCreateCheckoutWorktree(
@@ -157,7 +146,7 @@ export class DeltaCli {
     { reference, directory, threadId }: { reference: WorktreeRef; directory: string; threadId: ThreadId },
     startProcess: StartCliStream,
     signal: AbortSignal,
-  ): Promise<Result<{ reference: WorktreeRef; ended: Promise<CommandError> }, CommandError>> {
+  ): Promise<Result<{ reference: WorktreeRef; leaseId: LeaseId; ended: Promise<CommandError> }, CommandError>> {
     const executable = await this.#resolve(signal);
     if (typeof executable !== "string") return { ok: false, error: processError(executable) };
     const process = startProcess(
@@ -172,12 +161,30 @@ export class DeltaCli {
       isNonEmptyString(value.reference) &&
       matchesWorktreeRef(reference, worktreeRef(value.reference))
     ) {
+      if (!isNonEmptyString(value.lease_id)) {
+        return {
+          ok: false,
+          error: {
+            code: "missing_lease",
+            reason: "Update Delta to a build with checkout lease support (recording contract 16).",
+            retryable: false,
+          },
+        };
+      }
       const ended = process.exited.then((output) => mountExitError(output));
-      return { ok: true, value: { reference: worktreeRef(value.reference), ended } };
+      return { ok: true, value: { reference: worktreeRef(value.reference), leaseId: leaseId(value.lease_id), ended } };
     }
 
     // Failures before readiness can be pretty-printed JSON; parse the complete output.
     return { ok: false, error: mountExitError(await process.exited) };
+  }
+
+  async releaseCheckout(leaseId: LeaseId, signal: AbortSignal): Promise<Result<boolean, CommandError>> {
+    return parseOutput(await this.#run(["worktree", "release", leaseId], signal), (value) =>
+      value.operation === "released" && value.lease_id === leaseId && typeof value.stopped === "boolean"
+        ? { ok: true, value: value.stopped }
+        : null,
+    );
   }
 
   async mountThread(
@@ -245,15 +252,15 @@ export class DeltaCli {
   }
 
   async watchThread(
-    target: ThreadId | RecordedChild,
+    thread: ThreadId,
     producer: ProducerId,
     startProcess: StartCliStream,
     signal: AbortSignal,
     onUpdate: (update: WatchUpdate) => void,
     forkedFrom: ThreadId | null = null,
   ): Promise<CommandError> {
-    const thread = typeof target === "string" ? target : target.threadId;
     let ready = false;
+    let ownsTurn = false;
     let error: CommandError | null = null;
     const stop = new AbortController();
     // Keep items and comments in watch order while coalescing updates by ID.
@@ -262,17 +269,7 @@ export class DeltaCli {
     // Hide this producer's own records without joining as a participant.
     const executable = await this.#resolve(signal);
     if (typeof executable !== "string") return processError(executable);
-    const argv = [
-      executable,
-      "--json",
-      "thread",
-      "watch",
-      typeof target === "string" ? target : target.reference,
-      "--source",
-      this.#source,
-      "--external-id",
-      producer,
-    ];
+    const argv = [executable, "--json", "thread", "watch", thread, "--source", this.#source, "--external-id", producer];
     const { exited } = startProcess(argv, {
       env: { DELTA_CLI_INTEGRATION: this.#source },
       signal: AbortSignal.any([signal, stop.signal]),
@@ -347,7 +344,17 @@ export class DeltaCli {
           }
         }
 
+        // The same person can also prompt from Delta. Only the producer's
+        // own claim, not the user's name, identifies a local turn.
+        if (frame.type === "ready" || frame.type === "producer.turn") {
+          const claim = frame.type === "ready" && isRecord(frame.producer) ? frame.producer.turn : frame;
+          ownsTurn = isRecord(claim) && claim.status === "running";
+          if (ownsTurn && frame.type === "producer.turn") {
+            onUpdate({ tag: "turn", turn: null });
+          }
+        }
         const update = parseWatchUpdate(frame);
+        if (update?.tag === "turn" && ownsTurn) return;
         if (update !== null) {
           onUpdate(update);
         }
@@ -397,18 +404,17 @@ export class DeltaCli {
 
   // TODO: Support turn/thread search summary envelopes and compactions in delta thread append.
   async appendRecords(
-    target: ThreadId | RecordedChild,
+    thread: ThreadId,
     producer: ProducerId,
     records: readonly AppendRecord[],
     signal: AbortSignal,
   ): Promise<AppendBatchResult> {
     if (records.length === 0) return { acknowledged: 0, error: null };
 
-    const thread = typeof target === "string" ? target : target.threadId;
     const argv = [
       "thread",
       "append",
-      typeof target === "string" ? target : target.reference,
+      thread,
       "--source",
       this.#source,
       "--external-id",
@@ -470,8 +476,6 @@ export class DeltaCli {
   }
 }
 
-export type RecordedChild = { threadId: ThreadId; reference: string };
-
 export type MountedThread = {
   threadId: ThreadId;
   owner: string;
@@ -505,6 +509,7 @@ export type RunProcessOptions = {
   timeoutMs?: number;
   signal?: AbortSignal;
   stdin?: string;
+  onStderrLine?: (line: string) => void;
 };
 
 export type ProcessOutput =
@@ -555,9 +560,11 @@ export type RecordedStopReason = "end_turn" | "cancelled" | "max_tokens" | "erro
 
 export type AppendRecord = {
   readonly sequence: number;
-  readonly turnSequence?: number;
   readonly update: RecordingUpdate;
-};
+} & (
+  | { readonly turnSequence: number; readonly historical?: never }
+  | { readonly turnSequence?: never; readonly historical?: true }
+);
 
 type AppendBatchResult = {
   readonly acknowledged: number;
@@ -607,15 +614,15 @@ function* batchRecords(records: readonly AppendRecord[]): Generator<{ records: A
 }
 
 function serializeRecord(record: AppendRecord): string {
-  const { sequence, turnSequence, update } = record;
-  const line = formatRecordLine(sequence, update, turnSequence);
+  const { sequence, turnSequence, historical, update } = record;
+  const line = formatRecordLine(sequence, update, turnSequence, historical);
   if (utf8ByteLength(line) <= MAX_RECORD_BYTES) return line;
 
-  return formatRecordLine(sequence, shrinkUpdate(sequence, update), turnSequence);
+  return formatRecordLine(sequence, shrinkUpdate(sequence, update), turnSequence, historical);
 }
 
-function formatRecordLine(sequence: number, update: RecordingUpdate, turnSequence?: number): string {
-  return `${JSON.stringify({ schemaVersion: 1, sequence, turnSequence, update })}\n`;
+function formatRecordLine(sequence: number, update: RecordingUpdate, turnSequence?: number, historical?: true): string {
+  return `${JSON.stringify({ schemaVersion: 1, sequence, turnSequence, historical, update })}\n`;
 }
 
 function fitsRecord(sequence: number, update: RecordingUpdate): boolean {
@@ -1089,12 +1096,6 @@ function mountExitError(output: ProcessOutput): CommandError {
     retryable: true,
     reason: output.stderr.trim() || "Delta stopped syncing the repository.",
   };
-}
-
-function createdThreadId(value: Record<string, unknown>): ThreadId | null {
-  return value.operation === "created" && isNonEmptyString(value.thread_id) && typeof value.created === "boolean"
-    ? threadId(value.thread_id)
-    : null;
 }
 
 function parseOutput<T>(

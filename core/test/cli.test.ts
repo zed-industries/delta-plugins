@@ -190,7 +190,9 @@ describe("DeltaCli.watchThread", () => {
           { type: "turn", state: "running" },
           { type: "turn", state: "idle" },
           { type: "producer.turn", status: "running", sequence: 10 },
+          { type: "turn", state: "running", user: { name: "Ada" } },
           { type: "producer.turn", status: "superseded", sequence: 10 },
+          { type: "turn", state: "running", user: { name: "Ada" } },
           { error: { code: "not_visible", message: "Access changed", retryable: false } },
         ];
         for (const frame of frames) {
@@ -270,7 +272,9 @@ describe("DeltaCli.watchThread", () => {
       { tag: "turn", turn: { user: "Ada" } },
       { tag: "turn", turn: { user: null } },
       { tag: "turn", turn: null },
+      { tag: "turn", turn: null },
       { tag: "turn_superseded", sequence: 10 },
+      { tag: "turn", turn: { user: "Ada" } },
     ]);
     expect(error).toEqual({ code: "not_visible", reason: "Access changed", retryable: false });
   });
@@ -504,7 +508,7 @@ local.txt
 
 describe("DeltaCli.appendRecords", () => {
   test("acknowledges fenced records only for the matching turn sequence", async () => {
-    const records = [{ ...textRecord(2, "late output"), turnSequence: 1 }];
+    const records = [{ sequence: 2, update: textRecord(2, "late output").update, turnSequence: 1 }];
     const append = (turnSequence: number) => {
       const cli = new DeltaCli({
         source: "pi",

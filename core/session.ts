@@ -139,6 +139,12 @@ export class Session {
   }
 }
 
+export function inheritedBoundary(saved: SavedSessionState | null | undefined): EntryId | null {
+  const root = saved?.root;
+  if (root?.mode === "shared" && root.origin?.tag === "subagent") return root.origin.fork?.copiedThrough ?? null;
+  return saved?.external?.copiedThrough ?? null;
+}
+
 export function producerIdForBranch(root: ProducerId, ref: BranchRef): ProducerId {
   return ref.tag === "root" ? root : producerId(`${root}-branch-${ref.firstEntry}`);
 }

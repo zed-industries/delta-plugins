@@ -1,7 +1,13 @@
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { entryId } from "../../core/ids.ts";
-import type { EntryId } from "../../core/ids.ts";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { entryId, producerId } from "../../core/ids.ts";
+import type { EntryId, ProducerId, ThreadId } from "../../core/ids.ts";
+import { isRecord } from "../../core/json.ts";
+import { producerIdForBranch } from "../../core/session.ts";
 import type { BranchRef, History } from "../../core/session.ts";
+import type { ForkOrigin, ForkPoint } from "../../core/thread.ts";
+import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
+import { LaunchIndex } from "./subagent-launches.ts";
+import { translateEntries } from "./transcript.ts";
 
 export const ROOT = { tag: "root" } as const;
 
@@ -10,6 +16,7 @@ type Fork = Omit<History["forks"][number], "tip"> & { route: Route & { tip: Entr
 
 /** Indexes Pi's append-only history independently of the selected leaf. */
 export class HistoryIndex {
+  launches = new LaunchIndex();
   #root: Route;
   #forks = new Map<EntryId, Fork>();
   #owners = new Map<string, { route: Route; index: number } | null>();
@@ -17,13 +24,14 @@ export class HistoryIndex {
   #count = 0;
   #lastId: string | undefined;
 
-  constructor(private readonly copiedThrough: EntryId | null) {
+  constructor(readonly copiedThrough: EntryId | null) {
     this.#root = { ref: ROOT, tip: copiedThrough, entries: [] };
   }
 
   update(entries: readonly SessionEntry[]): { newForks: boolean; replaced: boolean } {
     const replaced = this.#count > entries.length || entries[this.#count - 1]?.id !== this.#lastId;
     if (replaced) {
+      this.launches = new LaunchIndex();
       this.#root = { ref: ROOT, tip: this.copiedThrough, entries: [] };
       this.#forks.clear();
       this.#owners.clear();
@@ -72,6 +80,7 @@ export class HistoryIndex {
       }
       route.tip = id;
       route.entries.push(entry);
+      this.launches.observe(entry, route.ref);
       this.#owners.set(id, { route, index });
 
       // Summaries and labels alone don't create conversations. A descendant can make their path relevant.
@@ -119,4 +128,62 @@ export class HistoryIndex {
     // A route is linear: the first entry with a different parent starts a separate route.
     return earlier != null && later?.route === earlier.route && later.index >= earlier.index;
   }
+}
+
+export type ForkAnchor = { point: ForkPoint; branch: BranchRef; entryId: string };
+
+export function findForkAnchor(
+  session: Pick<ExtensionContext["sessionManager"], "getEntry" | "getSessionId" | "getCwd">,
+  history: HistoryIndex,
+  splitAfter: EntryId | null,
+): ForkAnchor | null {
+  const root = producerId(session.getSessionId());
+  const seen = new Set<string>();
+  for (let id: string | null = splitAfter; id !== null;) {
+    if (seen.has(id)) return null;
+    seen.add(id);
+    const entry = session.getEntry(id);
+    if (entry === undefined) return null;
+    id = entry.parentId;
+
+    const branch = history.branchAt(entry.id);
+    if (branch === undefined) continue;
+    const point = forkPoint(entry, producerIdForBranch(root, branch), session.getCwd());
+    if (!point) continue;
+    // Copied messages have no recording stream in this thread. Watch item IDs still work.
+    if (point.tag === "recorded" && history.copiedThrough && history.covers(history.copiedThrough, entry.id))
+      return null;
+    return { point, branch, entryId: entry.id };
+  }
+  return null;
+}
+
+export function localForkOrigin(
+  history: HistoryIndex,
+  anchor: ForkAnchor,
+  parentThreadId: ThreadId | null,
+  cursor: string | null,
+): ForkOrigin | null {
+  if (!parentThreadId) return null;
+  if (anchor.point.tag === "recorded" && (!cursor || !history.covers(cursor, anchor.entryId))) return null;
+  return { parentThreadId, point: anchor.point, withoutWorktrees: false, name: null };
+}
+
+export function forkPoint(entry: SessionEntry, producer: ProducerId, cwd: string): ForkPoint | null {
+  if (entry.type === "custom_message" && entry.customType === REMOTE_MESSAGE_TYPE) {
+    const details: unknown = entry.details;
+    if (!isRecord(details) || typeof details.key !== "string") return null;
+    const separator = details.key.indexOf(":");
+    if (separator <= 0 || details.key.startsWith("comment:")) return null;
+    const itemId = details.key.slice(separator + 1);
+    return itemId ? { tag: "watch_item", itemId } : null;
+  }
+  const updates = translateEntries([entry], 0, cwd)[0]?.updates ?? [];
+  for (const update of updates.toReversed()) {
+    if ("messageId" in update && update.messageId)
+      return { tag: "recorded", after: update.messageId, externalId: producer };
+    if ("toolCallId" in update && update.toolCallId)
+      return { tag: "recorded", after: update.toolCallId, externalId: producer };
+  }
+  return null;
 }

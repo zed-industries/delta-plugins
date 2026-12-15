@@ -36,16 +36,27 @@ export default function fauxModel(pi: ExtensionAPI): void {
 const respond: FauxResponseFactory = async (context, options) => {
   const last = context.messages.at(-1);
   if (last?.role === "toolResult") {
-    if (last.toolName === "subagent") {
-      return fauxAssistantMessage(`Child returned: ${extractText(last.content)}`);
+    if (
+      last.toolName === "write" &&
+      context.messages.some((m) => m.role === "user" && extractText(m.content).includes("change the checkout"))
+    ) {
+      return fauxAssistantMessage("Child edited the checkout.");
     }
-    if (last.toolName === "read" && context.messages.some(isChildPrompt)) {
+    if (last.toolName === "subagent") {
+      return fauxAssistantMessage(`Delegation: ${extractText(last.content)}`);
+    }
+    if (
+      last.toolName === "read" &&
+      context.messages.some((m) => m.role === "user" && extractText(m.content).includes("read the child fixture"))
+    ) {
       while (!existsSync("release-child")) {
-        await sleep(25, undefined, { signal: options?.signal });
+        await sleep(20, undefined, { signal: options?.signal });
+      }
+      if (context.messages.some((m) => m.role === "user" && extractText(m.content).includes("change the checkout"))) {
+        return writeNote();
       }
       return fauxAssistantMessage("Child finished.");
     }
-
     if (last.toolName === "bash") {
       return fauxAssistantMessage(
         [
@@ -60,10 +71,14 @@ const respond: FauxResponseFactory = async (context, options) => {
   }
 
   const text = extractText(last && "content" in last ? last.content : undefined).trim();
-  if (text === "hit the output token limit") {
-    return fauxAssistantMessage("A partial reply.", { stopReason: "length" });
+  while (existsSync("hold-reply")) {
+    await sleep(20, undefined, { signal: options?.signal });
   }
-
+  if (text === "parallel workflow") {
+    return fauxAssistantMessage([fauxToolCall("subagent", { workflow: "./workers.js", async: false })], {
+      stopReason: "toolUse",
+    });
+  }
   if (text.startsWith("resume child ")) {
     return fauxAssistantMessage(
       [
@@ -78,29 +93,49 @@ const respond: FauxResponseFactory = async (context, options) => {
   }
   if (text.includes("Read the Delta exchange.")) {
     const history = context.messages
-      .map((message) => extractText("content" in message ? message.content : ""))
+      .filter((m) => m.role === "user")
+      .map((m) => extractText(m.content))
       .join("\n");
     const imported = history.includes("What is the next color?") && history.includes("The next color is ultramarine.");
     return fauxAssistantMessage(imported ? "The child saw Delta's exchange." : "The child did not see the exchange.");
   }
-  if (text === "run foreground child" || text === "run background child") {
+  if (text.includes("change the checkout") && !text.includes("read the child fixture")) {
+    return writeNote();
+  }
+  if (text.startsWith("delegate ") || text.includes("launch a nested child")) {
+    const nested = text.includes("launch a nested child");
+    const agent = nested ? "leaf" : text === "delegate offline" ? "offline-worker" : "worker";
+    const task = text.includes("checkout")
+      ? text.includes("background")
+        ? "read the child fixture then change the checkout"
+        : "change the checkout"
+      : nested
+        ? "nested response"
+        : text === "delegate nested"
+          ? "launch a nested child"
+          : "read the child fixture";
     return fauxAssistantMessage(
       [
         fauxToolCall("subagent", {
-          agent: "test-child",
-          task: "read child fixture",
-          context: "fresh",
-          async: text === "run background child",
+          agent,
+          task,
+          worktree: text.includes("isolated"),
+          async: text.includes("background"),
+          options: { context: text.includes("fork") ? "fork" : "fresh" },
         }),
       ],
       { stopReason: "toolUse" },
     );
   }
-  if (last && isChildPrompt(last)) {
-    return fauxAssistantMessage([fauxText("Child is reading."), fauxToolCall("read", { path: "child-fixture.txt" })], {
+  if (text.includes("read the child fixture")) {
+    return fauxAssistantMessage([fauxText("Child started."), fauxToolCall("read", { path: "child.txt" })], {
       stopReason: "toolUse",
     });
   }
+  if (text === "hit the output token limit") {
+    return fauxAssistantMessage("A partial reply.", { stopReason: "length" });
+  }
+
   if (text === "wait for Delta to stop this turn") {
     const signal = options?.signal;
     await new Promise<void>((resolve) => {
@@ -136,8 +171,10 @@ const respond: FauxResponseFactory = async (context, options) => {
   return fauxAssistantMessage(`Echo: ${text}`);
 };
 
-function isChildPrompt(message: { role: string; content?: unknown }): boolean {
-  return message.role === "user" && extractText(message.content).includes("read child fixture");
+function writeNote() {
+  return fauxAssistantMessage([fauxToolCall("write", { path: "note.txt", content: "child edit\n" })], {
+    stopReason: "toolUse",
+  });
 }
 
 function extractText(content: unknown): string {

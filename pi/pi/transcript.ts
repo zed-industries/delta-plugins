@@ -29,16 +29,22 @@ export type SequencedRecord = AppendRecord & {
   readonly completesEntryId: string | null;
 };
 
+export type TranscriptOptions = { titleFromPrompt?: boolean; subagent?: string };
+
+// pi-subagents writes a new intercom routing ID on every revival. It isn't a rename.
+const ROUTING_NAME = /^subagent-[a-z0-9_-]+-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}(?:-\d+)?$/;
+
 export function translateEntries(
   entries: readonly SessionEntry[],
   startIndex: number,
   cwd: string,
-  { titleFromPrompt = false } = {},
+  { titleFromPrompt = false, subagent }: TranscriptOptions = {},
 ): EntryRecords[] {
-  const fallback = titleFromPrompt ? firstPromptTitle(entries) : null;
+  const fallback = titleFromPrompt || subagent ? firstPromptTitle(entries, subagent) : null;
   const result: EntryRecords[] = [];
   for (let i = Math.max(0, startIndex); i < entries.length; i++) {
     const entry = entries[i]!;
+    if (subagent && entry.type === "session_info" && ROUTING_NAME.test(entry.name ?? "")) continue;
     const turn = readTurnEntry(entry);
     if (turn !== null) {
       result.push({ entryId: entry.id, updates: [], turn });
@@ -59,7 +65,7 @@ export function translateEntries(
 export function sequenceEntries(
   entries: readonly EntryRecords[],
   cursor: RecordingCursor,
-  claimTurns = false,
+  liveTurnId: string | null = null,
 ): { records: SequencedRecord[]; claim?: RecordingCursor; needsAnotherPass: boolean } {
   const records: SequencedRecord[] = [];
   let sequence = cursor.sequence;
@@ -67,15 +73,17 @@ export function sequenceEntries(
 
   for (const entry of entries) {
     const turn = entry.turn;
-    if (turn?.tag === "start" && scope?.id !== turn.id && claimTurns) {
-      // Pi saves a start marker only while syncing, so every one names a run
-      // to claim, even one that finished before the recorder reached it.
-      // Commit the choice separately so a retry can never reuse the start's
-      // sequence for a different record.
+    if (turn?.tag === "start" && scope?.id !== turn.id) {
+      // Persist either decision before sending the next sequence. A later
+      // live writer must not claim a start already skipped by backfill.
       if (records.length > 0) return { records, needsAnotherPass: true };
+      if (turn.id !== liveTurnId) {
+        return { records, claim: { entryId: entry.entryId, sequence }, needsAnotherPass: true };
+      }
       return { records, claim: { ...cursor, turn: { id: turn.id, sequence } }, needsAnotherPass: true };
     }
-    if (turn !== undefined && scope?.id !== turn.id) continue;
+    // Only a truncation warning needs to survive an unclaimed turn's finish.
+    if (turn?.tag === "finish" && scope?.id !== turn.id && (scope || turn.stopReason !== "max_tokens")) continue;
 
     const updates: readonly RecordingUpdate[] =
       turn?.tag === "start"
@@ -86,14 +94,17 @@ export function sequenceEntries(
     const lastIndex = updates.length - 1;
     for (let i = 0; i <= lastIndex; i++) {
       const update = updates[i]!;
-      records.push({
-        sequence,
-        ...(scope !== undefined && update.sessionUpdate !== "session_info_update"
-          ? { turnSequence: scope.sequence }
-          : {}),
-        update,
-        completesEntryId: i === lastIndex ? entry.entryId : null,
-      });
+      const record = { sequence, update, completesEntryId: i === lastIndex ? entry.entryId : null };
+      if (update.sessionUpdate === "session_info_update") {
+        records.push(record);
+      } else if (scope) {
+        records.push({ ...record, turnSequence: scope.sequence });
+      } else if (update.sessionUpdate === "user_message") {
+        records.push(record);
+      } else {
+        // After a live turn, Delta fences unscoped output unless it is explicitly imported.
+        records.push({ ...record, historical: true });
+      }
       sequence += 1;
     }
     if (turn?.tag === "finish") {
@@ -563,10 +574,16 @@ function fencedBlock(text: string): string {
   return `${fence}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
 }
 
-function firstPromptTitle(entries: readonly SessionEntry[]): { index: number; title: string } | null {
+function firstPromptTitle(
+  entries: readonly SessionEntry[],
+  subagent?: string,
+): { index: number; title: string } | null {
   for (const [index, entry] of entries.entries()) {
     // Only earlier names suppress the fallback: a later rename must not change replayed sequences.
-    if (entry.type === "session_info" && cleanTitle(entry.name) !== null) return null;
+    if (entry.type === "session_info" && cleanTitle(entry.name) !== null) {
+      if (subagent && ROUTING_NAME.test(entry.name ?? "")) continue;
+      return null;
+    }
     if (entry.type !== "message" || entry.message.role !== "user") continue;
 
     const { content } = entry.message;
@@ -574,10 +591,12 @@ function firstPromptTitle(entries: readonly SessionEntry[]): { index: number; ti
       typeof content === "string"
         ? content
         : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
-    const title = cleanTitle(
-      text.split("\n").find((line) => line.trim()),
-      80,
-    );
+    // A fork's first prompt wraps the actual task in a delegation preamble.
+    const prompt = subagent
+      ? text.replace(/^Task: You are a delegated subagent.*?\n\nTask:\n/s, "").replace(/^Task:\s*/, "")
+      : text;
+    const first = prompt.split("\n").find((line) => line.trim());
+    const title = cleanTitle(subagent && first ? `${subagent} · ${first}` : first, 80);
     if (title !== null) return { index, title };
   }
   return null;
