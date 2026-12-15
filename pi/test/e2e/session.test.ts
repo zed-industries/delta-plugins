@@ -1771,18 +1771,20 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     },
   );
 
-  it("keeps the model's Delta context stable and only shows the link notice to users on /delta-link", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
-    tempDirs.push(dir);
+  it.each(["initial", "incremental", "fallback"] as const)(
+    "preserves the model prefix when connecting: %s",
+    async (mode) => {
+      const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
+      tempDirs.push(dir);
 
-    const publishedUrl = "https://delta.dev/join/thread_e2e_link#s=branch";
-    const publish = join(dir, "publish");
-    const statusCalled = join(dir, "status-called");
-    const wrapper = join(dir, "delta-watch-publication");
-    const published = shellQuote(JSON.stringify({ type: "url", url: publishedUrl }));
-    writeFileSync(
-      wrapper,
-      `#!/bin/sh
+      const publishedUrl = "https://delta.dev/join/thread_e2e_link#s=branch";
+      const publish = join(dir, "publish");
+      const statusCalled = join(dir, "status-called");
+      const wrapper = join(dir, "delta-watch-publication");
+      const published = shellQuote(JSON.stringify({ type: "url", url: publishedUrl }));
+      writeFileSync(
+        wrapper,
+        `#!/bin/sh
 case "$2:$3" in
   thread:status) touch ${shellQuote(statusCalled)}; exit 1 ;;
   thread:watch)
@@ -1797,98 +1799,128 @@ case "$2:$3" in
 esac
 exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 `,
-      { mode: 0o755 },
-    );
-    const env = { ...delta.env, DELTA_CLI: wrapper };
+        { mode: 0o755 },
+      );
+      const env = { ...delta.env, DELTA_CLI: wrapper, PI_TEST_SYSTEM_UPDATES: mode === "incremental" ? "1" : "0" };
 
-    const extraArgs = ["--skill", join(import.meta.dirname, "..", "..", "skills")];
-    const first = await startPi({ dir, env, extraArgs });
-    let sessionId: string;
-    let sessionFile: string;
-    const inspect = async (pi: PiHandle) => {
-      await pi.client.promptAndWait("inspect Delta prompt");
-      return JSON.parse((await pi.client.getLastAssistantText())!) as {
-        sections: string[];
-        skill: boolean;
-        notices: string[];
+      const extraArgs = ["--skill", join(import.meta.dirname, "..", "..", "skills")];
+      const first = await startPi({ dir, env, extraArgs });
+      let sessionId: string;
+      let sessionFile: string;
+      const inspect = async (pi: PiHandle) => {
+        await pi.client.promptAndWait("inspect Delta prompt");
+        return JSON.parse((await pi.client.getLastAssistantText())!) as {
+          sections: string[];
+          skill: boolean;
+          notices: string[];
+        };
       };
-    };
-    let sections: string[];
-    const connected = `[Delta] This Pi session is now connected to the Delta thread: ${publishedUrl}`;
-    try {
-      const state = await first.client.getState();
-      sessionId = state.sessionId;
-      sessionFile = state.sessionFile!;
+      let sections: string[];
+      let notices: string[];
+      const connected = `[Delta] This Pi session is now connected to the Delta thread: ${publishedUrl}`;
+      try {
+        const state = await first.client.getState();
+        sessionId = state.sessionId;
+        sessionFile = state.sessionFile!;
 
-      expect(await inspect(first)).toEqual({ sections: [], skill: true, notices: [] });
-      await first.client.prompt("/delta-link");
-      await waitUntil(
-        () => first.notices().includes("Delta · This session isn't syncing to Delta yet. Run /delta-share to start."),
-        "unbound /delta-link notice",
-      );
+        if (mode !== "initial") {
+          expect(await inspect(first)).toEqual({ sections: [], skill: true, notices: [] });
+        }
+        await first.client.prompt("/delta-link");
+        await waitUntil(
+          () => first.notices().includes("Delta · This session isn't syncing to Delta yet. Run /delta-share to start."),
+          "unbound /delta-link notice",
+        );
 
-      await first.client.prompt(share);
-      await first.waitForWidget(["● Delta · Organization · Uploading (conversation)"]);
-      const pending = await inspect(first);
-      sections = pending.sections;
-      expect(sections).toEqual([expect.stringContaining("@zed-industries/delta-pi")]);
-      expect(pending.notices).toEqual([]);
-      const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
-      await waitUntil(() => transcript(delta, threadId).length === 4, "chat to record while publication is queued");
+        await first.client.prompt(share);
+        await first.waitForWidget(["● Delta · Organization · Uploading (conversation)"]);
+        const pending = await inspect(first);
+        const description: unknown = expect.stringContaining("@zed-industries/delta-pi");
+        expect(pending.sections).toEqual(mode === "fallback" ? [] : [description]);
+        expect(pending.notices).toEqual(mode === "fallback" ? [description] : []);
+        const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
+        const count = mode === "initial" ? 2 : 4;
+        await waitUntil(
+          () => transcript(delta, threadId).length === count,
+          "chat to record while publication is queued",
+        );
 
-      writeFileSync(publish, "");
-      await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
-      expect(first.notices().some((notice) => notice.includes(publishedUrl))).toBe(false);
-      expect(await inspect(first)).toEqual({ sections, skill: true, notices: [connected] });
-      await waitUntil(() => transcript(delta, threadId).length >= 6, "the next reply");
-      expect(transcript(delta, threadId)).not.toContain(connected);
-      const question = "/skill:delta-threads Why was this changed?";
-      await first.client.promptAndWait(question);
-      expect(await first.client.getLastAssistantText()).toBe("Loaded the Delta skill.");
-      await waitUntil(() => transcript(delta, threadId).includes("Loaded the Delta skill."), "skill reply");
-      expect(transcript(delta, threadId).slice(-2)).toEqual([question, "Loaded the Delta skill."]);
+        writeFileSync(publish, "");
+        await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
+        expect(first.notices().some((notice) => notice.includes(publishedUrl))).toBe(false);
+        const published = await inspect(first);
+        sections = published.sections;
+        notices = published.notices;
+        expect(sections).toEqual(
+          mode === "incremental" ? [expect.stringContaining(`Thread: ${publishedUrl}`)] : pending.sections,
+        );
+        expect(notices).toEqual(mode === "incremental" ? [] : [...pending.notices, connected]);
+        await waitUntil(() => transcript(delta, threadId).length === count + 2, "the next reply");
+        expect(transcript(delta, threadId)).not.toContain(connected);
+        const question = "/skill:delta-threads Why was this changed?";
+        await first.client.promptAndWait(question);
+        expect(await first.client.getLastAssistantText()).toBe("Loaded the Delta skill.");
+        await waitUntil(() => transcript(delta, threadId).includes("Loaded the Delta skill."), "skill reply");
+        expect(transcript(delta, threadId).slice(-2)).toEqual([question, "Loaded the Delta skill."]);
 
-      await first.client.prompt("/delta-link");
-      await waitUntil(
-        () => first.notices().some((notice) => notice.includes(publishedUrl)),
-        "/delta-link notice with URL",
-      );
-    } finally {
-      await first.stop();
-    }
+        await first.client.prompt("/delta-link");
+        await waitUntil(
+          () => first.notices().some((notice) => notice.includes(publishedUrl)),
+          "/delta-link notice with URL",
+        );
+      } finally {
+        await first.stop();
+      }
 
-    const second = await startPi({ dir, env, sessionFile, extraArgs });
-    try {
-      expect((await second.client.getState()).sessionId).toBe(sessionId);
-      await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
-      expect(second.notices().some((notice) => notice.includes(publishedUrl))).toBe(false);
-      expect(await inspect(second)).toEqual({ sections, skill: true, notices: [connected] });
-      await second.client.prompt("/delta-pause");
-      const paused = "[Delta] The user paused synchronization with Delta.";
-      expect(await inspect(second)).toEqual({ sections, skill: true, notices: [connected, paused] });
-      await second.client.prompt("/delta-resume");
-      expect(await inspect(second)).toEqual({
-        sections,
-        skill: true,
-        notices: [connected, paused, "[Delta] The user resumed synchronization with Delta."],
+      const second = await startPi({
+        dir,
+        env: { ...env, PI_TEST_SYSTEM_UPDATES: mode === "incremental" ? "0" : "1" },
+        sessionFile,
+        extraArgs,
       });
-      expect(existsSync(statusCalled)).toBe(false);
-    } finally {
-      await second.stop();
-    }
+      try {
+        expect((await second.client.getState()).sessionId).toBe(sessionId);
+        await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
+        expect(second.notices().some((notice) => notice.includes(publishedUrl))).toBe(false);
+        expect(await inspect(second)).toEqual({ sections, skill: true, notices });
+        await second.client.prompt("/delta-pause");
+        const paused = "[Delta] The user paused synchronization with Delta.";
+        expect(await inspect(second)).toEqual({ sections, skill: true, notices: [...notices, paused] });
+        await second.client.prompt("/delta-resume");
+        expect(await inspect(second)).toEqual({
+          sections,
+          skill: true,
+          notices: [...notices, paused, "[Delta] The user resumed synchronization with Delta."],
+        });
+        expect(existsSync(statusCalled)).toBe(false);
+      } finally {
+        await second.stop();
+      }
 
-    const custom = await startPi({
-      dir,
-      env,
-      sessionFile,
-      extraArgs: ["--no-skills", "--system-prompt", "Custom instructions"],
-    });
-    try {
-      expect(await inspect(custom)).toMatchObject({ sections: [], skill: false });
-    } finally {
-      await custom.stop();
-    }
-  });
+      SessionManager.open(sessionFile).appendCompaction("Earlier work", null, 2000);
+      const compacted = await startPi({ dir, env, sessionFile, extraArgs });
+      try {
+        const promoted = await inspect(compacted);
+        expect(promoted.sections).toEqual([expect.stringContaining(`Thread: ${publishedUrl}`)]);
+        expect(promoted.notices).toEqual([]);
+        expect(await inspect(compacted)).toEqual(promoted);
+      } finally {
+        await compacted.stop();
+      }
+      if (mode !== "initial") return;
+      const custom = await startPi({
+        dir,
+        env,
+        sessionFile,
+        extraArgs: ["--no-skills", "--system-prompt", "Custom instructions"],
+      });
+      try {
+        expect(await inspect(custom)).toMatchObject({ sections: [], skill: false });
+      } finally {
+        await custom.stop();
+      }
+    },
+  );
 
   it("does not claim a collaborator's turn when paused before Delta receives the start", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-unsent-start-"));
@@ -2113,6 +2145,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
         expect.stringMatching(/^\[Delta\] Tool: Read note\.txt \(completed\)(?: \(.+\))?\n\nRemote file contents$/),
         expect.stringMatching(/^\[Delta\] .+ wrote:\n\nDuring disconnect$/),
         expect.stringMatching(/^\[Delta\] (?:Delta agent|.+ \(agent\)) wrote:\n\nReply from the Delta agent$/),
+        expect.stringContaining("@zed-industries/delta-pi"),
       ]);
       await waitUntil(() => transcript(delta, threadId).includes(answer), "Pi's next reply in Delta");
       expect(
@@ -2199,6 +2232,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       expect(JSON.parse((await second.client.getLastAssistantText())!)).toEqual([
         "[Delta] Ada commented on note.txt:\n\n> Before\n\nCould this be simpler?",
         "[Delta] Ada (agent) replied to a comment:\n\nI'll simplify it.",
+        expect.stringContaining("@zed-industries/delta-pi"),
       ]);
     } finally {
       await second.stop();

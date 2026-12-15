@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import process from "node:process";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   createFauxCore,
@@ -26,6 +27,7 @@ export default function fauxModel(pi: ExtensionAPI): void {
       {
         id: "faux-1",
         name: "Faux",
+        compat: process.env.PI_TEST_SYSTEM_UPDATES === "1" ? { supportsMidConvoSystemMessages: true } : undefined,
         reasoning: true,
         input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
