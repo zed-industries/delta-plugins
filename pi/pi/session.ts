@@ -234,6 +234,7 @@ export class DeltaPiSession {
       thread?.dispatch({ tag: "watch_requested", requested: false }, ctx);
     }
     this.checkMessages(ctx);
+    this.#deliveryThread?.flushContext(ctx);
   }
 
   async flushChildTurns(deadline: number): Promise<void> {

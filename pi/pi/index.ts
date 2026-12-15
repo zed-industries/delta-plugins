@@ -12,6 +12,7 @@ import { DeltaCli } from "../../core/runtime/cli.ts";
 import type { MountedThread, ProcessOutput, RunProcessOptions } from "../../core/runtime/cli.ts";
 import { CliSetup } from "../../core/runtime/setup.ts";
 import { checkUpdate, installUpdate } from "../../core/runtime/update.ts";
+import { boundThreadId } from "../../core/thread.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
 import { DeltaPiSession } from "./session.ts";
@@ -22,6 +23,12 @@ import { hasIndependentOrigin, watchParentSync } from "./subagents.ts";
 import { prepareJoinedResume, readSessionHeader, releaseJoinedCheckouts } from "./thread.ts";
 import type { DeltaPiThread } from "./thread.ts";
 import { copyThreadLink, formatFailure, notify, notifyNotice, renderRemoteMessage, showSetupProgress } from "./ui.ts";
+
+const DELTA_CONTEXT = `This Pi session has been connected to a Delta thread through the @zed-industries/delta-pi extension.
+
+Delta lets people and coding agents collaborate on conversations and Git working copies. It records code edits alongside conversations to power Agent Blame, which traces code back to the discussions and tool calls that produced it.
+
+Messages prefixed with [Delta] include extension notices and activity from the thread, such as other participants' messages, comments, tool results, and edits.`;
 
 export default function delta(pi: ExtensionAPI): void {
   const setup = new CliSetup(runProcess, "pi", process.platform === "win32", process.env.DELTA_CLI);
@@ -389,6 +396,12 @@ export default function delta(pi: ExtensionAPI): void {
     recordSavedMessages(event, ctx);
     if (event.toolResults.some((result) => result.toolName === "subagent")) {
       session?.backfillSubagents(ctx);
+    }
+  });
+  pi.on("before_agent_start", ({ systemPromptOptions }) => {
+    if (systemPromptOptions.customPrompt || systemPromptOptions.forceSystemPrompt) return;
+    if (boundThreadId(currentThread()?.savedState()) !== null) {
+      systemPromptOptions.sections.delta = DELTA_CONTEXT;
     }
   });
   pi.on("agent_start", (_event, ctx) => session?.startTurn(ctx));

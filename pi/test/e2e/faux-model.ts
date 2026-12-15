@@ -1,6 +1,13 @@
 import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createFauxCore, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  createFauxCore,
+  fauxAssistantMessage,
+  fauxText,
+  fauxThinking,
+  fauxToolCall,
+  getCurrentSystemPrompt,
+} from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -71,6 +78,9 @@ const respond: FauxResponseFactory = async (context, options) => {
   }
 
   const text = extractText(last && "content" in last ? last.content : undefined).trim();
+  if (text.startsWith('<skill name="delta-threads"') && text.includes("delta blame src/example.ts")) {
+    return fauxAssistantMessage("Loaded the Delta skill.");
+  }
   while (existsSync("hold-reply")) {
     await sleep(20, undefined, { signal: options?.signal });
   }
@@ -148,12 +158,20 @@ const respond: FauxResponseFactory = async (context, options) => {
     return fauxAssistantMessage("This reply should not be recorded.");
   }
 
-  if (text === "read Delta context") {
-    const remote = context.messages
+  if (text === "inspect Delta prompt" || text === "read Delta context") {
+    const notices = context.messages
       .filter((message) => message.role === "user")
       .map((message) => extractText(message.content))
       .filter((message) => message.startsWith("[Delta] "));
-    return fauxAssistantMessage(JSON.stringify(remote));
+    if (text === "read Delta context") return fauxAssistantMessage(JSON.stringify(notices));
+    const prompt = getCurrentSystemPrompt(context.messages);
+    return fauxAssistantMessage(
+      JSON.stringify({
+        sections: prompt.match(/<delta>[\s\S]*?<\/delta>/g) ?? [],
+        skill: prompt.includes("<name>delta-threads</name>"),
+        notices,
+      }),
+    );
   }
 
   if (text === "run tool workflow") {

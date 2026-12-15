@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../../core/json.ts";
 import type {
@@ -203,7 +204,7 @@ type BashExecutionMessage = Extract<SessionMessage, { role: "bashExecution" }>;
 function translateMessage(entryId: string, message: SessionMessage, cwd: string): RecordingUpdate[] {
   switch (message.role) {
     case "user":
-      return userMessage(entryId, message.content);
+      return userMessage(entryId, userPrompt(message.content));
 
     case "assistant": {
       const updates: RecordingUpdate[] = [];
@@ -304,6 +305,16 @@ function translateMessage(entryId: string, message: SessionMessage, cwd: string)
     case "compactionSummary":
       return [];
   }
+}
+
+// Pi saves /skill commands expanded, including the absolute installation path.
+function userPrompt(content: string | (TextContent | ImageContent)[]): string | (TextContent | ImageContent)[] {
+  const first = typeof content === "string" ? content : content[0]?.type === "text" ? content[0].text : null;
+  if (!first?.startsWith("<skill ")) return content;
+  const skill = parseSkillBlock(first);
+  if (!skill) return content;
+  const text = `/skill:${skill.name}${skill.userMessage ? ` ${skill.userMessage}` : ""}`;
+  return typeof content === "string" ? text : [{ type: "text", text }, ...content.slice(1)];
 }
 
 function userMessage(messageId: string, value: string | readonly (TextContent | ImageContent)[]): RecordingUpdate[] {
@@ -586,7 +597,7 @@ function firstPromptTitle(
     }
     if (entry.type !== "message" || entry.message.role !== "user") continue;
 
-    const { content } = entry.message;
+    const content = userPrompt(entry.message.content);
     const text =
       typeof content === "string"
         ? content

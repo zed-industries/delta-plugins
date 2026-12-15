@@ -72,6 +72,24 @@ function bashEntry(id: string, overrides: Partial<BashExecutionMessage>): Sessio
 }
 
 describe("translateEntries", () => {
+  test.each(["", "Check this change"])(
+    "records a personal skill command and its arguments (%s), not its expansion",
+    (args) => {
+      const block = '<skill name="personal-review" location="/private/SKILL.md">\nPersonal instructions\n</skill>';
+      const prompt = userEntry("prompt", args ? `${block}\n\n${args}` : block);
+      const text = args ? `/skill:personal-review ${args}` : "/skill:personal-review";
+      expect(translateEntries([prompt], 0, CWD, { titleFromPrompt: true })).toEqual([
+        {
+          entryId: "prompt",
+          updates: [
+            { sessionUpdate: "user_message", messageId: "prompt", content: [{ type: "text", text }] },
+            { sessionUpdate: "session_info_update", title: text },
+          ],
+        },
+      ]);
+    },
+  );
+
   test("a subagent's routing IDs never replace a deliberate rename", () => {
     const name = (id: string, name: string): SessionEntry => ({ ...baseEntry(id), type: "session_info", name });
     const entries = [

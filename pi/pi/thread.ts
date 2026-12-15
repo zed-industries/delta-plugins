@@ -6,7 +6,7 @@ import type { OpId, ProducerId, ThreadId, WorktreeRef } from "../../core/ids.ts"
 import { isNonEmptyString, isRecord } from "../../core/json.ts";
 import type { DeltaCli, RecordedStopReason } from "../../core/runtime/cli.ts";
 import type { Session, SessionThreadEvent } from "../../core/session.ts";
-import { boundThreadId, joinedCheckouts, pendingShutdown } from "../../core/thread.ts";
+import { boundThreadId, joinedCheckouts, pendingShutdown, threadUrlOf } from "../../core/thread.ts";
 import type {
   CommandError,
   Effect,
@@ -97,6 +97,8 @@ export class DeltaPiThread {
   #editCaptures = new Map<string, ThreadId>();
   #pendingAgents = new Map<string, string[]>();
   #remoteKeys: Set<string>;
+  #announcedUrl: string | null = null;
+  #pendingContext: { text: string; url?: string }[] = [];
   #pendingRemote = new Map<string, RemoteMessage>();
   #handles = new Map<OpId, () => void>();
   #statusBar: StatusBarComponent | null = null;
@@ -111,7 +113,14 @@ export class DeltaPiThread {
     this.#cli = cli;
     this.#pi = pi;
     this.#branch = branch;
-    this.#remoteKeys = remoteMessageKeys(branch.entries(ctx) ?? []);
+    const entries = branch.entries(ctx) ?? [];
+    this.#remoteKeys = remoteMessageKeys(entries);
+    const connection = entries.findLast(
+      (entry) => entry.type === "custom_message" && entry.customType === "delta-connected",
+    );
+    if (connection?.type === "custom_message" && typeof connection.details === "string") {
+      this.#announcedUrl = connection.details;
+    }
   }
 
   async runRestoredEffects(effects: StepResult, ctx: ExtensionContext): Promise<void> {
@@ -157,6 +166,8 @@ export class DeltaPiThread {
       this.#statusBar = null;
     } else {
       this.refreshStatus(ctx);
+      this.#announceConnection(ctx);
+      this.flushContext(ctx);
       this.#deliverPendingRemote(ctx);
     }
   }
@@ -297,6 +308,9 @@ export class DeltaPiThread {
     if (result === undefined) return;
 
     this.run(result, ctx);
+    if (event.tag === "thread_watch_update" && event.update.tag === "url") {
+      this.#announceConnection(ctx);
+    }
     if (mayAdvance) {
       const after = this.savedState();
       const becameActive = before?.tag !== "active" && after?.tag === "active";
@@ -318,9 +332,48 @@ export class DeltaPiThread {
 
     for (const notice of notices) {
       notifyNotice(notice, ctx, this.#branch.subagent);
+      if (notice.tag !== "sync_paused" && notice.tag !== "sync_resuming") continue;
+      if (!this.acceptsMessages || !boundThreadId(this.savedState())) continue;
+      const action = notice.tag === "sync_paused" ? "paused" : "resumed";
+      this.#sendContext(`The user ${action} synchronization with Delta.`, ctx);
     }
 
     void this.#runEffects(effects, ctx);
+  }
+
+  #announceConnection(ctx: ExtensionContext): void {
+    if (!this.acceptsMessages || this.#state.tag !== "active") return;
+    const url = threadUrlOf(this.#state);
+    if (!url || url === this.#announcedUrl) return;
+    this.#announcedUrl = url;
+    const action = this.savedState()?.mode === "joined" ? "joined" : "is now connected to";
+    this.#sendContext(`This Pi session ${action} the Delta thread: ${url}`, ctx, url);
+  }
+
+  #sendContext(text: string, ctx: ExtensionContext, url?: string): void {
+    this.#pendingContext.push({ text, url });
+    this.flushContext(ctx);
+  }
+
+  flushContext(ctx: ExtensionContext): void {
+    // Even triggerTurn: false can put a notice after a tool result but before
+    // the next model request. Wait for agent_settled, not just turn_end.
+    if (!this.acceptsMessages || !ctx.isIdle()) return;
+    for (const { text, url } of this.#pendingContext.splice(0)) {
+      try {
+        this.#pi.sendMessage(
+          {
+            customType: url ? "delta-connected" : "delta-sync",
+            content: `[Delta] ${text}`,
+            display: false,
+            details: url,
+          },
+          { triggerTurn: false },
+        );
+      } catch (error: unknown) {
+        notify(`Couldn't deliver Delta context (${errorMessage(error)}).`, "warning", ctx);
+      }
+    }
   }
 
   // Give a resumed child's first model request the existing conversation.

@@ -25,6 +25,7 @@ export type StartPiOptions = {
   sessionFile?: string;
   forkFrom?: string;
   treeNavigation?: boolean;
+  extraArgs?: string[];
   withoutDelta?: boolean;
   subagents?: boolean | "parent-only";
 };
@@ -35,7 +36,7 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(agentDir, { recursive: true });
 
-  const args = ["-ne", "-e", FAUX_MODEL_PATH, "--session-dir", sessionDir];
+  const args = ["-ne", "-e", FAUX_MODEL_PATH, "--session-dir", sessionDir, ...(options.extraArgs ?? [])];
   if (!options.withoutDelta) {
     args.push("-e", EXTENSION_PATH);
   }

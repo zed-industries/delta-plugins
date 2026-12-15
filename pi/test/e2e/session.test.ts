@@ -523,6 +523,14 @@ PATH=${shellQuote(process.env.PATH!)} exec git "$@"
         await run;
         expect(pending()).toBe(false);
         if (mode === "pause mid-run") {
+          const { entries } = await pi.client.getEntries();
+          const reply = entries.findLastIndex(
+            (entry) => entry.type === "message" && entry.message.role === "assistant",
+          );
+          const pause = entries.findIndex(
+            (entry) => entry.type === "custom_message" && entry.customType === "delta-sync",
+          );
+          expect(pause).toBeGreaterThan(reply);
           await pi.client.prompt("/delta-resume");
         }
       }
@@ -1763,11 +1771,11 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     },
   );
 
-  it("shows the watched link across restarts but only announces it on /delta-link", async () => {
+  it("keeps the model's Delta context stable and only shows the link notice to users on /delta-link", async () => {
     const dir = mkdtempSync(join(tmpdir(), "delta-pi-e2e-"));
     tempDirs.push(dir);
 
-    const publishedUrl = "https://delta.dev/join/thread_e2e_link";
+    const publishedUrl = "https://delta.dev/join/thread_e2e_link#s=branch";
     const publish = join(dir, "publish");
     const statusCalled = join(dir, "status-called");
     const wrapper = join(dir, "delta-watch-publication");
@@ -1793,15 +1801,26 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     );
     const env = { ...delta.env, DELTA_CLI: wrapper };
 
-    const first = await startPi({ dir, env });
+    const extraArgs = ["--skill", join(import.meta.dirname, "..", "..", "skills")];
+    const first = await startPi({ dir, env, extraArgs });
     let sessionId: string;
     let sessionFile: string;
+    const inspect = async (pi: PiHandle) => {
+      await pi.client.promptAndWait("inspect Delta prompt");
+      return JSON.parse((await pi.client.getLastAssistantText())!) as {
+        sections: string[];
+        skill: boolean;
+        notices: string[];
+      };
+    };
+    let sections: string[];
+    const connected = `[Delta] This Pi session is now connected to the Delta thread: ${publishedUrl}`;
     try {
       const state = await first.client.getState();
       sessionId = state.sessionId;
       sessionFile = state.sessionFile!;
 
-      await first.client.promptAndWait("hi");
+      expect(await inspect(first)).toEqual({ sections: [], skill: true, notices: [] });
       await first.client.prompt("/delta-link");
       await waitUntil(
         () => first.notices().includes("Delta · This session isn't syncing to Delta yet. Run /delta-share to start."),
@@ -1810,13 +1829,24 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 
       await first.client.prompt(share);
       await first.waitForWidget(["● Delta · Organization · Uploading (conversation)"]);
-      await first.client.promptAndWait("before publication");
+      const pending = await inspect(first);
+      sections = pending.sections;
+      expect(sections).toEqual([expect.stringContaining("@zed-industries/delta-pi")]);
+      expect(pending.notices).toEqual([]);
       const threadId = delta.listThreads().find((thread) => thread.external_id === sessionId)!.id;
       await waitUntil(() => transcript(delta, threadId).length === 4, "chat to record while publication is queued");
 
       writeFileSync(publish, "");
       await first.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
       expect(first.notices().some((notice) => notice.includes(publishedUrl))).toBe(false);
+      expect(await inspect(first)).toEqual({ sections, skill: true, notices: [connected] });
+      await waitUntil(() => transcript(delta, threadId).length >= 6, "the next reply");
+      expect(transcript(delta, threadId)).not.toContain(connected);
+      const question = "/skill:delta-threads Why was this changed?";
+      await first.client.promptAndWait(question);
+      expect(await first.client.getLastAssistantText()).toBe("Loaded the Delta skill.");
+      await waitUntil(() => transcript(delta, threadId).includes("Loaded the Delta skill."), "skill reply");
+      expect(transcript(delta, threadId).slice(-2)).toEqual([question, "Loaded the Delta skill."]);
 
       await first.client.prompt("/delta-link");
       await waitUntil(
@@ -1827,14 +1857,36 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await first.stop();
     }
 
-    const second = await startPi({ dir, env, sessionFile });
+    const second = await startPi({ dir, env, sessionFile, extraArgs });
     try {
       expect((await second.client.getState()).sessionId).toBe(sessionId);
       await second.waitForWidget([`● Delta · Organization · ${CONVERSATION_ONLY} · ${publishedUrl}`]);
       expect(second.notices().some((notice) => notice.includes(publishedUrl))).toBe(false);
+      expect(await inspect(second)).toEqual({ sections, skill: true, notices: [connected] });
+      await second.client.prompt("/delta-pause");
+      const paused = "[Delta] The user paused synchronization with Delta.";
+      expect(await inspect(second)).toEqual({ sections, skill: true, notices: [connected, paused] });
+      await second.client.prompt("/delta-resume");
+      expect(await inspect(second)).toEqual({
+        sections,
+        skill: true,
+        notices: [connected, paused, "[Delta] The user resumed synchronization with Delta."],
+      });
       expect(existsSync(statusCalled)).toBe(false);
     } finally {
       await second.stop();
+    }
+
+    const custom = await startPi({
+      dir,
+      env,
+      sessionFile,
+      extraArgs: ["--no-skills", "--system-prompt", "Custom instructions"],
+    });
+    try {
+      expect(await inspect(custom)).toMatchObject({ sections: [], skill: false });
+    } finally {
+      await custom.stop();
     }
   });
 

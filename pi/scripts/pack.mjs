@@ -34,14 +34,14 @@ function pack(destination) {
     filter: (path) => !["node_modules", "package.json", "test"].includes(basename(path)),
   });
   cpSync(join(pi, "pi"), join(staging, "pi", "pi"), { recursive: true });
-  for (const file of ["README.md", "LICENSE"]) {
-    cpSync(join(pi, file), join(staging, file));
+  for (const file of ["README.md", "LICENSE", "skills"]) {
+    cpSync(join(pi, file), join(staging, file), { recursive: true });
   }
 
   const manifest = JSON.parse(readFileSync(join(pi, "package.json"), "utf8"));
   delete manifest.devDependencies;
   delete manifest.scripts;
-  manifest.files = ["core", "pi/pi", "README.md", "LICENSE"];
+  manifest.files = ["core", "pi/pi", "skills", "README.md", "LICENSE"];
   // Keep adapter imports identical in the checkout and in the installed package.
   manifest.pi.extensions = manifest.pi.extensions.map((entry) => `./pi/${entry.slice(2)}`);
   writeFileSync(join(staging, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -75,6 +75,10 @@ async function testPackage(tarball) {
     assert(
       commands.some(({ name }) => name === "delta-share"),
       `Delta did not load from ${extension}`,
+    );
+    assert(
+      commands.some(({ name }) => name === "skill:delta-threads"),
+      "Pi did not discover the Delta skill",
     );
   } finally {
     await client.stop();

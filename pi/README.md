@@ -68,6 +68,8 @@ Delta syncs the working copy of a Git repository, called a **worktree** in Delta
 
 With [Agent Blame](https://delta.dev/docs/agents/agent-blame), you can trace a line of code back to the `bash`, `edit`, or `write` call that changed it. Edits made before sync connects may not have a matching tool call.
 
+Ask Pi why a change was made, or run `/skill:delta-threads` with a question or a Delta thread link. The bundled skill helps Pi look up earlier conversations with the Delta CLI, even if you haven't shared your current session.
+
 ### Work across repositories
 
 If you started Pi in `web` and need to work on `api` too, add it to the same thread:
