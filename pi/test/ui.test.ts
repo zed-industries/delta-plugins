@@ -43,17 +43,6 @@ test("Pi draws messages and comments under their author, and recovery as a short
     quote: "The original passage is longer than the width below.",
     text: "Could this be simpler?",
   });
-  const render = (entry: Omit<typeof message, "details"> & { details: unknown }, width: number, expanded = false) => {
-    const component = new CustomMessageComponent(
-      { ...entry, role: "custom", timestamp: 0 },
-      renderRemoteMessage,
-      undefined,
-      2,
-    );
-    component.setExpanded(expanded);
-    return plainLines(component.render(width));
-  };
-
   expect(render(message, 80)).toEqual(["  Ada (person)", "   No thanks"]);
   expect(render(reply, 80)).toEqual(["  Ada (agent)", "  You're welcome"]);
   const fullComment = [
@@ -136,6 +125,133 @@ test("Pi draws messages and comments under their author, and recovery as a short
     "Delta: Both the local checkout “sales & ops” and the shared worktree changed. Delta kept the shared changes and saved the local edits separately. You can ask the agent to show you the saved edits or merge them into the worktree.",
   );
   expect(recovery.content).toContain("delta worktree merge fork --into parent --version saved");
+});
+
+test.each(["completed", "failed", "stopped"])(
+  "Pi folds a %s subagent's response without changing model input",
+  (status) => {
+    initTheme("dark", false);
+    const title = `Agent ${status}: Review`;
+    const text = [
+      title,
+      `<subagent-completion from="Review" sender_id="abc" status="${status}">`,
+      "**Checked** `a &lt; b &amp;&amp; b &gt; c`",
+      "</subagent-completion>",
+      "Counts use source versions captured at completion.",
+    ].join("\n");
+    const entry = notice("agent_note", text);
+    expect(render(entry, 80)).toEqual([`  model ${title}`]);
+    expect(render(entry, 80, true)).toEqual([`  model ${title}`, "  Checked a < b && b > c"]);
+    expect(entry.content).toContain(text);
+  },
+);
+
+test("Pi leaves direct notes, plain reverts and literal XML visible", () => {
+  initTheme("dark", false);
+  for (const tag of ["agent-message", "session-message"]) {
+    const entry = notice("agent_note", `Received message\n<${tag} from="Review">\nUse \`&lt;edited&gt;\`\n</${tag}>`);
+    expect(render(entry, 80)).toEqual(['  model Message from "Review"', "  Use <edited>"]);
+  }
+  expect(render(notice("external_edits", "Reverted edits to README.md"), 80)).toContain(
+    "  Reverted edits to README.md",
+  );
+  const literal = remoteMessageEntry({
+    tag: "message",
+    id: "m",
+    author: { name: "Ada", userId: null },
+    agent: true,
+    text: 'Example\n```\n<subagent-completion from="Review">\nhello\n</subagent-completion>\n```',
+  });
+  expect(render(literal, 80).join("\n")).toContain('<subagent-completion from="Review">');
+});
+
+test("external edits fold by worktree but keep view-only warnings visible", () => {
+  initTheme("dark", false);
+  const text = `External changes: src/main.rs, README.md
+<external-edits worktree="app &amp; web">
+<created>
+README.md
+</created>
+<deleted>
+old/ (3 files)
+</deleted>
+<renamed>
+a -> b
+</renamed>
+<skipped-untracked-directory path="tmp/"/>
+<edited>
+icon.png
+</edited>
+<edited file="lock" hunks="2"/>
+<edited file="src/main.rs">
+@@ -4,1 +7,1 @@
+-before
++<created>&amp;</created>
+</edited>
+</external-edits>
+
+<external-edits worktree="lib">
+<sparse-checkout-changed from="all" to="src"/>
+<git-head-moved from-branch="main" to-branch="dev" from-commit="123456789" to-commit="abcdef012" edited="2"/>
+<not-recorded-view-only viewer="Ada">
+local.txt
+</not-recorded-view-only>
+</external-edits>`;
+  const entry = notice("external_edits", text);
+  const folded = [
+    "   External changes · src/main.rs, README.md",
+    "   Delta couldn't record changes in lib: Ada has view-only access.",
+  ];
+  expect(render(entry, 100)).toEqual(folded);
+  expect(render(entry, 100, true)).toEqual([
+    ...folded,
+    "   app & web",
+    "   +  README.md",
+    "   −  old/ (3 files)",
+    "      a → b",
+    "   ·  tmp/  (untracked directory skipped)",
+    "   ~  icon.png",
+    "   ~  lock (2 hunks)",
+    "   ~  src/main.rs",
+    "      @@ -4,1 +7,1 @@",
+    "      -4 before",
+    "      +7 <created>&amp;</created>",
+    "   lib",
+    "   all → src  · sparse checkout",
+    "   main 1234567 → dev abcdef0 (2 edited)  · Git HEAD",
+    "   !  local.txt  (not recorded)",
+  ]);
+  expect(entry.content).toContain(text);
+});
+
+test("a single worktree named in the summary needs no separate heading", () => {
+  initTheme("dark", false);
+  const entry = notice(
+    "external_edits",
+    `External changes: sparse checkout changed in app
+<external-edits worktree="app">
+<sparse-checkout-changed from="full checkout" to="src"/>
+</external-edits>`,
+  );
+  expect(render(entry, 80, true)).toEqual([
+    "   External changes · sparse checkout changed in app",
+    "   full checkout → src  · sparse checkout",
+  ]);
+});
+
+test("a cut-off notice keeps the visible body and truncation marker, not partial closing tags", () => {
+  initTheme("dark", false);
+  const cut = "\n[Truncated: exceeds Delta's size limit]";
+  const completion = notice(
+    "agent_note",
+    `Agent completed: Review\n<subagent-completion from="Review">\nDone\n</subagent-co${cut}`,
+  );
+  const edits = notice(
+    "external_edits",
+    `External changes: f\n<external-edits worktree="demo">\n<edited file="f">\n@@ -1 +1 @@\n+Done\n</edi${cut}`,
+  );
+  expect(render(completion, 80, true).slice(-2)).toEqual(["  Done", `  ${cut.trim()}`]);
+  expect(render(edits, 80, true).slice(-2)).toEqual(["      +1 Done", `   ${cut.trim()}`]);
 });
 
 test("Pi links the comment filename only through the matching live checkout", () => {
@@ -274,6 +390,32 @@ test("remote tools use Pi's numbered diff and expandable output without changing
   expect(plainLines(component.render(80))).toContain("   Output 12");
   expect(tool.content).toBe(`[Delta] Tool: Edit (completed) (Ada)\n\n${patch}\n\n${output}`);
 });
+
+function notice(kind: "external_edits" | "agent_note", text: string) {
+  return remoteMessageEntry({
+    tag: "transcript_item",
+    id: "notice",
+    author: { name: "model", userId: null },
+    kind,
+    label: kind === "agent_note" ? 'Message from "Review"' : "External edits",
+    text,
+  });
+}
+
+function render(
+  entry: Omit<ReturnType<typeof remoteMessageEntry>, "details"> & { details: unknown },
+  width: number,
+  expanded = false,
+) {
+  const component = new CustomMessageComponent(
+    { ...entry, role: "custom", timestamp: 0 },
+    renderRemoteMessage,
+    undefined,
+    2,
+  );
+  component.setExpanded(expanded);
+  return plainLines(component.render(width));
+}
 
 function plainLines(lines: readonly string[]): string[] {
   return lines

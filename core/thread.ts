@@ -130,6 +130,8 @@ export type WatchUpdate =
 
 export type RemoteOutputBlock = { tag: "text" | "diff"; text: string };
 
+export const OVERSIZED_TRUNCATION_NOTICE = "\n[Truncated: exceeds Delta's size limit]";
+
 export type RemoteMessage = { id: string } & (
   | { tag: "recovery_fork"; text: string }
   | ({ author: { name: string | null; userId: string | null } } & (
@@ -156,6 +158,7 @@ export type RemoteMessage = { id: string } & (
           kind: "thinking" | "agent_note" | "external_edits";
           label: string;
           text: string;
+          omittedViewOnlyChanges?: true;
         }
       | { tag: "land_result"; text: string; metadata: readonly LandMetadataField[] }
       | {

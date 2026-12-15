@@ -2,6 +2,7 @@ import { matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
 import type { ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
 import { readLandMetadata } from "../land-result.ts";
+import { OVERSIZED_TRUNCATION_NOTICE } from "../thread.ts";
 import type {
   CommandError,
   MountedCheckout,
@@ -571,7 +572,6 @@ const MAX_BATCH_RECORDS = 128;
 const MAX_BATCH_BYTES = 2_000_000;
 // Keep serialized JSONL lines comfortably below Delta's 16 MiB per-record hard limit.
 const MAX_RECORD_BYTES = 15 * 1024 * 1024;
-const OVERSIZED_TRUNCATION_NOTICE = "\n[Truncated: exceeds Delta's size limit]";
 const OVERSIZED_IMAGE_NOTICE = "[Image omitted: exceeds Delta's size limit]";
 
 const UTF8_ENCODER = new TextEncoder();
@@ -935,6 +935,11 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       }
 
       if (!text) return null;
+      const bounded = truncateText(text, 12_000);
+      // An earlier worktree's diff can push a later view-only warning past the model input limit.
+      const warning = "\n<not-recorded-view-only";
+      const lastWarning = description.kind === "external_edits" && bounded !== text ? text.lastIndexOf(warning) : -1;
+      const omittedViewOnlyChanges = lastWarning !== -1 && bounded.indexOf(">", lastWarning) === -1;
       return {
         tag: "remote_message",
         message: {
@@ -943,7 +948,8 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
           author: watchAuthor(author),
           kind: description.kind,
           label: truncateText(description.label, 240),
-          text: truncateText(text, 12_000),
+          text: bounded,
+          ...(omittedViewOnlyChanges ? { omittedViewOnlyChanges: true } : {}),
         },
       };
     }

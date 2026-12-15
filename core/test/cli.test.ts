@@ -313,6 +313,14 @@ describe("DeltaCli.watchThread", () => {
         ],
       },
     };
+    const largeEdits = `External changes: f\n<external-edits worktree="app">\n<edited file="f">\n+${"a".repeat(12000)}
+</edited>
+</external-edits>
+<external-edits worktree="lib">
+<not-recorded-view-only>
+local.txt
+</not-recorded-view-only>
+</external-edits>`;
     const items = [
       ...hiddenKinds.map((kind) => ({ id: kind, kind, content: { text: "Delta-only activity" } })),
       { id: "thought", kind: "agent_thought", content: { text: "Read the notes first." } },
@@ -323,6 +331,7 @@ describe("DeltaCli.watchThread", () => {
         content: { peer: "Review thread", direction: "sent", text: "Check the notes." },
       },
       { id: "edits", kind: "external_edits", content: { text: "A collaborator changed note.txt." } },
+      { id: "large", kind: "external_edits", content: { text: largeEdits } },
       {
         id: "landed",
         kind: "land_result",
@@ -362,6 +371,18 @@ describe("DeltaCli.watchThread", () => {
         tag: "remote_message",
         message: { tag: "transcript_item", id, author, kind, label, text },
       })),
+      {
+        tag: "remote_message",
+        message: {
+          tag: "transcript_item",
+          id: "large",
+          author,
+          kind: "external_edits",
+          label: "External edits",
+          text: `${largeEdits.slice(0, 12000)}\n[Truncated: exceeds Delta's size limit]`,
+          omittedViewOnlyChanges: true,
+        },
+      },
       {
         tag: "remote_message",
         message: {

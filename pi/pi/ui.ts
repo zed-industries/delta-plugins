@@ -15,6 +15,7 @@ import {
   hyperlink,
   Loader,
   Markdown,
+  Spacer,
   styleTextWithAnsi,
   Text,
   truncateToWidth,
@@ -31,10 +32,12 @@ import type {
   Failure,
   Notice,
   Publication,
+  RemoteOutputBlock,
   ThreadConnectionState,
   ThreadMountState,
   ThreadState,
 } from "../../core/thread.ts";
+import { readEditBlocks, unescapeXml } from "./remote.ts";
 import type { RemoteDisplay } from "./remote.ts";
 
 export type StatusBarTheme = Pick<Theme, "fg" | "bold">;
@@ -407,14 +410,14 @@ export function renderRemoteMessage(
   const key = isRecord(message.details) && typeof message.details.key === "string" ? message.details.key : "";
   if (typeof message.content === "string" && key.startsWith("recovery_fork:")) {
     const directory = /^<local-changes-forked directory="([^"]*)"/m.exec(message.content)?.[1];
-    const escapes: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
-    const checkout = directory
-      ?.split(/[\\/]+/)
-      .filter(Boolean)
-      .at(-1)
-      ?.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => escapes[name]!)
-      .replace(/\s+/g, " ")
-      .trim();
+    const checkout =
+      directory &&
+      unescapeXml(directory)
+        .split(/[\\/]+/)
+        .filter(Boolean)
+        .at(-1)
+        ?.replace(/\s+/g, " ")
+        .trim();
     const folder = checkout ? `the local checkout “${checkout}”` : "a local checkout";
     box.addChild(
       new Text(
@@ -511,10 +514,40 @@ export function renderRemoteMessage(
 
   const body = display.indent ? new Box(2, 0) : box;
   const heading = `${author} ${theme.fg("dim", display.action)}`;
-  const { file } = display;
-  if (file === undefined) {
+  const edits = display.externalEdits;
+  if (edits || (display.style === "completion" && display.text)) {
+    const card = edits ? new Box(1, options.expanded ? 1 : 0, (line) => theme.bg("toolPendingBg", line)) : box;
+    if (edits) {
+      box.addChild(card);
+    }
+    const summary = edits
+      ? `${theme.fg("customMessageLabel", theme.bold("External changes"))} ${theme.fg("dim", "·")} ${display.action}`
+      : display.action;
+    const shortcut = options.expanded ? "" : options.keyText("app.tools.expand");
+    const hint = shortcut ? theme.fg("muted", ` (${shortcut} to expand)`) : "";
+    const compact = shortcut ? theme.fg("muted", ` (${shortcut})`) : "";
+    card.addChild({
+      render(width) {
+        if (edits && options.expanded) return wrapTextWithAnsi(summary, width);
+        if (!edits && visibleWidth(heading + hint) <= width) return [heading + hint];
+        if (visibleWidth(summary + hint) <= width) return [summary + hint];
+        if (visibleWidth(summary + compact) <= width) return [summary + compact];
+        return [truncateToWidth(summary, width)];
+      },
+      invalidate() {},
+    });
+    if (edits?.warning) {
+      card.addChild(new Text(theme.fg("warning", edits.warning), 0, 0));
+    }
+    if (!options.expanded) return box;
+    if (edits) {
+      renderExternalEdits(card, edits, theme);
+      return box;
+    }
+  } else if (display.file === undefined) {
     body.addChild(singleLine(heading));
   } else {
+    const { file } = display;
     const label = stripVTControlCharacters(file.path).replace(/\s+/g, " ").trim();
     const range = theme.fg("dim", stripVTControlCharacters(file.range));
     const relativePath =
@@ -575,6 +608,58 @@ export function renderRemoteMessage(
   return box;
 }
 
+function renderExternalEdits(card: Box, edits: NonNullable<RemoteDisplay["externalEdits"]>, theme: Theme) {
+  for (const [index, { tag, text }] of edits.blocks.entries()) {
+    if (index === 0 || tag === "worktree" || edits.blocks[index - 1]?.tag === "diff") {
+      card.addChild(new Spacer(1));
+    }
+    let row: string;
+    switch (tag) {
+      case "worktree":
+        row = theme.fg("accent", theme.bold(text));
+        break;
+
+      case "created":
+        row = `${theme.fg("success", "+")}  ${text}`;
+        break;
+
+      case "deleted":
+        row = `${theme.fg("error", "−")}  ${text}`;
+        break;
+
+      case "edited":
+        row = `${theme.fg("accent", "~")}  ${text}`;
+        break;
+
+      case "renamed":
+        row = `   ${text.replace(" -> ", theme.fg("accent", " → "))}`;
+        break;
+
+      case "skipped":
+        row = theme.fg("muted", `·  ${text}  (untracked directory skipped)`);
+        break;
+
+      case "not-recorded-view-only":
+        row = theme.fg("warning", `!  ${text}  (not recorded)`);
+        break;
+
+      case "git":
+      case "sparse":
+        row = `${text}  ${theme.fg("muted", tag === "git" ? "· Git HEAD" : "· sparse checkout")}`;
+        break;
+
+      case "diff":
+        card.addChild(new Text(renderDiff(numberUnifiedDiff(text)), 3, 0));
+        continue;
+
+      case "text":
+        row = theme.fg("muted", text);
+        break;
+    }
+    card.addChild(new Text(row, 0, 0));
+  }
+}
+
 // Pi's diff renderer expects a marker followed by a line number and the line's text.
 function numberUnifiedDiff(patch: string): string {
   let oldLine: number | null = null;
@@ -606,7 +691,8 @@ function numberUnifiedDiff(patch: string): string {
 function readRemoteDisplay(details: unknown): RemoteDisplay | null {
   if (!isRecord(details) || !isRecord(details.display)) return null;
 
-  const { author, person, action, quote, text, style, output, landMetadata, file, indent } = details.display;
+  const { author, person, action, quote, text, style, output, externalEdits, landMetadata, file, indent } =
+    details.display;
   if (
     typeof author !== "string" ||
     typeof person !== "string" ||
@@ -616,26 +702,21 @@ function readRemoteDisplay(details: unknown): RemoteDisplay | null {
   ) {
     return null;
   }
-  const blocks: unknown[] = isRecord(output) && Array.isArray(output.blocks) ? output.blocks : [];
-  const failed = isRecord(output) ? output.failed : null;
-  const result =
-    typeof failed === "boolean"
-      ? {
-          failed,
-          blocks: blocks.filter(
-            (block): block is NonNullable<RemoteDisplay["output"]>["blocks"][number] =>
-              isRecord(block) && (block.tag === "text" || block.tag === "diff") && typeof block.text === "string",
-          ),
-        }
-      : undefined;
   return {
     author,
     person,
     action,
     quote,
     text,
-    style: style === "user" || style === "thinking" ? style : undefined,
-    output: result,
+    style: style === "user" || style === "thinking" || style === "completion" ? style : undefined,
+    output:
+      isRecord(output) && typeof output.failed === "boolean"
+        ? { failed: output.failed, blocks: Array.isArray(output.blocks) ? output.blocks.filter(isOutputBlock) : [] }
+        : undefined,
+    externalEdits:
+      isRecord(externalEdits) && typeof externalEdits.warning === "string"
+        ? { warning: externalEdits.warning, blocks: readEditBlocks(externalEdits.blocks) }
+        : undefined,
     landMetadata: Array.isArray(landMetadata) ? readLandMetadata(landMetadata) : undefined,
     file:
       isRecord(file) && typeof file.path === "string" && typeof file.range === "string"
@@ -647,6 +728,10 @@ function readRemoteDisplay(details: unknown): RemoteDisplay | null {
         : undefined,
     indent: indent === true,
   };
+}
+
+function isOutputBlock(block: unknown): block is RemoteOutputBlock {
+  return isRecord(block) && (block.tag === "text" || block.tag === "diff") && typeof block.text === "string";
 }
 
 // Entries saved before the renderer only have the model-facing text.
