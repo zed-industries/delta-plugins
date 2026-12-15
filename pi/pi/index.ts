@@ -535,6 +535,7 @@ export default function delta(pi: ExtensionAPI): void {
           root: {
             tag: "active",
             mode: "joined",
+            checkouts: {},
             producerId: root,
             threadId,
             url: null,
@@ -688,24 +689,16 @@ export default function delta(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("delta-detach", {
-    description: "Remove a repository from the Delta thread without deleting its files: /delta-detach [<name-or-path>]",
+    description: "List repositories or remove one from the Delta thread: /delta-detach [<name-or-path>]",
     handler: async (args, ctx) => {
       const thread = currentThread();
       if (thread === null) return;
 
-      if (thread.joinedThread() !== null) {
-        notifyNotice({ tag: "joined_checkouts_managed" }, ctx);
-        return;
-      }
-
       const target = args.trim();
-      const directories = thread.checkoutDirectories();
+      const checkouts = thread.checkouts();
       if (!target) {
-        notify(
-          directories.length ? `Checkouts:\n${directories.join("\n")}` : "This session has no checkouts.",
-          "info",
-          ctx,
-        );
+        const lines = checkouts.map(({ name, directory }) => (name ? `${name}: ${directory}` : directory));
+        notify(lines.length ? `Checkouts:\n${lines.join("\n")}` : "This session has no checkouts.", "info", ctx);
         return;
       }
 
@@ -715,9 +708,12 @@ export default function delta(pi: ExtensionAPI): void {
         // A deleted checkout can still be detached by its recorded path.
         const canonical = await realpath(path).catch(() => path);
         if (currentThread() !== thread) return;
+        const directories = checkouts.map((item) => item.directory);
         directory = containingCheckout(canonical, directories) ?? containingCheckout(path, directories);
       } else {
-        const matches = directories.filter((path) => basename(path) === target);
+        const matches = checkouts
+          .filter((item) => item.name === target || basename(item.directory) === target)
+          .map((item) => item.directory);
         if (matches.length > 1) {
           notify(
             `More than one checkout is named ${target}. Use one of these paths:\n${matches.join("\n")}`,
@@ -731,6 +727,15 @@ export default function delta(pi: ExtensionAPI): void {
 
       if (directory === undefined) {
         notifyNotice({ tag: "checkout_not_found" }, ctx);
+        return;
+      }
+      // Delta can reclaim a temporary checkout on detach, even with --keep-checkouts.
+      if (thread.joinedThread() && containingCheckout(ctx.cwd, [directory])) {
+        notify(
+          "Pi is running in this joined checkout. Detach it from another session after leaving this one.",
+          "warning",
+          ctx,
+        );
         return;
       }
       thread.dispatch({ tag: "detach_checkout", directory }, ctx);

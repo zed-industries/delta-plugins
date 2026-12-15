@@ -480,7 +480,7 @@ export type MountedThread = {
   threadId: ThreadId;
   owner: string;
   directory: string;
-  worktrees: (MountedCheckout & { name: string })[];
+  worktrees: MountedCheckout[];
   ended: Promise<CommandError>;
 };
 

@@ -12,6 +12,7 @@ const splitAfter = entryId("split");
 const parent = {
   tag: "active",
   mode: "joined",
+  checkouts: {},
   threadId: threadId("parent"),
   producerId: root,
   url: null,

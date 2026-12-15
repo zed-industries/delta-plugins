@@ -31,6 +31,7 @@ export type SavedThreadState =
       url: string | null;
       cursor: RecordingCursor;
       owner: string;
+      checkouts: Record<string, SavedCheckout>;
     }
   | {
       tag: "paused";
@@ -40,6 +41,7 @@ export type SavedThreadState =
       url: string | null;
       cursor: RecordingCursor;
       owner: string;
+      checkouts: Record<string, SavedCheckout>;
     };
 
 export type ForkPoint =
@@ -122,9 +124,18 @@ type Checkouts = {
   child?: ChildCheckout;
 };
 
-export type ReadyMounts = Checkouts | { tag: "thread"; owner: string; state: ThreadMountState };
+export type ReadyMounts =
+  | Checkouts
+  | {
+      tag: "thread";
+      owner: string;
+      state: ThreadMountState;
+      // Only explicit local checkouts and pending detaches belong to Pi.
+      checkouts: Record<string, CheckoutState>;
+      child?: never;
+    };
 
-export type MountedCheckout = { reference: WorktreeRef; directory: string };
+export type MountedCheckout = { reference: WorktreeRef; directory: string; name: string };
 
 export type ThreadMountState =
   | { tag: "mounting"; opId: OpId; attempt: number }
@@ -352,8 +363,7 @@ export type Notice =
         | "checkout_already_opening"
         | "checkout_detach_pending"
         | "checkout_not_found"
-        | "detach_not_ready"
-        | "joined_checkouts_managed";
+        | "detach_not_ready";
     };
 
 export type StepResult = {
@@ -436,6 +446,7 @@ export class Thread {
         url: thread.url,
         cursor,
         owner: thread.mounts.owner,
+        checkouts: savedCheckouts(thread.mounts),
       };
     }
 
@@ -832,12 +843,10 @@ export class Thread {
             if (watch.tag === "live") {
               const previous = watch.publication;
               watch.publication = update.publication;
-              if (thread.mounts.tag === "checkouts") {
-                if (!matchesPublication(previous, watch.publication)) {
-                  this.#deferOpeningCheckouts(effects);
-                }
-                this.#connectWaitingCheckouts(effects, notices);
+              if (!matchesPublication(previous, watch.publication)) {
+                this.#deferOpeningCheckouts(effects);
               }
+              this.#connectWaitingCheckouts(effects, notices);
             }
             break;
 
@@ -939,7 +948,7 @@ export class Thread {
       }
 
       case "checkout_lease": {
-        if (mounts?.tag !== "checkouts") break;
+        if (!mounts) break;
         const checkout = mounts.checkouts[event.directory];
         if (checkout?.tag === "opening" && checkout.opId === event.opId && checkout.reference !== null) {
           checkout.leaseId ??= event.leaseId;
@@ -958,16 +967,20 @@ export class Thread {
           break;
         }
         if (state.tag === "paused") {
-          notices.push({ tag: state.mode === "joined" ? "joined_checkouts_managed" : "attach_paused" });
+          notices.push({ tag: "attach_paused" });
           break;
         }
         if (state.thread.tag !== "ready") {
           notices.push({ tag: "attach_connecting" });
           break;
         }
-        if (state.thread.mounts.tag === "thread") {
-          // TODO: Support /delta-attach on joined threads (enforcing org policy via watch publication).
-          notices.push({ tag: "joined_checkouts_managed" });
+        const { mounts } = state.thread;
+        if (
+          mounts.tag === "thread" &&
+          mounts.state.tag === "mounted" &&
+          mounts.state.worktrees.some((item) => item.directory === event.directory)
+        ) {
+          notices.push({ tag: "checkout_already_mounted" });
           break;
         }
 
@@ -995,16 +1008,10 @@ export class Thread {
       }
 
       case "connect_checkout_result": {
-        if (
-          this.#state.tag !== "active" ||
-          this.#state.thread.tag !== "ready" ||
-          this.#state.thread.mounts.tag !== "checkouts"
-        ) {
-          break;
-        }
+        if (!mounts) break;
 
         const { directory, opId } = event;
-        const { checkouts } = this.#state.thread.mounts;
+        const { checkouts } = mounts;
         const checkout = checkouts[directory];
         if (checkout?.tag !== "opening" || checkout.opId !== opId) break;
 
@@ -1026,16 +1033,10 @@ export class Thread {
       }
 
       case "checkout_mount_ended": {
-        if (
-          this.#state.tag !== "active" ||
-          this.#state.thread.tag !== "ready" ||
-          this.#state.thread.mounts.tag !== "checkouts"
-        ) {
-          break;
-        }
+        if (!mounts) break;
 
         const { directory, opId } = event;
-        const checkout = this.#state.thread.mounts.checkouts[directory];
+        const checkout = mounts.checkouts[directory];
         if (checkout?.tag === "mounted" && checkout.opId === opId) {
           this.#checkoutFailed(directory, checkout, 1, event.error, effects, notices);
         }
@@ -1043,13 +1044,7 @@ export class Thread {
       }
 
       case "retry_checkout": {
-        if (
-          this.#state.tag !== "active" ||
-          this.#state.thread.tag !== "ready" ||
-          this.#state.thread.mounts.tag !== "checkouts"
-        ) {
-          break;
-        }
+        if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") break;
 
         const { directory, opId } = event;
         const { threadId } = this.#state.thread;
@@ -1076,16 +1071,8 @@ export class Thread {
 
       case "detach_checkout": {
         const state = this.#state;
-        if (state.tag === "paused" && state.mode === "joined") {
-          notices.push({ tag: "joined_checkouts_managed" });
-          break;
-        }
         if (state.tag !== "active" || state.thread.tag !== "ready") {
           notices.push({ tag: "detach_not_ready" });
-          break;
-        }
-        if (state.thread.mounts.tag === "thread") {
-          notices.push({ tag: "joined_checkouts_managed" });
           break;
         }
 
@@ -1095,7 +1082,12 @@ export class Thread {
         const checkout = checkouts[directory];
 
         if (checkout === undefined) {
-          notices.push({ tag: "checkout_not_found" });
+          const managed = joinedCheckouts(state.thread.mounts).find((item) => item.directory === directory);
+          if (managed) {
+            checkouts[directory] = this.#startCheckoutDetach(threadId, directory, managed.reference, 1, effects);
+          } else {
+            notices.push({ tag: "checkout_not_found" });
+          }
           break;
         }
 
@@ -1142,21 +1134,20 @@ export class Thread {
       }
 
       case "detach_checkout_result": {
-        if (
-          this.#state.tag !== "active" ||
-          this.#state.thread.tag !== "ready" ||
-          this.#state.thread.mounts.tag !== "checkouts"
-        ) {
-          break;
-        }
+        if (!mounts) break;
 
         const { directory, opId, result } = event;
-        const { checkouts } = this.#state.thread.mounts;
+        const { checkouts } = mounts;
         const checkout = checkouts[directory];
         if (checkout?.tag !== "detaching" || checkout.opId !== opId) break;
 
         if (result.ok) {
           delete checkouts[directory];
+          if (mounts.tag === "thread" && mounts.state.tag === "mounted") {
+            mounts.state.worktrees = mounts.state.worktrees.filter(
+              (item) => !matchesWorktreeRef(checkout.reference, item.reference),
+            );
+          }
           notices.push({ tag: "checkout_detached", directory });
         } else {
           this.#checkoutFailed(directory, checkout, checkout.attempt, result.error, effects, notices);
@@ -1284,9 +1275,8 @@ export class Thread {
             });
           }
           cancelWatch(watch, effects);
-          if (mounts.tag === "checkouts") {
-            cancelCheckouts(mounts, effects);
-          } else {
+          cancelCheckouts(mounts, effects);
+          if (mounts.tag === "thread") {
             cancelThreadMount(mounts.state, effects);
           }
         }
@@ -1415,7 +1405,11 @@ export class Thread {
       this.#discoverCheckout(mounts, checkouts, 1, effects);
       return;
     }
-    mounts.checkouts = Object.fromEntries<CheckoutState>(
+    mounts.checkouts = this.#restoreCheckouts(id, checkouts, effects);
+  }
+
+  #restoreCheckouts(id: ThreadId, checkouts: Record<string, SavedCheckout>, effects: Effect[]) {
+    return Object.fromEntries<CheckoutState>(
       Object.entries(checkouts).map(([directory, checkout]) => [
         directory,
         "detach" in checkout
@@ -1437,7 +1431,12 @@ export class Thread {
         url,
         watch: { tag: "idle" },
         upload: null,
-        mounts: { tag: "thread", owner, state: { tag: "blocked" } },
+        mounts: {
+          tag: "thread",
+          owner,
+          state: { tag: "blocked" },
+          checkouts: this.#restoreCheckouts(threadId, recording.checkouts, effects),
+        },
       },
       cursor,
     };
@@ -1456,6 +1455,7 @@ export class Thread {
         url: state.thread.url,
         cursor: state.cursor,
         owner: state.thread.mounts.owner,
+        checkouts: savedCheckouts(state.thread.mounts),
       };
       return;
     }
@@ -1505,13 +1505,7 @@ export class Thread {
   }
 
   #connectWaitingCheckouts(effects: Effect[], notices: Notice[]): void {
-    if (
-      this.#state.tag !== "active" ||
-      this.#state.thread.tag !== "ready" ||
-      this.#state.thread.mounts.tag !== "checkouts"
-    ) {
-      return;
-    }
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
     const {
       watch,
       mounts: { checkouts },
@@ -1526,13 +1520,7 @@ export class Thread {
   }
 
   #deferOpeningCheckouts(effects: Effect[]): void {
-    if (
-      this.#state.tag !== "active" ||
-      this.#state.thread.tag !== "ready" ||
-      this.#state.thread.mounts.tag !== "checkouts"
-    ) {
-      return;
-    }
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
     const { checkouts } = this.#state.thread.mounts;
     for (const [directory, checkout] of Object.entries(checkouts)) {
@@ -1550,25 +1538,20 @@ export class Thread {
     notices: Notice[],
     ensureAttachment = false,
   ): void {
-    if (
-      this.#state.tag !== "active" ||
-      this.#state.thread.tag !== "ready" ||
-      this.#state.thread.mounts.tag !== "checkouts"
-    ) {
-      return;
-    }
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
-    const {
-      threadId,
-      watch,
-      mounts: { origin, checkouts },
-    } = this.#state.thread;
+    const { threadId, watch, mounts } = this.#state.thread;
+    const { checkouts } = mounts;
     if (watch.tag !== "live" || watch.publication === null || watch.worktrees === null) {
       checkouts[directory] = { tag: "waiting", reference, attempt };
       return;
     }
 
-    if (origin.tag === "root" && !matchesPublication(watch.publication, origin.publication)) {
+    if (
+      mounts.tag === "checkouts" &&
+      mounts.origin.tag === "root" &&
+      !matchesPublication(watch.publication, mounts.origin.publication)
+    ) {
       checkouts[directory] = { tag: "blocked", reference };
       notices.push({
         tag: "checkout_failed",
@@ -1602,13 +1585,7 @@ export class Thread {
     effects: Effect[],
     notices: Notice[],
   ): void {
-    if (
-      this.#state.tag !== "active" ||
-      this.#state.thread.tag !== "ready" ||
-      this.#state.thread.mounts.tag !== "checkouts"
-    ) {
-      return;
-    }
+    if (this.#state.tag !== "active" || this.#state.thread.tag !== "ready") return;
 
     const { checkouts } = this.#state.thread.mounts;
     const { reference } = checkout;
@@ -1698,7 +1675,7 @@ export class Thread {
     const thread = this.#state.thread;
     const { mounts, watch } = thread;
     // Connecting a checkout requires fresh publication and worktree metadata from the watch.
-    const needed = this.#watchRequested || (mounts.tag === "checkouts" && checkoutPending(mounts));
+    const needed = this.#watchRequested || checkoutPending(mounts);
     if (needed && watch.tag === "idle") {
       this.#startWatch(1, effects);
     } else if (!needed && watch.tag !== "idle") {
@@ -1779,7 +1756,18 @@ function cancelWatch(watch: WatchState, effects: Effect[]): void {
   }
 }
 
-function checkoutPending({ child, checkouts }: Checkouts): boolean {
+export function joinedCheckouts(mounts: ReadyMounts): readonly MountedCheckout[] {
+  if (mounts.tag !== "thread" || mounts.state.tag !== "mounted") return [];
+  // A remount can also report a temporary copy of an explicitly attached checkout.
+  return mounts.state.worktrees.filter(
+    (item) =>
+      !Object.values(mounts.checkouts).some(
+        (checkout) => checkout.reference !== null && matchesWorktreeRef(checkout.reference, item.reference),
+      ),
+  );
+}
+
+function checkoutPending({ child, checkouts }: ReadyMounts): boolean {
   return (
     child?.tag === "discovering" ||
     child?.tag === "backoff" ||
@@ -1791,14 +1779,12 @@ export function pendingShutdown(state: Readonly<ThreadState>): "checkout" | "rec
   if (state.tag !== "active") return null;
   const { thread } = state;
   if (thread.tag !== "ready") return thread.origin.tag === "subagent" ? "checkout" : "recording";
-  if (thread.mounts.tag === "checkouts") {
-    if (thread.mounts.child?.tag === "closed") return null;
-    if (checkoutPending(thread.mounts)) return "checkout";
-  }
+  if (thread.mounts.child?.tag === "closed") return null;
+  if (checkoutPending(thread.mounts)) return "checkout";
   return thread.recording.tag === "recording" ? "recording" : null;
 }
 
-function cancelCheckouts({ child, checkouts }: Checkouts, effects: Effect[]): void {
+function cancelCheckouts({ child, checkouts }: ReadyMounts, effects: Effect[]): void {
   if (child && "opId" in child) {
     effects.push({ tag: "cancel", opId: child.opId });
   }
@@ -1821,7 +1807,7 @@ function referenceToDetach(checkout: CheckoutState): WorktreeRef | null {
     : null;
 }
 
-function savedCheckouts({ child, checkouts }: Checkouts): Record<string, SavedCheckout> {
+function savedCheckouts({ child, checkouts }: ReadyMounts): Record<string, SavedCheckout> {
   if (child && "previous" in child) return child.previous;
   return Object.fromEntries(
     Object.entries(checkouts).map(([directory, checkout]) => {
@@ -1868,6 +1854,9 @@ export function parseSavedThreadState(value: unknown): Result<SavedThreadState, 
   const cursor = parseCursor(value.cursor);
   if (!cursor.ok) return cursor;
 
+  const checkouts = parseCheckouts(value.checkouts);
+  if (!checkouts.ok) return checkouts;
+
   if (value.mode === "joined") {
     if (!isNonEmptyString(value.threadId)) return err("invalid joined threadId");
     if (value.url !== null && !isNonEmptyString(value.url)) return err("invalid joined url");
@@ -1881,11 +1870,9 @@ export function parseSavedThreadState(value: unknown): Result<SavedThreadState, 
       url: value.url,
       cursor: cursor.value,
       owner: value.owner,
+      checkouts: checkouts.value,
     });
   }
-
-  const checkouts = parseCheckouts(value.checkouts);
-  if (!checkouts.ok) return checkouts;
 
   const binding = parseBinding(value.binding);
   if (!binding.ok) return binding;

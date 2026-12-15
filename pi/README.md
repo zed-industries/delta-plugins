@@ -72,7 +72,7 @@ If you started Pi in `web` and need to work on `api` too, add it to the same thr
 
 Pi stays in `web` and Delta syncs both repositories. To stop syncing `api`, run `/delta-detach api`. Your local files stay in place.
 
-**Limitation:** `/delta-attach` and `/delta-detach` work in sessions you shared from Pi, but not in sessions you joined with `/delta-join`.
+Run `/delta-detach` without arguments to list checkouts. Use a full path if two have the same name.
 
 ### Pause and resume
 

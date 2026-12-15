@@ -99,12 +99,20 @@ function statePublication(state: ThreadState) {
 }
 
 describe("Thread lifecycle", () => {
+  const joined = {
+    tag: "active",
+    mode: "joined",
+    producerId: "pi",
+    threadId: "t",
+    url: null,
+    owner: "owner",
+    cursor: { entryId: null, sequence: 1 },
+    checkouts: {},
+  };
+
   test.each([3, 4])("pause closes a claimed turn even if its receipt is missing (cursor %i)", (sequence) => {
     const cursor = { entryId: "entry", sequence, turn: { id: "local-run", sequence: 3 } };
-    const restored = Thread.restore(
-      { tag: "active", mode: "joined", producerId: "pi", threadId: "t", url: null, owner: "owner", cursor },
-      { now: () => 0 },
-    );
+    const restored = Thread.restore({ ...joined, cursor }, { now: () => 0 });
     if (!restored.ok) throw new Error(restored.error);
 
     const { thread: session } = restored.value;
@@ -117,10 +125,7 @@ describe("Thread lifecycle", () => {
 
   test("a superseded turn or fenced append targets only the matching Pi run", () => {
     const cursor = { entryId: "start", sequence: 4, turn: { id: "local-run", sequence: 3 } };
-    const restored = Thread.restore(
-      { tag: "active", mode: "joined", producerId: "pi", threadId: "t", url: null, owner: "owner", cursor },
-      { now: () => 0 },
-    );
+    const restored = Thread.restore({ ...joined, cursor }, { now: () => 0 });
     if (!restored.ok) throw new Error(restored.error);
     const { thread: session, effects } = restored.value;
     const watch = effects.find((effect) => effect.tag === "watch_thread");
@@ -1244,6 +1249,63 @@ describe("Thread lifecycle", () => {
     );
   });
 
+  test("joined checkout changes use fresh publication and retain exact detach intent across pause", () => {
+    const clock = { now: () => 0 };
+    const restored = Thread.restore(joined, clock, false);
+    if (!restored.ok) throw new Error(restored.error);
+    const { thread, effects } = restored.value;
+    const mount = effects.find((effect) => effect.tag === "mount_thread")!;
+    const managed = { directory: "/managed", reference: worktreeRef("original#t=1") };
+    thread.step({
+      tag: "mount_thread_result",
+      opId: mount.opId,
+      result: { ok: true, value: [{ ...managed, name: "managed" }] },
+    });
+    const [watch] = thread.step({ tag: "attach_checkout", directory: "/local" }).effects;
+    if (watch?.tag !== "watch_thread") throw new Error("expected watch for checkout metadata");
+    const update = (update: Extract<ThreadEvent, { tag: "thread_watch_update" }>["update"]) =>
+      thread.step({ tag: "thread_watch_update", opId: watch.opId, update }).effects;
+    update({ tag: "live" });
+    expect(update({ tag: "worktrees", worktrees: [managed.reference] })).toEqual([]);
+    const [connect] = update({ tag: "publication", publication: { organizationId: "org", visibility: "private" } });
+    expect(connect).toMatchObject({ tag: "connect_checkout", organizationId: "org", threadId: joined.threadId });
+    if (connect?.tag !== "connect_checkout") throw new Error("expected checkout connection");
+    expect(update({ tag: "publication", publication: null })).toEqual([{ tag: "cancel", opId: connect.opId }]);
+
+    const request = { tag: "detach_checkout", directory: managed.directory } as const;
+    const [denied] = thread.step(request).effects;
+    if (denied?.tag !== "detach_checkout") throw new Error("expected detach");
+    const error = { code: "view_only", reason: "Project is view-only." };
+    expect(
+      thread.step({
+        tag: "detach_checkout_result",
+        directory: managed.directory,
+        opId: denied.opId,
+        result: { ok: false, error: { ...error, retryable: false } },
+      }),
+    ).toEqual({
+      effects: [],
+      notices: [{ tag: "checkout_detach_failed", directory: managed.directory, error }],
+    });
+    expect(thread.isSyncing).toBe(true);
+
+    const [detach] = thread.step(request).effects;
+    expect(detach).toMatchObject({ tag: "detach_checkout", threadId: joined.threadId, ...managed });
+    if (detach?.tag !== "detach_checkout") throw new Error("expected detach");
+    expect(thread.step({ tag: "pause" }).effects).toContainEqual({ tag: "cancel", opId: detach.opId });
+    thread.step({
+      tag: "detach_checkout_result",
+      directory: managed.directory,
+      opId: detach.opId,
+      result: { ok: true, value: undefined },
+    });
+    const resumed = Thread.restore(thread.toSavedState(), clock);
+    if (!resumed.ok) throw new Error(resumed.error);
+    expect(resumed.value.thread.step({ tag: "resume" }).effects).toContainEqual(
+      expect.objectContaining({ tag: "detach_checkout", threadId: joined.threadId, ...managed }),
+    );
+  });
+
   test("recovers joined thread mounts across crashes, pauses, stale results, and restarts", () => {
     const joinedActionArb = fc.oneof(
       { weight: 2, arbitrary: fc.record({ tag: fc.constant("pause") }) },
@@ -1256,9 +1318,12 @@ describe("Thread lifecycle", () => {
           tag: fc.constant("complete_mount"),
           pickIndex: fc.nat(10),
           outcome: outcomeArb,
-          worktrees: fc.array(fc.record({ reference: fc.constant(worktreeRef("w")), directory: directoryArb }), {
-            maxLength: 3,
-          }),
+          worktrees: fc.array(
+            fc.record({ reference: fc.constant(worktreeRef("w")), directory: directoryArb, name: fc.constant("repo") }),
+            {
+              maxLength: 3,
+            },
+          ),
         }),
       },
       {
@@ -1277,15 +1342,7 @@ describe("Thread lifecycle", () => {
         const clock = { now: () => now };
 
         type TimerEffect = Extract<Effect, { tag: "schedule_timer" }>;
-        let saved: unknown = {
-          tag: "active",
-          mode: "joined",
-          producerId: producer,
-          threadId: id,
-          url: null,
-          cursor: { entryId: null, sequence: 1 },
-          owner: "owner-1",
-        };
+        let saved: unknown = { ...joined, producerId: producer, threadId: id, owner: "owner-1" };
 
         const boot = () => {
           const restored = Thread.restore(saved, clock);
@@ -1324,8 +1381,12 @@ describe("Thread lifecycle", () => {
               case "discover_checkout":
               case "release_checkout":
               case "connect_checkout":
-              case "detach_checkout":
                 throw new Error(`joined session should not emit ${effect.tag}`);
+
+              case "detach_checkout":
+                expect(effect.reference).toBe("w");
+                expect(effect.threadId).toBe(id);
+                break;
 
               case "record_messages":
               case "watch_thread":
@@ -1359,9 +1420,6 @@ describe("Thread lifecycle", () => {
           apply(result.effects);
 
           const state = runtime.session.state;
-          if (event.tag === "attach_checkout" || event.tag === "detach_checkout") {
-            expect(result.notices).toEqual([{ tag: "joined_checkouts_managed" }]);
-          }
           if (state.tag === "paused") {
             expect(runtime.liveMounts.size).toBe(0);
             expect(runtime.pendingTimers.size).toBe(0);
@@ -1465,7 +1523,7 @@ describe("Thread lifecycle", () => {
                 dispatch({
                   tag: "mount_thread_result",
                   opId,
-                  result: { ok: true, value: [{ reference: worktreeRef("w"), directory: "/repo" }] },
+                  result: { ok: true, value: [{ reference: worktreeRef("w"), directory: "/repo", name: "repo" }] },
                 });
               }
             }

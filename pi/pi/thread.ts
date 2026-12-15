@@ -6,7 +6,7 @@ import type { OpId, ProducerId, ThreadId, WorktreeRef } from "../../core/ids.ts"
 import { isNonEmptyString, isRecord } from "../../core/json.ts";
 import type { DeltaCli, RecordedStopReason } from "../../core/runtime/cli.ts";
 import type { Session, SessionThreadEvent } from "../../core/session.ts";
-import { pendingShutdown } from "../../core/thread.ts";
+import { joinedCheckouts, pendingShutdown } from "../../core/thread.ts";
 import type {
   CommandError,
   Effect,
@@ -199,9 +199,8 @@ export class DeltaPiThread {
     if (state.tag !== "active" || state.thread.tag !== "ready") return;
     const { mounts, threadId } = state.thread;
     const mounted =
-      mounts.tag === "checkouts"
-        ? Object.values(mounts.checkouts).some((checkout) => checkout.tag === "mounted")
-        : mounts.state.tag === "mounted" && mounts.state.worktrees.length > 0;
+      Object.values(mounts.checkouts).some((checkout) => checkout.tag === "mounted") ||
+      (mounts.tag === "thread" && mounts.state.tag === "mounted" && mounts.state.worktrees.length > 0);
     if (!mounted || this.#editCaptures.has(call)) return;
 
     this.#editCaptures.set(call, threadId);
@@ -256,15 +255,13 @@ export class DeltaPiThread {
     return null;
   }
 
-  checkoutDirectories(): string[] {
+  checkouts(): { directory: string; name?: string }[] {
     const current = this.#state;
     const state = current.tag === "choosing_destination" ? current.previous : current;
     if (state.tag === "unbound") return [];
-    if (state.tag === "paused") return state.mode === "shared" ? Object.keys(state.checkouts) : [];
-    if (state.thread.tag === "ready") {
-      return state.thread.mounts.tag === "checkouts" ? Object.keys(state.thread.mounts.checkouts) : [];
-    }
-    return Object.keys(state.thread.checkouts);
+    const source = state.tag === "paused" ? state : state.thread.tag === "ready" ? state.thread.mounts : state.thread;
+    const local = Object.keys(source.checkouts).map((directory) => ({ directory }));
+    return source.tag === "thread" ? [...local, ...joinedCheckouts(source)] : local;
   }
 
   checkoutDirectory(reference: WorktreeRef): string | null {
@@ -274,14 +271,14 @@ export class DeltaPiThread {
     const { mounts, watch } = state.thread;
     if (watch.tag === "live" && watch.worktrees !== null && !watch.worktrees.includes(reference)) return null;
 
-    const directories =
-      mounts.tag === "checkouts"
-        ? Object.entries(mounts.checkouts).flatMap(([directory, checkout]) =>
-            checkout.tag === "mounted" && checkout.reference === reference ? [directory] : [],
-          )
-        : mounts.state.tag === "mounted"
-          ? mounts.state.worktrees.flatMap((checkout) => (checkout.reference === reference ? [checkout.directory] : []))
-          : [];
+    const directories = Object.entries(mounts.checkouts).flatMap(([directory, checkout]) =>
+      checkout.tag === "mounted" && checkout.reference === reference ? [directory] : [],
+    );
+    for (const checkout of joinedCheckouts(mounts)) {
+      if (checkout.reference === reference) {
+        directories.push(checkout.directory);
+      }
+    }
     return directories.length === 1 ? directories[0]! : null;
   }
 

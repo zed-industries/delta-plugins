@@ -624,7 +624,11 @@ describe("Delta Pi status bar and failure copy", () => {
       expected: "● Delta · Starting file sync",
     },
     {
-      mount: { tag: "mounted", opId: opId(2), worktrees: [{ reference: worktreeRef("w"), directory: "/repo" }] },
+      mount: {
+        tag: "mounted",
+        opId: opId(2),
+        worktrees: [{ reference: worktreeRef("w"), directory: "/repo", name: "repo" }],
+      },
       publication: { organizationId: "org_1", visibility: "organization" },
       worktrees: null,
       expected: "● Delta · Organization · Syncing",
@@ -659,7 +663,7 @@ describe("Delta Pi status bar and failure copy", () => {
           url: null,
           watch: { tag: "live", count: 0, turn: null, opId: opId(1), publication, worktrees },
           upload: null,
-          mounts: { tag: "thread", owner: "owner-1", state: mount },
+          mounts: { tag: "thread", owner: "owner-1", state: mount, checkouts: {} },
         },
         cursor: { entryId: null, sequence: 1 },
       },

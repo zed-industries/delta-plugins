@@ -2793,12 +2793,18 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     tempDirs.push(dirA, dirB);
     const repo = makeCheckout(dirA);
     const mountPidFile = join(dirB, "mount.pid");
+    const additional = makeCheckout(dirB, "api");
+    const denied = join(dirB, "view-only");
     const wrapper = join(dirB, "delta-wrapper.sh");
     writeFileSync(
       wrapper,
       `#!/bin/sh
 if [ "$2:$3" = "thread:mount" ] && [ "$7" != "--join" ]; then
   echo $$ > ${shellQuote(mountPidFile)}
+fi
+if [ -f ${shellQuote(denied)} ] && [ "$2" = "worktree" ] && { [ "$3" = "attach" ] || [ "$3" = "detach" ]; }; then
+  echo '{"error":{"code":"view_only","message":"You only have view access.","retryable":false}}'
+  exit 1
 fi
 exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
 `,
@@ -2850,15 +2856,39 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       ]);
 
       await second.client.prompt("/delta-detach");
+      await waitUntil(() => second.notices().some((notice) => notice.includes(header.cwd)), "joined checkout listed");
+      await second.client.prompt(`/delta-detach ${header.cwd}`);
       await waitUntil(
-        () =>
-          second
-            .notices()
-            .includes(
-              "Delta · This joined session's repositories are managed by Delta. Attach or detach repositories in Delta.",
-            ),
-        "joined detach notice",
+        () => second.notices().some((notice) => notice.includes("Pi is running in this joined checkout")),
+        "protect Pi's working directory",
       );
+
+      const items = () => threadStatus(delta, threadId, firstSessionId).worktrees.items!;
+      const settings = join(additional, ".delta", "settings.json");
+      mkdirSync(join(additional, ".delta"));
+      writeFileSync(settings, JSON.stringify({ threads: { organization: "other_org" } }));
+      await second.client.prompt(`/delta-attach ${additional}`);
+      await waitUntil(
+        () => second.notices().some((notice) => notice.includes("requires a different Delta organization")),
+        "repository policy refusal",
+      );
+      expect(items()).toHaveLength(1);
+
+      writeFileSync(settings, JSON.stringify({ threads: { organization: organization.id } }));
+      writeFileSync(denied, "");
+      await second.client.prompt(`/delta-attach ${additional}`);
+      await waitUntil(
+        () => second.notices().some((notice) => notice.includes("only have view access")),
+        "attach permission refusal",
+      );
+      expect(items()).toHaveLength(1);
+      await second.client.promptAndWait("Still working");
+      await waitUntil(() => transcript(delta, threadId).includes("Echo: Still working"), "recording after refusal");
+
+      rmSync(denied);
+      await second.client.prompt(`/delta-attach ${additional}`);
+      await waitUntil(() => items().length === 2, "joined attachment");
+      writeFileSync(join(additional, "note.txt"), "keep local edits\n");
 
       await waitUntil(() => existsSync(mountPidFile), "joined mount pid recorded");
       const beforePid = Number(readFileSync(mountPidFile, "utf8"));
@@ -2867,6 +2897,87 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await second.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
       const afterPid = Number(readFileSync(mountPidFile, "utf8"));
       expect(afterPid).not.toBe(beforePid);
+
+      await second.client.prompt("/delta-pause");
+      await second.waitForWidget([/^○ Delta · Paused(?: · https?:\/\/\S+)?$/]);
+      expect(readFileSync(join(additional, "note.txt"), "utf8")).toBe("keep local edits\n");
+      await second.client.prompt("/delta-resume");
+      await second.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+
+      writeFileSync(denied, "");
+      await second.client.prompt("/delta-detach api");
+      await waitUntil(
+        () =>
+          second
+            .notices()
+            .some((notice) => notice.includes("Couldn't remove") && notice.includes("only have view access")),
+        "detach permission refusal",
+      );
+      expect(items()).toHaveLength(2);
+      rmSync(denied);
+      await second.client.prompt("/delta-detach api");
+      await waitUntil(() => items().length === 1, "joined detach by name after remount");
+      expect(readFileSync(join(additional, "note.txt"), "utf8")).toBe("keep local edits\n");
+      expect(existsSync(header.cwd)).toBe(true);
+    } finally {
+      await second.stop();
+      await first.stop();
+    }
+  });
+
+  it("syncs an existing checkout attached after join and lets another joiner detach it", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-detach-")));
+    tempDirs.push(dir);
+    const repo = makeCheckout(dir);
+    const api = makeCheckout(dir, "api");
+    writeFileSync(join(api, "note.txt"), "api changes\n");
+    const first = await startPi({ dir: repo, env: delta.env });
+    const second = await startPi({ dir, env: delta.env });
+    try {
+      const { sessionId } = await first.client.getState();
+      await first.client.prompt(share);
+      await first.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      const id = delta.listThreads().find((item) => item.external_id === sessionId)!.id;
+      const items = () => threadStatus(delta, id, sessionId).worktrees.items!;
+      const original = items()[0]!.reference;
+      await second.client.prompt(`/delta-join ${id}`);
+      await second.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      await second.client.prompt(`/delta-attach ${api}`);
+      await waitUntil(() => items().length === 2, "two repositories before joining");
+
+      const attached = items().find((item) => item.reference !== original)!;
+      const inventory = delta.runJson(["worktree", "list"]) as {
+        worktrees: { reference: string; directories: { directory: string; state: string }[] }[];
+      };
+      expect(inventory.worktrees.find((item) => item.reference === attached.reference)?.directories).toContainEqual(
+        expect.objectContaining({ directory: api, state: "mounted" }),
+      );
+
+      const thirdDir = realpathSync(mkdtempSync(join(tmpdir(), "delta-pi-observer-")));
+      tempDirs.push(thirdDir);
+      const third = await startPi({ dir: thirdDir, env: delta.env });
+      try {
+        await third.client.prompt(`/delta-join ${id}`);
+        await third.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+        const { sessionFile } = await third.client.getState();
+        const { cwd } = JSON.parse(readFileSync(sessionFile!, "utf8").split("\n", 1)[0]!) as { cwd: string };
+        const name = readdirSync(cwd).find((name) => name.endsWith("api"))!;
+        const note = join(cwd, name, "note.txt");
+        expect(realpathSync(note)).not.toBe(join(api, "note.txt"));
+        expect(readFileSync(note, "utf8")).toBe("api changes\n");
+        writeFileSync(note, "edited by another joiner\n");
+        await waitUntil(
+          () => readFileSync(join(api, "note.txt"), "utf8") === "edited by another joiner\n",
+          "edit synced to the original checkout",
+        );
+        await third.client.prompt(`/delta-detach ${name}`);
+        await waitUntil(() => items().length === 1, "joined mount detached by name");
+        expect(items()).toMatchObject([{ reference: original }]);
+        expect(readFileSync(join(api, "note.txt"), "utf8")).toBe("edited by another joiner\n");
+        expect(existsSync(cwd)).toBe(true);
+      } finally {
+        await third.stop();
+      }
     } finally {
       await second.stop();
       await first.stop();

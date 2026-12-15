@@ -277,7 +277,7 @@ export function renderStatusBar(
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
       const syncing = ({ upload, url, watch, mounts }: Extract<ThreadConnectionState, { tag: "ready" }>): string[] => {
         const mountStatus =
-          mounts.tag === "checkouts" ? checkoutStatus(mounts, watch) : threadMountStatus(mounts.state);
+          checkoutStatus(mounts, watch) ?? (mounts.tag === "thread" ? threadMountStatus(mounts.state) : null);
         let status: string;
         if (mountStatus !== null) {
           const uploadError = upload?.tag === "failed" ? `${sep}${theme.fg("warning", "Upload failed")}` : "";
@@ -346,7 +346,7 @@ export function renderStatusBar(
 }
 
 function checkoutStatus(
-  { checkouts, child }: Extract<Extract<ThreadConnectionState, { tag: "ready" }>["mounts"], { tag: "checkouts" }>,
+  { checkouts, child }: Extract<ThreadConnectionState, { tag: "ready" }>["mounts"],
   watch: Extract<ThreadConnectionState, { tag: "ready" }>["watch"],
 ): { color: "muted" | "warning"; text: string } | null {
   if (child?.tag === "blocked") return { color: "warning", text: "Files not syncing" };
@@ -821,7 +821,6 @@ const NOTICE_LEVEL = {
   checkout_not_found: "info",
   detach_not_ready: "info",
   thread_mount_failed: "warning",
-  joined_checkouts_managed: "info",
   session_unshared: "info",
   resume_no_destination: "error",
   already_syncing: "info",
@@ -871,7 +870,7 @@ export function formatNotice(notice: Notice, context: FailureContext = {}): stri
       return `Files aren't syncing${context.subagent ? "" : ` (${notice.directory})`}. ${formatFailure(notice.error, context.subagent ? null : "/delta-attach", context)}`;
 
     case "checkout_detached":
-      return `Removed ${notice.directory} from this Delta thread. Local files are unchanged.`;
+      return `Removed ${notice.directory} from this Delta thread.`;
 
     case "checkout_stopped":
       return `Stopped syncing ${notice.directory}. Local files are unchanged.`;
@@ -890,9 +889,6 @@ export function formatNotice(notice: Notice, context: FailureContext = {}): stri
 
     case "thread_mount_failed":
       return `Files aren't syncing. ${formatFailure(notice.error, "/delta-resume", context)}`;
-
-    case "joined_checkouts_managed":
-      return "This joined session's repositories are managed by Delta. Attach or detach repositories in Delta.";
 
     case "session_unshared":
       return "This session isn't syncing to Delta yet. Run /delta-share to start.";

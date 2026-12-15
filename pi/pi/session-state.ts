@@ -17,7 +17,7 @@ export function activeParent(state: SavedSessionState | undefined, ref: BranchRe
     thread.mode === "shared" && thread.origin.tag === "fork" && !thread.origin.fork.withoutWorktrees
       ? state.root
       : thread;
-  return { thread, checkouts: owner.mode === "shared" ? owner.checkouts : {} };
+  return { thread, checkouts: owner.checkouts };
 }
 
 export function sessionStatePath(root: ProducerId): string {
