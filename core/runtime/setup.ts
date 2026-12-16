@@ -3,6 +3,17 @@ import type { Result } from "../thread.ts";
 import type { ProducerSource, RunProcess } from "./cli.ts";
 import { discoverUnix, discoverWindows, installUnix, installWindows } from "./install.ts";
 
+const RECORDING_CONTRACT = 17;
+
+export class CliContractError extends Error {
+  constructor(
+    readonly path: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export type SetupInteraction = {
   ask: (question: string, action: string) => Promise<boolean>;
   progress: (message: string | null, detail?: string) => void;
@@ -20,10 +31,8 @@ export class CliSetup {
     private readonly run: RunProcess,
     private readonly source: ProducerSource,
     private readonly windows: boolean,
-    override?: string,
-  ) {
-    this.#path = override;
-  }
+    private readonly override?: string,
+  ) {}
 
   async resolve(): Promise<string | null> {
     if (this.#path) return this.#path;
@@ -35,6 +44,19 @@ export class CliSetup {
       this.#path = path;
     }
     return this.#path ?? null;
+  }
+
+  async resolveForUpdate(): Promise<string | null> {
+    try {
+      return await this.resolve();
+    } catch (error) {
+      if (error instanceof CliContractError) return error.path;
+      throw error;
+    }
+  }
+
+  invalidate(): void {
+    this.#path = undefined;
   }
 
   async prepare(ui: SetupInteraction, signal: AbortSignal): Promise<Result<boolean, string>> {
@@ -101,33 +123,51 @@ export class CliSetup {
   }
 
   async #discover(): Promise<string | null> {
+    if (this.override) return this.#probe(this.override);
     const candidates = await this.#script(false);
     const checked = new Set<string>();
     for (const line of candidates.split(/\r?\n/)) {
       if (!line) continue;
-      if (line.startsWith("installed ")) return this.#absolute(line.slice(10));
+      if (line.startsWith("installed ")) return this.#probe(this.#absolute(line.slice(10)));
       if (!line.startsWith("path ")) throw new Error("Unexpected Delta CLI discovery output.");
       const path = this.#absolute(line.slice(5));
       if (checked.has(path)) continue;
       checked.add(path);
       // git-delta is also called "delta". Probe without starting the app.
-      const probe = await this.run([path, "--json", "thread", "contract"], { timeoutMs: 30_000 });
-      if (probe.tag !== "exited" || probe.exitCode !== 0) continue;
-      const contract = parseObject(probe.stdout);
-      if (
-        contract?.operation === "contract" &&
-        isPositiveSafeInt(contract.min) &&
-        isPositiveSafeInt(contract.max) &&
-        contract.min <= contract.max
-      )
-        return path;
+      if (await this.#probe(path, "path")) return path;
     }
     return null;
   }
 
+  async #probe(path: string, origin: "path" | "installed" = "installed"): Promise<string | null> {
+    const probe = await this.run([path, "--json", "thread", "contract"], { timeoutMs: 30_000 });
+    const contract = probe.tag === "exited" && probe.exitCode === 0 ? parseObject(probe.stdout) : null;
+    if (
+      contract?.operation !== "contract" ||
+      !isPositiveSafeInt(contract.min) ||
+      !isPositiveSafeInt(contract.max) ||
+      contract.min > contract.max
+    ) {
+      if (origin === "path") return null;
+      if (probe.tag === "failed") throw new Error(probe.reason);
+      if (probe.tag === "not_found") {
+        throw new CliContractError(path, `Couldn't find Delta at ${path}. Check the path or reinstall Delta.`);
+      }
+      throw new CliContractError(path, `Couldn't verify Delta at ${path}. Check the path or run /delta-update.`);
+    }
+    if (contract.max < RECORDING_CONTRACT) {
+      throw new CliContractError(path, "This extension requires Delta 0.33.0 or newer. Run /delta-update.");
+    }
+    if (contract.min > RECORDING_CONTRACT) {
+      const update = this.source === "pi" ? "Run pi update npm:@zed-industries/delta-pi." : "Update the Delta plugin.";
+      throw new CliContractError(path, `This version of Delta requires a newer extension. ${update}`);
+    }
+    return path;
+  }
+
   async #install(): Promise<string> {
     const output = await this.#script(true);
-    const path = this.windows ? await this.#discover() : this.#absolute(output);
+    const path = this.windows ? await this.#discover() : await this.#probe(this.#absolute(output));
     if (!path) throw new Error("Delta installation finished but its CLI could not be found.");
     this.#path = path;
     return path;
@@ -143,7 +183,7 @@ export class CliSetup {
       });
       signal.throwIfAborted();
       if (output.tag !== "exited") {
-        throw new Error(output.tag === "failed" ? output.reason : `Couldn't run the Delta CLI at ${path}.`);
+        throw new Error(output.tag === "failed" ? output.reason : `Couldn't run Delta at ${path}.`);
       }
       const value = parseObject(output.stdout);
       if (isRecord(value?.error) && isNonEmptyString(value.error.message)) throw new Error(value.error.message);

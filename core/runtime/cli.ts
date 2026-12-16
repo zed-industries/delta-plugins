@@ -2,6 +2,7 @@ import { leaseId, matchesWorktreeRef, threadId, worktreeRef } from "../ids.ts";
 import type { LeaseId, ProducerId, ThreadId, WorktreeRef } from "../ids.ts";
 import { isNonEmptyString, isPositiveSafeInt, isRecord } from "../json.ts";
 import { readLandMetadata } from "../land-result.ts";
+import { CliContractError } from "./setup.ts";
 import { OVERSIZED_TRUNCATION_NOTICE } from "../thread.ts";
 import type {
   CommandError,
@@ -487,6 +488,7 @@ export class DeltaCli {
       if (signal?.aborted) return { tag: "aborted" };
       return path ?? { tag: "not_found" };
     } catch (error) {
+      if (error instanceof CliContractError) return { tag: "incompatible", reason: error.message };
       return { tag: "failed", reason: error instanceof Error ? error.message : String(error) };
     }
   }
@@ -543,6 +545,7 @@ export type ProcessOutput =
   | { tag: "exited"; exitCode: number | null; stdout: string; stderr: string }
   | { tag: "not_found" }
   | { tag: "aborted" }
+  | { tag: "incompatible"; reason: string }
   | { tag: "failed"; reason: string };
 
 export type ContentBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -1152,6 +1155,9 @@ function processError(output: Exclude<ProcessOutput, { tag: "exited" }>): Comman
 
     case "aborted":
       return { code: "aborted", retryable: true, reason: "cancelled" };
+
+    case "incompatible":
+      return { code: "incompatible_cli", retryable: false, reason: output.reason };
 
     case "failed":
       return { code: null, retryable: true, reason: output.reason };

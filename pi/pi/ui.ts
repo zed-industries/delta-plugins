@@ -999,10 +999,10 @@ export function formatFailure(
   const again = interactive && retry ? `, then run ${retry}` : "";
   switch (error.code) {
     case "cli_not_found":
-      if (process.env.DELTA_CLI) return "Couldn't find the Delta CLI. Check the path in DELTA_CLI.";
+      if (process.env.DELTA_CLI) return "Couldn't find Delta. Check the path in DELTA_CLI.";
       return interactive
         ? "Run /delta-login to install Delta and sign in."
-        : "The Delta CLI isn't installed. Run /delta-login in interactive Pi.";
+        : "Delta isn't installed. Run /delta-login in interactive Pi.";
 
     case "authentication_required":
       return interactive

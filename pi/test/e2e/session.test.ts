@@ -2248,6 +2248,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     writeFileSync(
       cli,
       `#!/bin/sh
+if [ "$2:$3" = thread:contract ]; then exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"; fi
 test "$2:$3" = auth:status || exit 2
 rm "$0"
 echo '{"status":"signed_in"}'
@@ -2257,9 +2258,9 @@ echo '{"status":"signed_in"}'
     const pi = await startPi({ dir, env: { ...delta.env, DELTA_CLI: cli } });
     try {
       await pi.client.prompt(share);
-      await pi.waitForWidget(["✕ Delta · Couldn't share", "Couldn't find the Delta CLI. Check the path in DELTA_CLI."]);
+      await pi.waitForWidget(["✕ Delta · Couldn't share", "Couldn't find Delta. Check the path in DELTA_CLI."]);
       expect(pi.notices()).toContain(
-        "Delta · Couldn't share this session. Couldn't find the Delta CLI. Check the path in DELTA_CLI.",
+        "Delta · Couldn't share this session. Couldn't find Delta. Check the path in DELTA_CLI.",
       );
 
       await pi.client.promptAndWait("still works");

@@ -10,7 +10,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { producerId } from "../../core/ids.ts";
 import { DeltaCli } from "../../core/runtime/cli.ts";
 import type { MountedThread, ProcessOutput, RunProcessOptions } from "../../core/runtime/cli.ts";
-import { CliSetup } from "../../core/runtime/setup.ts";
+import { CliContractError, CliSetup } from "../../core/runtime/setup.ts";
 import { checkUpdate, installUpdate } from "../../core/runtime/update.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { writeJoinedSession } from "./join.ts";
@@ -61,8 +61,11 @@ export default function delta(pi: ExtensionAPI): void {
       if (version && !signal.aborted) {
         session?.setUpdateAvailable(true, ctx);
       }
-    } catch {
+    } catch (error) {
       // An optional check must never interrupt a prompt or trigger installation.
+      if (!signal.aborted && error instanceof CliContractError) {
+        notify(error.message, "warning", ctx);
+      }
     }
   }
 
@@ -82,10 +85,13 @@ export default function delta(pi: ExtensionAPI): void {
     };
     try {
       progress("Checking for updates…");
-      const path = await setup.resolve();
+      const path = await setup.resolveForUpdate();
       if (signal.aborted) return;
       if (!path) throw new Error("Run /delta-login to install Delta first.");
       const result = await installUpdate(runProcess, path, "pi", process.platform === "win32", progress);
+      if (result.tag === "updated") {
+        setup.invalidate();
+      }
       if (signal.aborted) return;
       switch (result.tag) {
         case "current":

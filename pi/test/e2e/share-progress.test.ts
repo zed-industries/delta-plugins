@@ -4,12 +4,15 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { startPi } from "./pi.ts";
 
+const contract = `if [ "$2:$3" = thread:contract ]; then echo '{"operation":"contract","min":8,"max":17}'; exit 0; fi`;
+
 it("keeps join progress visible through a slow snapshot and clears it when the live watch takes over", async () => {
   const dir = mkdtempSync(join(tmpdir(), "delta-pi-join-progress-"));
   const cli = join(dir, "delta");
   writeFileSync(
     cli,
     `#!/bin/sh
+${contract}
 dir=\${0%/*}
 case "$2:$3" in
   auth:status) echo '{"status":"signed_in"}' ;;
@@ -58,6 +61,7 @@ it("shares privately by email, then invites on the same thread without blocking 
   writeFileSync(
     cli,
     `#!/bin/sh
+${contract}
 set -eu
 dir=\${0%/*}
 case "$2:$3" in
@@ -113,6 +117,44 @@ esac
   }
 });
 
+it("keeps prompts and /delta-update working when the CLI is too old, then retries setup", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "delta-pi-contract-"));
+  const cli = join(dir, "delta");
+  writeFileSync(
+    cli,
+    `#!/bin/sh
+updated=\${0%/*}/updated
+case "$2:$3" in
+  thread:contract)
+    if [ -f "$updated" ]; then max=17; else max=16; fi
+    printf '{"operation":"contract","min":8,"max":%s}\\n' "$max" ;;
+  update:)
+    touch "$updated"
+    echo '{"schema_version":1,"status":"updated","current_version":"0.32.3","latest_version":"0.33.0","can_install":true}' ;;
+  auth:status) echo '{"status":"signed_in"}' ;;
+  *) exit 2 ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  const pi = await startPi({ dir, env: { DELTA_CLI: cli } });
+  try {
+    const warnings = () => pi.notices().filter((message) => message.includes("Run /delta-update"));
+    await vi.waitFor(() => expect(warnings()).toHaveLength(1));
+    await pi.client.prompt("/delta-login");
+    expect(warnings()).toHaveLength(2);
+    await pi.client.promptAndWait("still working");
+    expect(await pi.client.getLastAssistantText()).toBe("Echo: still working");
+    await pi.client.prompt("/delta-update");
+    await vi.waitFor(() => expect(pi.notices()).toContain("Delta · Updated to 0.33.0."));
+    await pi.client.prompt("/delta-login");
+    expect(pi.notices()).toContain("Delta · Signed in to Delta.");
+  } finally {
+    await pi.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("offers an update without installing, then streams progress without blocking prompts", async () => {
   const dir = mkdtempSync(join(tmpdir(), "delta-pi-update-"));
   const cli = join(dir, "delta");
@@ -120,6 +162,7 @@ it("offers an update without installing, then streams progress without blocking 
   writeFileSync(
     cli,
     `#!/bin/sh
+${contract}
 set -eu
 dir=\${0%/*}
 echo "$*" >> "$dir/commands"
@@ -165,6 +208,7 @@ it("requires confirmation to sign out and signs back in without sharing", async 
   writeFileSync(
     cli,
     `#!/bin/sh
+${contract}
 set -eu
 test "$2" = auth || exit 2
 echo "$*" >> "\${0%/*}/commands"
@@ -214,6 +258,7 @@ it("shows the Delta bar during preparation and lets Pi keep working or cancel", 
   writeFileSync(
     cli,
     `#!/bin/sh
+${contract}
 set -eu
 if [ "$2:$3" = auth:status ]; then
   echo '{"status":"signed_in"}'
