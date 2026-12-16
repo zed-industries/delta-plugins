@@ -34,14 +34,15 @@ function pack() {
     filter: (path) => !["node_modules", "package.json", "test"].includes(basename(path)),
   });
   cpSync(join(pi, "pi"), join(staging, "pi", "pi"), { recursive: true });
-  for (const file of ["README.md", "LICENSE", "skills"]) {
+  const packageFiles = ["README.md", "CHANGELOG.md", "LICENSE", "skills"];
+  for (const file of packageFiles) {
     cpSync(join(pi, file), join(staging, file), { recursive: true });
   }
 
   const manifest = JSON.parse(readFileSync(join(pi, "package.json"), "utf8"));
   delete manifest.devDependencies;
   delete manifest.scripts;
-  manifest.files = ["core", "pi/pi", "skills", "README.md", "LICENSE"];
+  manifest.files = ["core", "pi/pi", ...packageFiles];
   // Keep adapter imports identical in the checkout and in the installed package.
   manifest.pi.extensions = manifest.pi.extensions.map((entry) => `./pi/${entry.slice(2)}`);
   writeFileSync(join(staging, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -62,6 +63,7 @@ async function testPackage(tarball) {
   );
 
   const extension = join(installation, "node_modules", "@zed-industries", "delta-pi");
+  assert.equal(readFileSync(join(extension, "CHANGELOG.md"), "utf8"), readFileSync(join(pi, "CHANGELOG.md"), "utf8"));
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [extension] }));
   const client = new RpcClient({
     cliPath: fileURLToPath(new URL("./cli.js", import.meta.resolve("@earendil-works/pi-coding-agent"))),

@@ -17,7 +17,26 @@ Never update remote `main` without explicit permission to land the specific chan
 implement, push a review branch, open a pull request, or run checks is not permission. If the change
 materially changes after approval, ask again before landing.
 
-## 1. Prepare and verify
+## 1. Review the Pi changelog
+
+Default to no entry. What will Pi users notice compared with the last release, including
+changes in `core/`? Skip internal work, tests, docs, minor polish, and imperceptible speedups.
+If a bug only affected an unreleased feature, revise its pending entry if needed rather
+than announcing a fix. If no entry needs changing, briefly say why and continue.
+
+Use [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) categories: `Added`, `Changed`,
+`Deprecated`, `Removed`, `Fixed`, or `Security`. Write one sentence per distinct outcome.
+Name relevant commands in backticks. Don't repeat the category or explain the implementation.
+
+Under **Changelog review**, show the proposed `###` category and exact bullet in a fenced
+Markdown block. Offer **Accept**, **Skip**, or tweaks. After tweaks, show the revision and
+ask again. Wait for acceptance or a skip before continuing. Permission to land isn't approval
+of the wording.
+
+Only after acceptance, add or revise the bullet under `## [Unreleased]` in
+[Pi's changelog](../../../pi/CHANGELOG.md). Reuse existing categories and omit empty ones.
+
+## 2. Prepare and verify
 
 - Run `npm run format` from the repository root before committing.
 - Rebase onto current `origin/main` and squash to one commit. Keep `pi/package.json`'s version
@@ -54,7 +73,7 @@ materially changes after approval, ask again before landing.
 - Confirm **CI Pass** succeeded on that run.
   If the user hasn't authorized landing yet, report the results and ask before pushing to `main`.
 
-## 2. Land the verified commit
+## 3. Land the verified commit
 
 Use the SHA from the passing push run, not a new `HEAD`.
 
