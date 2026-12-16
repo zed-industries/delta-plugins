@@ -4,7 +4,9 @@
 
 [Command reference](#command-reference)
 
-## Get started
+## Quick start
+
+### Install the extension
 
 With [Pi](https://pi.dev) installed, run this in your terminal:
 
@@ -12,9 +14,9 @@ With [Pi](https://pi.dev) installed, run this in your terminal:
 pi install npm:@zed-industries/delta-pi
 ```
 
-**Optional:** To use a specific Delta CLI, set `DELTA_CLI` to the path of the executable before starting Pi. This skips automatic discovery and installation.
-
 Start Pi in your project, or run `/reload` in an open Pi session.
+
+The extension requires Delta 0.33.0 or newer. To use a specific Delta CLI, set `DELTA_CLI` to the path of the executable before starting Pi. This skips automatic discovery and installation.
 
 ### Share your first session
 
@@ -23,6 +25,16 @@ Start Pi in your project, or run `/reload` in an open Pi session.
 3. Keep prompting Pi as usual. Once the thread is available, click **Copy link** in the status bar or run `/delta-link`.
 
 If you shared with your whole organization, any member can open the link. If you chose **Just me**, only you and people you invite can open it. Sending the link doesn't grant access on its own.
+
+### Your teammate joins
+
+Once their current turn finishes, your teammate can [join the thread](#join-a-teammates-thread) in Pi with the extension installed:
+
+```text
+/delta-join https://delta.dev/join/thread_...
+```
+
+## Share a session
 
 ### Invite people by email
 
@@ -42,7 +54,7 @@ The conversation includes tool calls and their output, which can show content fr
 
 In Pi, run `/delta-join <link-or-thread-id>` when your current turn is finished. Pi opens a new session with the thread's conversation and checks out its files in a separate directory. Your previous Pi session stays available to resume.
 
-You can scroll through the full imported history in Pi. The Delta extension limits how much history it sends to the model up front, but the model can access the full conversation on demand through Delta.
+You can scroll through the entire conversation in Pi. For long threads, the model starts with part of the conversation but can look up the rest through Delta as needed.
 
 The checkout is separate from your existing project folder, but **edits sync back to the shared thread**. If the thread has multiple repositories, Pi starts in their containing directory.
 
@@ -66,15 +78,19 @@ Both options branch the conversation, not your files. If you use the same checko
 
 ## File synchronization
 
-Delta syncs the working copy of a Git repository, called a **worktree** in Delta. The repository needs at least one commit and a Git remote. Pi must trust the project. If Delta can't sync the files, conversation sync can still work.
+You can start Pi in any folder. If the folder is inside a Git repository, Delta automatically syncs the checkout when you share the session. Otherwise, Delta syncs only the conversation.
 
-With [Agent Blame](https://delta.dev/docs/agents/agent-blame), you can trace a line of code back to the `bash`, `edit`, or `write` call that changed it. Edits made before sync connects may not have a matching tool call.
+To sync files, the repository needs at least one commit and a remote, and Pi must trust the project.
+
+### Trace changes
+
+In Delta, you can use [Agent Blame](https://delta.dev/docs/agents/agent-blame) to trace a line of code back to the `bash`, `edit`, or `write` call that changed it. Edits made before sync connects may not have a matching tool call.
 
 Ask Pi why a change was made, or run `/skill:delta-threads` with a question or a Delta thread link. The bundled skill helps Pi look up earlier conversations with the Delta CLI, even if you haven't shared your current session.
 
 ### Work across repositories
 
-If you started Pi in `web` and need to work on `api` too, add it to the same thread:
+Use `/delta-attach` to add a repository to the thread, even if you started Pi outside Git. For example, if you started Pi in `web` and need to work on `api` too, run:
 
 ```text
 /delta-attach ../api
@@ -128,10 +144,8 @@ Replace `private` with `organization` to share with the organization. `--yes` do
 
 If you use [pi-subagents](https://www.npmjs.com/package/pi-subagents), Delta syncs each local subagent's conversation to a subthread under the branch that launched it. A fresh subagent starts with an empty conversation. A subagent with forked context inherits the conversation up to its fork point.
 
-| How the subagent runs | What syncs |
-| --- | --- |
-| Without the Delta extension | After the run finishes, Delta imports the saved conversation and its branches, but not file changes from an isolated checkout. |
-| With the Delta extension | The conversation and eligible files sync as the subagent works. When resumed, it can pick up messages from its Delta thread. |
+- **Live:** If the subagent loads the Delta extension, its conversation and eligible files sync as it works. You or a teammate can send messages to the subagent in its Delta thread. The next time you resume the subagent in Pi, those messages are part of its context.
+- **After the run:** If the subagent doesn't load the extension, Delta imports its saved conversation and branches when it finishes. Edits in an isolated checkout don't sync.
 
 As of `pi-subagents` 0.90.0, **foreground subagents don't automatically load the parent's extensions**. Background subagents normally load installed extensions unless their configuration restricts them.
 
@@ -156,15 +170,14 @@ Restart Pi and launch the agent from a synced session. Its messages should appea
 
 ### Where subagent edits go
 
-If a subagent works in your checkout, its edits sync with yours. If it works in an **isolated checkout**, enable live recording to sync its edits to a separate Delta worktree. Use Pi to merge them into your checkout.
+If a subagent works in your checkout, its edits sync with yours. If you use `pi-subagents` to give it an **isolated checkout**, enable live recording to sync its edits to a separate [Delta worktree](https://delta.dev/docs/concepts/worktrees). Use Pi to merge them into your checkout.
 
 ## Troubleshooting
 
 | What you see | What to do |
 | --- | --- |
-| `Uploading` or no link yet | Delta uploads in the background. Keep working in Pi and wait for `/delta-link` to become available. |
+| `Uploading` or no link yet | Delta uploads in the background. **Copy link** appears in the status bar when the thread is ready. |
 | `Syncing (conversation)` or `Files not syncing` | Check that Pi trusts the project, the repository has a commit and remote, and its organization matches the thread. After fixing the problem, run `/delta-attach .` in the original project. |
-| `Retrying` | Pi reconnects automatically after interruptions, including a Delta restart. You can keep prompting Pi. If sync stops, check the notice for the cause. |
 | Delta saved your edits in a recovery fork | Both your checkout and the shared worktree changed while disconnected. Delta restored the shared files in your checkout. Ask Pi to preview your saved edits before deciding whether to merge them. |
 | The session is open in another Pi window | Only one local process can sync a saved session at a time. Close the first window and reopen the session, or use `/clone` to work separately. |
 | Pi started with `--no-session` | Start Pi with history enabled. Delta needs a saved session to resume syncing. |
