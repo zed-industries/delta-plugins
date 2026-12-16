@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import console from "node:console";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import process from "node:process";
@@ -14,19 +14,19 @@ if (process.env.npm_lifecycle_event === "prepack") {
 const pi = join(import.meta.dirname, "..");
 const scratch = mkdtempSync(join(tmpdir(), "delta-pi-package-"));
 try {
-  const test = process.argv[2] === "--test";
-  const tarball = pack(test ? scratch : process.cwd());
-  if (test) {
-    await testPackage(tarball);
-    console.log("The packed Pi extension loaded outside the repository.");
-  } else {
-    console.log(tarball);
+  const tarball = pack();
+  await testPackage(tarball);
+  console.log("The packed Pi extension loaded outside the repository.");
+  if (process.argv[2] !== "--test") {
+    const release = join(pi, basename(tarball));
+    copyFileSync(tarball, release);
+    console.log(release);
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }
 
-function pack(destination) {
+function pack() {
   const staging = join(scratch, "release");
   mkdirSync(join(staging, "pi"), { recursive: true });
   cpSync(join(pi, "..", "core"), join(staging, "core"), {
@@ -46,8 +46,8 @@ function pack(destination) {
   manifest.pi.extensions = manifest.pi.extensions.map((entry) => `./pi/${entry.slice(2)}`);
   writeFileSync(join(staging, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 
-  const [packed] = JSON.parse(npm(["pack", "--json", "--pack-destination", destination], staging));
-  return join(destination, packed.filename);
+  const [packed] = JSON.parse(npm(["pack", "--json", "--pack-destination", scratch], staging));
+  return join(scratch, packed.filename);
 }
 
 async function testPackage(tarball) {

@@ -21,7 +21,7 @@ materially changes after approval, ask again before landing.
 
 - Run `npm run format` from the repository root before committing.
 - Rebase onto current `origin/main` and squash to one commit. Keep `pi/package.json`'s version
-  unchanged
+  unchanged except for an explicit [Pi release](../publish-pi/SKILL.md).
 - Explain the motivation and the change in the commit message. If the Delta thread is shared,
   add its share URL as a `Delta-Thread:` trailer.
 - Run `npm run verify` and `npm run test:package -w pi` on the exact commit.

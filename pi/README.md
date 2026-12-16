@@ -220,7 +220,7 @@ The tests use an isolated database to check local recording and whether the exte
 
 From the repository root, run `npm run verify` and `npm run test:package -w pi`. The second command installs the packed extension into a clean Pi profile outside the checkout and checks that Pi loads it.
 
-Run `npm run pack:release -w pi` to create the release tarball in `pi/`. Publish that tarball, not the `pi/` source directory: the tarball contains both the Pi adapter and the shared `core/` source.
+Run `npm run pack:release -w pi` to keep the tested tarball in `pi/`. It contains both the Pi adapter and the shared `core/` source.
 
 ## License
 

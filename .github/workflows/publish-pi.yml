@@ -1,0 +1,58 @@
+name: Publish Pi to npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Release mode
+        type: choice
+        required: true
+        default: publish
+        options:
+          - publish
+          - dry-run
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+      - run: npm run pack:release -w pi
+      - if: inputs.mode == 'dry-run'
+        run: npm publish ./pi/zed-industries-delta-pi-*.tgz --access public --dry-run
+      - uses: actions/upload-artifact@v7
+        with:
+          name: delta-pi
+          path: pi/zed-industries-delta-pi-*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: npm-pi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: delta-pi
+      - run: npm publish ./zed-industries-delta-pi-*.tgz --access public
