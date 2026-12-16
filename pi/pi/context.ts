@@ -1,5 +1,6 @@
 import type {
   BeforeAgentStartEvent,
+  ContextWithSystemEvent,
   ExtensionAPI,
   ExtensionContext,
   SessionEntry,
@@ -9,9 +10,13 @@ import type { ThreadState } from "../../core/thread.ts";
 
 const CONNECTION =
   "This Pi session has been connected to a Delta thread through the @zed-industries/delta-pi extension.";
+const RETRIEVAL =
+  "Recover shortened activity with `delta thread show URL --format messages --from-item ID` using the thread URL and the First or Resumes ID. Replace `--from-item ID` with `--messages FIRST-LAST` for up to 20 numbered messages. Verify omitted tool output before relying on it.";
 const DESCRIPTION = `Delta lets people and coding agents collaborate on conversations and Git working copies. It records code edits alongside conversations to power Agent Blame, which traces code back to the discussions and tool calls that produced it.
 
-Messages prefixed with [Delta] include extension notices and activity from the thread, such as other participants' messages, comments, tool results, and edits.`;
+Messages prefixed with [Delta] include extension notices and activity from the thread, such as other participants' messages, comments, tool results, and edits.
+
+${RETRIEVAL}`;
 
 export type PromptHistory = {
   leaf?: SessionEntry;
@@ -73,6 +78,27 @@ export function prepareDeltaContext(
     { triggerTurn: false },
   );
   return history;
+}
+
+// A late link can arrive separately from the instructions. Neither is guaranteed
+// to survive compaction or a custom system prompt.
+export function hasRetrievalContext(messages: ContextWithSystemEvent["messages"], url: string): boolean {
+  let instructions = false;
+  let linked = false;
+  for (const message of messages) {
+    let text;
+    if (message.role === "system") {
+      text = message.sections?.delta;
+    } else if (message.role === "custom" && message.customType === "delta-connected") {
+      text = message.content;
+      linked ||= message.details === url;
+    }
+    if (typeof text !== "string") continue;
+    instructions ||= text.includes(RETRIEVAL);
+    linked ||= text.includes(`Thread: ${url}\n`);
+    if (instructions && linked) return true;
+  }
+  return false;
 }
 
 // Walk only the new entries on this branch. A compaction snapshots the

@@ -302,6 +302,7 @@ describe("DeltaCli.watchThread", () => {
     const updates: WatchUpdate[] = [];
     const tool = {
       id: "tool",
+      turn_id: "turn-1",
       kind: "tool_call",
       open: false,
       content: {
@@ -414,6 +415,7 @@ local.txt
         message: {
           tag: "tool_output",
           id: "tool",
+          turnId: "turn-1",
           author,
           kind: "tool_call",
           title: "Edit note.txt",
@@ -840,6 +842,7 @@ describe("DeltaCli.appendRecords", () => {
         message: {
           tag: "comment",
           id: "c2",
+          deliveredWith: "m2",
           author: { name: null, userId: null },
           agent: false,
           chain: null,

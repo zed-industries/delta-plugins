@@ -42,6 +42,8 @@ The conversation includes tool calls and their output, which can show content fr
 
 In Pi, run `/delta-join <link-or-thread-id>` when your current turn is finished. Pi opens a new session with the thread's conversation and checks out its files in a separate directory. Your previous Pi session stays available to resume.
 
+You can scroll through the full imported history in Pi. The Delta extension limits how much history it sends to the model up front, but the model can access the full conversation on demand through Delta.
+
 The checkout is separate from your existing project folder, but **edits sync back to the shared thread**. If the thread has multiple repositories, Pi starts in their containing directory.
 
 ### Exchange messages and edits

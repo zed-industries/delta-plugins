@@ -2879,6 +2879,9 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     tempDirs.push(dirA, dirB);
     const repo = makeCheckout(dirA);
     const mountPidFile = join(dirB, "mount.pid");
+    const snapshotStarted = join(dirB, "snapshot-started");
+    const replayWaiting = join(dirB, "replay-waiting");
+    const allowReplay = join(dirB, "allow-replay");
     const additional = makeCheckout(dirB, "api");
     const denied = join(dirB, "view-only");
     const wrapper = join(dirB, "delta-wrapper.sh");
@@ -2887,6 +2890,13 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       `#!/bin/sh
 if [ "$2:$3" = "thread:mount" ] && [ "$7" != "--join" ]; then
   echo $$ > ${shellQuote(mountPidFile)}
+fi
+if [ "$2:$3" = "thread:watch" ]; then
+  if [ -f ${shellQuote(snapshotStarted)} ]; then
+    touch ${shellQuote(replayWaiting)}
+    while [ ! -f ${shellQuote(allowReplay)} ]; do sleep 0.05; done
+  fi
+  touch ${shellQuote(snapshotStarted)}
 fi
 if [ -f ${shellQuote(denied)} ] && [ "$2" = "worktree" ] && { [ "$3" = "attach" ] || [ "$3" = "detach" ]; }; then
   echo '{"error":{"code":"view_only","message":"You only have view access.","retryable":false}}'
@@ -2911,7 +2921,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       const beforeJoin = await second.client.getState();
 
       await second.client.prompt(`/delta-join ${threadId}`);
-      await second.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      await waitUntil(() => existsSync(replayWaiting), "joined session watch to start");
 
       const afterJoin = await second.client.getState();
       expect(afterJoin.sessionId).not.toBe(beforeJoin.sessionId);
@@ -2921,10 +2931,26 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       expect(realpathSync(header.cwd)).not.toBe(realpathSync(repo));
       expect(readFileSync(join(header.cwd, "note.txt"), "utf8")).toBe("initial content\n");
 
-      await waitUntil(
-        () => readFileSync(afterJoin.sessionFile!, "utf8").includes("Hello from session A"),
-        "session A history replayed into joined session",
-      );
+      const remote = () =>
+        SessionManager.open(afterJoin.sessionFile!)
+          .getBranch()
+          .filter((entry) => entry.type === "custom_message");
+      const seeded = remote();
+      expect(seeded.map((entry) => entry.content)).toEqual([
+        expect.stringContaining("Hello from session A"),
+        expect.stringContaining("Echo: Hello from session A"),
+      ]);
+      await first.client.promptAndWait("during handoff");
+      await waitUntil(() => transcript(delta, threadId).length === 4, "new messages before replay");
+      writeFileSync(allowReplay, "");
+      await second.waitForWidget([withUploadProgress("● Delta · Organization · Syncing")]);
+      await waitUntil(() => remote().length >= 4, "joined session to catch up");
+      const caughtUp = remote();
+      expect(caughtUp.slice(0, seeded.length)).toEqual(seeded);
+      expect(caughtUp.slice(seeded.length).map((entry) => entry.content)).toEqual([
+        expect.stringContaining("during handoff"),
+        expect.stringContaining("Echo: during handoff"),
+      ]);
 
       writeFileSync(join(header.cwd, "note.txt"), "edited in joined session\n");
       await waitUntil(
@@ -2933,10 +2959,12 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       );
 
       await second.client.promptAndWait("Hello from joined session");
-      await waitUntil(() => transcript(delta, threadId).length === 4, "joined turn recorded without echoing history");
+      await waitUntil(() => transcript(delta, threadId).length === 6, "joined turn recorded without echoing history");
       expect(transcript(delta, threadId)).toEqual([
         "Hello from session A",
         "Echo: Hello from session A",
+        "during handoff",
+        "Echo: during handoff",
         "Hello from joined session",
         "Echo: Hello from joined session",
       ]);

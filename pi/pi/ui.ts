@@ -1,13 +1,7 @@
 import { basename, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import {
-  copyToClipboard,
-  getMarkdownTheme,
-  renderDiff,
-  truncateToVisualLines,
-  UserMessageComponent,
-} from "@earendil-works/pi-coding-agent";
+import { copyToClipboard, getMarkdownTheme, renderDiff, truncateToVisualLines } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext, MessageRenderer, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
 import {
   Box,
@@ -69,8 +63,12 @@ export async function copyThreadLink(url: string, ctx: ExtensionContext): Promis
 
 // Keep setup separate from the current thread's status: setup can also run
 // while another thread is syncing. Never save a login URL in Pi history.
-export function showSetupProgress(ctx: ExtensionContext, message: string | null, detail?: string): void {
-  const key = "delta-setup";
+export function showSetupProgress(
+  ctx: ExtensionContext,
+  message: string | null,
+  detail?: string,
+  key = "delta-setup",
+): void {
   if (message === null) {
     ctx.ui.setWidget(key, undefined);
     return;
@@ -276,6 +274,9 @@ export function renderStatusBar(
       const audience = stateAudience(state);
       const pending = (text: string): string[] => [line(theme.fg("warning", "◌"), audience, theme.fg("warning", text))];
       const syncing = ({ upload, url, watch, mounts }: Extract<ThreadConnectionState, { tag: "ready" }>): string[] => {
+        if (mounts.tag === "thread" && watch.tag === "connecting" && watch.attempt === 1) {
+          return pending("Catching up on thread activity…");
+        }
         const mountStatus =
           checkoutStatus(mounts, watch) ?? (mounts.tag === "thread" ? threadMountStatus(mounts.state) : null);
         let status: string;
@@ -431,7 +432,11 @@ export function renderRemoteMessage(
   theme: Theme,
   checkoutDirectory?: (reference: WorktreeRef) => string | null,
 ): Component | undefined {
-  const box = new Box(options.outputPad, 0);
+  const display =
+    readRemoteDisplay(message.details) ??
+    (typeof message.content === "string" ? readRemoteDisplayFromText(message.content) : null);
+  // File links depend on live checkout paths, which can change between redraws.
+  const box = display?.file ? new Box(options.outputPad, 0) : new CachedBox(options.outputPad, 0);
   const key = isRecord(message.details) && typeof message.details.key === "string" ? message.details.key : "";
   if (typeof message.content === "string" && key.startsWith("recovery_fork:")) {
     const directory = /^<local-changes-forked directory="([^"]*)"/m.exec(message.content)?.[1];
@@ -453,10 +458,6 @@ export function renderRemoteMessage(
     );
     return box;
   }
-
-  const display =
-    readRemoteDisplay(message.details) ??
-    (typeof message.content === "string" ? readRemoteDisplayFromText(message.content) : null);
 
   if (display === null) {
     if (typeof message.content !== "string") return undefined;
@@ -504,16 +505,24 @@ export function renderRemoteMessage(
   const author = styleTextWithAnsi(display.author, personColor(display.person), undefined, { bold: true });
   if (display.output !== undefined) {
     const { blocks, failed } = display.output;
-    const output = blocks
-      .map((block) =>
+    const limit = 10;
+    // Pi highlights a single deletion followed by exactly one addition.
+    // Keep two lines of lookahead so the cutoff can't create a false pair.
+    let remaining = options.expanded ? undefined : limit + 2;
+    const parts: string[] = [];
+    for (const block of blocks) {
+      const lines = block.text.split("\n", remaining);
+      parts.push(
         block.tag === "diff"
-          ? renderDiff(numberUnifiedDiff(block.text))
-          : block.text
-              .split("\n")
-              .map((line) => theme.fg("toolOutput", line))
-              .join("\n"),
-      )
-      .join("\n\n");
+          ? renderDiff(numberUnifiedDiff(lines))
+          : lines.map((line) => theme.fg("toolOutput", line)).join("\n"),
+      );
+      if (remaining !== undefined) {
+        remaining -= lines.length + 1; // Blank line between blocks.
+        if (remaining <= 0) break;
+      }
+    }
+    const output = parts.join("\n\n");
     const card = new Box(1, 1, (line) => theme.bg(failed ? "toolErrorBg" : "toolSuccessBg", line));
     card.addChild(
       singleLine(`${theme.fg("toolTitle", theme.bold(display.action))} ${theme.fg("dim", `· ${display.author}`)}`),
@@ -522,7 +531,7 @@ export function renderRemoteMessage(
       card.addChild({
         render(width) {
           if (options.expanded) return wrapTextWithAnsi(output, width);
-          const { visualLines, skippedCount } = truncateToVisualLines(output, 10, width, 0, "start");
+          const { visualLines, skippedCount } = truncateToVisualLines(output, limit, width, 0, "start");
           return skippedCount > 0
             ? [
                 ...visualLines,
@@ -618,7 +627,21 @@ export function renderRemoteMessage(
   }
   if (display.text) {
     if (display.style === "user") {
-      body.addChild(new UserMessageComponent(display.text, getMarkdownTheme(), 1));
+      // UserMessageComponent adds OSC 133 prompt markers. Our padding moves
+      // them past column zero, where Pi can't strip them and Ghostty moves the cursor.
+      body.addChild(
+        new Markdown(
+          display.text,
+          1,
+          1,
+          getMarkdownTheme(),
+          {
+            color: (text) => theme.fg("userMessageText", text),
+            bgColor: (text) => theme.bg("userMessageBg", text),
+          },
+          { preserveOrderedListMarkers: true, preserveBackslashEscapes: true },
+        ),
+      );
     } else {
       const styling =
         display.style === "thinking"
@@ -631,6 +654,24 @@ export function renderRemoteMessage(
     box.addChild(body);
   }
   return box;
+}
+
+// Unlike Box, skip rendering children until the width changes or Pi
+// invalidates the component. Pi rebuilds the message on expansion.
+class CachedBox extends Box {
+  #rendered?: { width: number; lines: readonly string[] };
+
+  override render(width: number): readonly string[] {
+    if (this.#rendered?.width !== width) {
+      this.#rendered = { width, lines: super.render(width) };
+    }
+    return this.#rendered.lines;
+  }
+
+  override invalidate(): void {
+    this.#rendered = undefined;
+    super.invalidate();
+  }
 }
 
 function renderExternalEdits(card: Box, edits: NonNullable<RemoteDisplay["externalEdits"]>, theme: Theme) {
@@ -674,7 +715,7 @@ function renderExternalEdits(card: Box, edits: NonNullable<RemoteDisplay["extern
         break;
 
       case "diff":
-        card.addChild(new Text(renderDiff(numberUnifiedDiff(text)), 3, 0));
+        card.addChild(new Text(renderDiff(numberUnifiedDiff(text.split("\n"))), 3, 0));
         continue;
 
       case "text":
@@ -686,11 +727,10 @@ function renderExternalEdits(card: Box, edits: NonNullable<RemoteDisplay["extern
 }
 
 // Pi's diff renderer expects a marker followed by a line number and the line's text.
-function numberUnifiedDiff(patch: string): string {
+function numberUnifiedDiff(lines: string[]): string {
   let oldLine: number | null = null;
   let newLine: number | null = null;
-  return patch
-    .split("\n")
+  return lines
     .map((line) => {
       const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (hunk) {

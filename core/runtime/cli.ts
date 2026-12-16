@@ -900,6 +900,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       const { id, author, content } = item;
       if (!isNonEmptyString(id) || typeof content.routed_to === "string") return null;
 
+      const turnId = isNonEmptyString(item.turn_id) ? item.turn_id : undefined;
       const text = transcriptText(content.text);
       if (item.kind === "user_message" || item.kind === "agent_message" || item.kind === "local_changes_forked") {
         if (text === "") return null;
@@ -908,7 +909,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
           message:
             item.kind === "local_changes_forked"
               ? { tag: "recovery_fork", id, text }
-              : { tag: "message", id, text, author: watchAuthor(author), agent: item.kind === "agent_message" },
+              : { tag: "message", id, turnId, text, author: watchAuthor(author), agent: item.kind === "agent_message" },
         };
       }
 
@@ -919,6 +920,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
           message: {
             tag: "tool_output",
             id,
+            turnId,
             author: watchAuthor(author),
             kind: item.kind,
             title: truncateText(title, 240),
@@ -1009,6 +1011,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
         message: {
           tag: "comment",
           id,
+          deliveredWith: isNonEmptyString(comment.delivered_with) ? comment.delivered_with : undefined,
           author: watchAuthor(author),
           agent: comment.agent,
           chain: isNonEmptyString(chain) ? chain : null,

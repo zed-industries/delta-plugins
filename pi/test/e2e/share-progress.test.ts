@@ -4,6 +4,53 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { startPi } from "./pi.ts";
 
+it("keeps join progress visible through a slow snapshot and clears it when the live watch takes over", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "delta-pi-join-progress-"));
+  const cli = join(dir, "delta");
+  writeFileSync(
+    cli,
+    `#!/bin/sh
+dir=\${0%/*}
+case "$2:$3" in
+  auth:status) echo '{"status":"signed_in"}' ;;
+  thread:mount)
+    printf '{"operation":"mounted","thread_id":"thread_demo","owner":"%s","directory":"%s","worktrees":[]}\\n' "$6" "$dir"
+    exec sleep 60 ;;
+  thread:watch)
+    echo '{"type":"ready","thread_id":"thread_demo"}'
+    if [ ! -f "$dir/started" ]; then
+      touch "$dir/started"
+      sleep 3.5
+      echo '{"type":"item","item":{"kind":"user_message","id":"a","open":false,"content":{"text":"Slow history"}}}'
+    else
+      while [ ! -f "$dir/release" ]; do sleep 0.05; done
+    fi
+    echo '{"type":"live"}'
+    exec sleep 60 ;;
+  *) exit 2 ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  const pi = await startPi({ dir, env: { DELTA_CLI: cli } });
+  try {
+    const joinThread = pi.client.prompt("/delta-join thread_demo");
+    await vi.waitFor(() => expect(pi.widget("delta-join")?.[0]).toContain("Loading thread history"), { timeout: 5000 });
+    await joinThread;
+    await pi.waitForWidget(["◌ Delta · Catching up on thread activity…"]);
+    expect(pi.widget("delta-join")).toBeUndefined();
+    expect(await pi.client.getMessages()).toContainEqual(
+      expect.objectContaining({ content: "[Delta] Someone in Delta wrote:\n\nSlow history" }),
+    );
+    writeFileSync(join(dir, "release"), "");
+    await pi.waitForWidget(["● Delta · Syncing (conversation)"]);
+  } finally {
+    writeFileSync(join(dir, "release"), "");
+    await pi.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("shares privately by email, then invites on the same thread without blocking prompts", async () => {
   const dir = mkdtempSync(join(tmpdir(), "delta-pi-invite-"));
   const cli = join(dir, "delta");

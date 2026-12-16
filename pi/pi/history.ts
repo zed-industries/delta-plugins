@@ -5,7 +5,7 @@ import { isRecord } from "../../core/json.ts";
 import { producerIdForBranch } from "../../core/session.ts";
 import type { BranchRef, History } from "../../core/session.ts";
 import type { ForkOrigin, ForkPoint } from "../../core/thread.ts";
-import { REMOTE_MESSAGE_TYPE } from "./remote.ts";
+import { REMOTE_MESSAGE_TYPE, watchItemId } from "./remote.ts";
 import { LaunchIndex } from "./subagent-launches.ts";
 import { translateEntries } from "./transcript.ts";
 
@@ -173,9 +173,7 @@ export function forkPoint(entry: SessionEntry, producer: ProducerId, cwd: string
   if (entry.type === "custom_message" && entry.customType === REMOTE_MESSAGE_TYPE) {
     const details: unknown = entry.details;
     if (!isRecord(details) || typeof details.key !== "string") return null;
-    const separator = details.key.indexOf(":");
-    if (separator <= 0 || details.key.startsWith("comment:")) return null;
-    const itemId = details.key.slice(separator + 1);
+    const itemId = watchItemId(details.key);
     return itemId ? { tag: "watch_item", itemId } : null;
   }
   const updates = translateEntries([entry], 0, cwd)[0]?.updates ?? [];

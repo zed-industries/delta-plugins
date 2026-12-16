@@ -166,9 +166,10 @@ export const OVERSIZED_TRUNCATION_NOTICE = "\n[Truncated: exceeds Delta's size l
 export type RemoteMessage = { id: string } & (
   | { tag: "recovery_fork"; text: string }
   | ({ author: { name: string | null; userId: string | null } } & (
-      | { tag: "message"; agent: boolean; text: string }
+      | { tag: "message"; agent: boolean; text: string; turnId?: string }
       | {
           tag: "comment";
+          deliveredWith?: string;
           agent: boolean;
           chain: string | null;
           afterId: string | null;
@@ -194,6 +195,7 @@ export type RemoteMessage = { id: string } & (
       | { tag: "land_result"; text: string; metadata: readonly LandMetadataField[] }
       | {
           tag: "tool_output";
+          turnId?: string;
           kind: "tool_call" | "shell";
           title: string;
           status: string;
@@ -1786,16 +1788,21 @@ export function threadUrlOf(state: Readonly<ThreadState>): string | null {
 
 export function threadConnectionOf(
   state: Readonly<ThreadState>,
-): { mode: "shared" | "joined"; url: string | null } | null {
+): { mode: "shared" | "joined"; threadId: ThreadId; url: string | null } | null {
   if (state.tag === "choosing_destination") return threadConnectionOf(state.previous);
   if (state.tag === "unbound") return null;
-  if (state.tag === "paused" && state.mode === "joined") return { mode: "joined", url: state.url };
+  if (state.tag === "paused" && state.mode === "joined")
+    return { mode: "joined", threadId: state.threadId, url: state.url };
   if (state.tag === "active" && state.thread.tag === "ready") {
-    return { mode: state.thread.mounts.tag === "thread" ? "joined" : "shared", url: state.thread.url };
+    return {
+      mode: state.thread.mounts.tag === "thread" ? "joined" : "shared",
+      threadId: state.thread.threadId,
+      url: state.thread.url,
+    };
   }
 
   const binding = state.tag === "paused" ? state.binding : bindingOf(state.thread);
-  return binding.tag === "accepted" ? { mode: "shared", url: binding.url } : null;
+  return binding.tag === "accepted" ? { mode: "shared", threadId: binding.threadId, url: binding.url } : null;
 }
 
 const BASE_BACKOFF_MS = 1_000;

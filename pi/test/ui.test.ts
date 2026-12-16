@@ -27,6 +27,25 @@ const privatePub: Publication = { organizationId: "org_1", organizationName: "Ac
 const orgPub: Publication = { organizationId: "org_1", organizationName: "Acme", visibility: "organization" };
 const unnamedOrgPub: Publication = { organizationId: "org_1", organizationName: null, visibility: "organization" };
 
+test.each([false, true])("remote user messages never emit shell prompt markers (indent: %s)", (indent) => {
+  initTheme("dark", false);
+  const entry = remoteMessageEntry({
+    tag: "message",
+    id: "m",
+    author: { name: "Ada", userId: null },
+    agent: false,
+    text: "No **thanks**",
+  });
+  const details = { ...entry.details, display: { ...entry.details.display, indent } };
+  const component = new CustomMessageComponent(
+    { ...entry, details, role: "custom", timestamp: 0 },
+    renderRemoteMessage,
+  );
+  const lines = component.render(80);
+  expect(plainLines(lines).at(-1)).toBe(`${indent ? "    " : "  "}No thanks`);
+  expect(lines.join("\n")).not.toContain("\x1b]133;");
+});
+
 test("Pi draws messages and comments under their author, and recovery as a short explanation", () => {
   initTheme("dark", false);
   const author = { name: "Ada", userId: "user-ada" };
@@ -374,9 +393,10 @@ test("remote tools use Pi's numbered diff and expandable output without changing
       { tag: "text", text: output },
     ],
   });
+  const keyHint = vi.fn(() => "ctrl+o to expand");
   const component = new CustomMessageComponent(
     { ...tool, role: "custom", timestamp: 0 },
-    renderRemoteMessage,
+    (message, options, theme) => renderRemoteMessage(message, { ...options, keyHint }, theme),
     undefined,
     2,
   );
@@ -386,6 +406,13 @@ test("remote tools use Pi's numbered diff and expandable output without changing
   expect(preview).toContain("   +7 after");
   expect(preview.at(-1)).toContain("to expand");
   expect(preview).not.toContain("   Output 12");
+  expect(plainLines(component.render(80))).toEqual(preview);
+  expect(keyHint).toHaveBeenCalledTimes(1);
+  expect(component.render(40).every((line) => visibleWidth(line) <= 40)).toBe(true);
+  expect(keyHint).toHaveBeenCalledTimes(2);
+  component.invalidate();
+  component.render(40);
+  expect(keyHint).toHaveBeenCalledTimes(3);
   component.setExpanded(true);
   expect(plainLines(component.render(80))).toContain("   Output 12");
   expect(tool.content).toBe(`[Delta] Tool: Edit (completed) (Ada)\n\n${patch}\n\n${output}`);

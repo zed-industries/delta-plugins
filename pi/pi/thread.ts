@@ -11,7 +11,7 @@ import type { OpId, ProducerId, ThreadId, WorktreeRef } from "../../core/ids.ts"
 import { isNonEmptyString, isRecord } from "../../core/json.ts";
 import type { DeltaCli, RecordedStopReason } from "../../core/runtime/cli.ts";
 import type { Session, SessionThreadEvent } from "../../core/session.ts";
-import { boundThreadId, joinedCheckouts, pendingShutdown } from "../../core/thread.ts";
+import { boundThreadId, joinedCheckouts, pendingShutdown, threadConnectionOf } from "../../core/thread.ts";
 import type {
   CommandError,
   Effect,
@@ -25,7 +25,7 @@ import type { ChildCheckout, ParentCheckout } from "./checkout.ts";
 import { startCliStream } from "./cli-stream.ts";
 import { prepareDeltaContext } from "./context.ts";
 import type { PromptHistory } from "./context.ts";
-import { remoteDeliveryKey, remoteMessageEntry, remoteMessageKeys } from "./remote.ts";
+import { remoteDeliveryKey, remoteMessageKeys, remoteSessionMessage } from "./remote.ts";
 import { readSessionState, tryLockSession } from "./session-state.ts";
 import { chooseDestination } from "./sharing.ts";
 import { advanceCursor, readTurnEntry, sequenceEntries, translateEntries, TURN_ENTRY } from "./transcript.ts";
@@ -156,6 +156,10 @@ export class DeltaPiThread {
 
   get acceptsMessages(): boolean {
     return this.#view === "live";
+  }
+
+  get connection() {
+    return this.acceptsMessages ? threadConnectionOf(this.#state) : null;
   }
 
   prepareContext(options: BeforeAgentStartEvent["systemPromptOptions"], ctx: ExtensionContext): void {
@@ -644,7 +648,11 @@ export class DeltaPiThread {
               startCliStream,
               controller.signal,
               (update) => {
+                if (update.tag === "remote_message" && this.#remoteKeys.has(remoteDeliveryKey(update.message))) return;
                 this.dispatch({ tag: "thread_watch_update", opId: effect.opId, update }, ctx);
+                if (update.tag === "live") {
+                  this.#deliverPendingRemote(ctx);
+                }
               },
               effect.forkedFrom,
             )
@@ -662,8 +670,6 @@ export class DeltaPiThread {
         case "deliver_remote_message": {
           const { message } = effect;
           const key = remoteDeliveryKey(message);
-          if (this.#remoteKeys.has(key)) break;
-
           this.#pendingRemote.set(key, message);
           this.#deliverPendingRemote(ctx);
           break;
@@ -700,20 +706,19 @@ export class DeltaPiThread {
   #deliverPendingRemote(ctx: ExtensionContext): void {
     if (!this.acceptsMessages) return;
 
-    for (const [key, message] of this.#pendingRemote) {
-      const context =
-        message.tag === "comment" && message.chain !== null && message.chain !== message.id
-          ? { branch: ctx.sessionManager.getBranch(), idle: ctx.isIdle() }
-          : undefined;
-      const entry = remoteMessageEntry(message, context);
+    const state = this.#state;
+    if (state.tag !== "active" || state.thread.tag !== "ready") return;
+    if (state.thread.mounts.tag === "thread" && state.thread.watch.tag !== "live") return;
 
+    for (const [key, message] of this.#pendingRemote) {
       try {
+        const entry = remoteSessionMessage(message, state.thread.threadId, ctx.sessionManager, ctx.isIdle());
         this.#pi.sendMessage(entry, { triggerTurn: false });
         this.#remoteKeys.add(key);
         this.#pendingRemote.delete(key);
       } catch (error: unknown) {
         notify(`Couldn't deliver a message from Delta (${errorMessage(error)}).`, "warning", ctx);
-        return;
+        break;
       }
     }
   }

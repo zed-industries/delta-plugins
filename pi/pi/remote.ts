@@ -1,12 +1,28 @@
 import { stripVTControlCharacters } from "node:util";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { WorktreeRef } from "../../core/ids.ts";
+import type { ThreadId, WorktreeRef } from "../../core/ids.ts";
 import { isNonEmptyString, isRecord } from "../../core/json.ts";
 import type { LandMetadataField } from "../../core/land-result.ts";
 import { OVERSIZED_TRUNCATION_NOTICE } from "../../core/thread.ts";
 import type { RemoteMessage, RemoteOutputBlock } from "../../core/thread.ts";
 
 export const REMOTE_MESSAGE_TYPE = "delta-remote-message";
+
+export function remoteSessionMessage(
+  message: RemoteMessage,
+  threadId: ThreadId,
+  session: { getBranch(): SessionEntry[] },
+  idle: boolean,
+) {
+  const context =
+    message.tag === "comment" && message.chain !== null && message.chain !== message.id
+      ? { branch: session.getBranch(), idle }
+      : undefined;
+  const entry = remoteMessageEntry(message, context);
+  const turnId = message.tag === "message" || message.tag === "tool_output" ? message.turnId : undefined;
+  const deliveredWith = message.tag === "comment" ? message.deliveredWith : undefined;
+  return { ...entry, details: { ...entry.details, threadId, turnId, deliveredWith } };
+}
 
 export type RemoteDisplay = {
   author: string;
@@ -340,6 +356,12 @@ function externalEdits(text: string, omittedViewOnlyChanges = false): NonNullabl
 export function remoteDeliveryKey(message: RemoteMessage): string {
   const tag = message.tag === "land_result" || message.tag === "tool_output" ? "transcript_item" : message.tag;
   return `${tag}:${message.id}`;
+}
+
+export function watchItemId(key: string): string | null {
+  const separator = key.indexOf(":");
+  if (separator <= 0 || key.startsWith("comment:")) return null;
+  return key.slice(separator + 1) || null;
 }
 
 export function remoteMessageKeys(entries: readonly SessionEntry[]): Set<string> {
