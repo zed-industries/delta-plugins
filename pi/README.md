@@ -1,6 +1,10 @@
 # Delta for Pi
 
-[Delta](https://delta.dev) gives every agent thread a URL. This plugin records your [Pi](https://pi.dev) conversation alongside changes to your Git checkout in [DeltaDB](https://delta.dev/deltadb). Teammates can join a shared thread in Pi, in another supported agent harness like [Claude Code](https://github.com/zed-industries/delta-claude), or in Delta on the [web](https://delta.dev) or desktop.
+This extension connects [Pi](https://pi.dev) to [Delta](https://delta.dev). When you sync a session, Delta records your conversation alongside changes to your Git checkout in [DeltaDB](https://delta.dev/deltadb).
+
+Share a thread with a teammate to collaborate in real time. They can follow the conversation, review edits as Pi makes them, and send prompts from Pi, [Claude Code](https://github.com/zed-industries/delta-claude), or Delta on the [web](https://delta.dev) or desktop.
+
+With [Agent Blame](https://delta.dev/docs/agents/agent-blame), you can trace a line of code back to the tool call that changed it and read the conversation that explains why.
 
 [Command reference](#command-reference)
 
