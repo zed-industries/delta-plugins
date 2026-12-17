@@ -117,7 +117,7 @@ export function remoteMessageEntry(
         }
 
         case "external_edits": {
-          const header = /^External changes:([^\n]*)\n(?=<external-edits worktree=")/.exec(text);
+          const header = /^External changes:([^\n]*)\n+(?=<external-edits worktree=")/.exec(text);
           if (!header) break;
 
           display.action = oneLine(header[1]!);

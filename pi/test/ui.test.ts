@@ -243,6 +243,21 @@ local.txt
   expect(entry.content).toContain(text);
 });
 
+test("a blank line before the worktree still produces an expandable Git update", () => {
+  initTheme("dark", false);
+  const entry = notice(
+    "external_edits",
+    `External changes: new commit 6c31227 in delta
+
+<external-edits worktree="delta">
+<git-head-moved from-branch="main" to-branch="main" from-commit="dbfc4f780" to-commit="6c31227f8"/>
+</external-edits>`,
+  );
+  const summary = "   External changes · new commit 6c31227 in delta";
+  expect(render(entry, 80)).toEqual([summary]);
+  expect(render(entry, 80, true)).toEqual([summary, "   main dbfc4f7 → main 6c31227  · Git HEAD"]);
+});
+
 test("a single worktree named in the summary needs no separate heading", () => {
   initTheme("dark", false);
   const entry = notice(
