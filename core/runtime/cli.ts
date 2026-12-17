@@ -645,40 +645,57 @@ function* batchRecords(records: readonly AppendRecord[]): Generator<{ records: A
 
 function serializeRecord(record: AppendRecord): string {
   const { sequence, turnSequence, historical, update } = record;
-  const line = formatRecordLine(sequence, update, turnSequence, historical);
+  // Classify before shrinking: an oversized result can lose its diff.
+  const activity = turnSequence === undefined ? undefined : activityKind(update);
+  const delta = activity && { work_origin: "external_agent", interaction_surface: "cli", activity_kind: activity };
+  const format = (value: RecordingUpdate) => {
+    const update = delta ? { ...value, _meta: { delta } } : value;
+    return `${JSON.stringify({ schemaVersion: 1, sequence, turnSequence, historical, update })}\n`;
+  };
+  const line = format(update);
   if (utf8ByteLength(line) <= MAX_RECORD_BYTES) return line;
 
-  return formatRecordLine(sequence, shrinkUpdate(sequence, update), turnSequence, historical);
+  return format(shrinkUpdate(update, (candidate) => utf8ByteLength(format(candidate)) <= MAX_RECORD_BYTES));
 }
 
-function formatRecordLine(sequence: number, update: RecordingUpdate, turnSequence?: number, historical?: true): string {
-  return `${JSON.stringify({ schemaVersion: 1, sequence, turnSequence, historical, update })}\n`;
-}
+function activityKind(update: RecordingUpdate) {
+  switch (update.sessionUpdate) {
+    case "user_message":
+    case "agent_message":
+    case "agent_thought":
+      return update.sessionUpdate;
 
-function fitsRecord(sequence: number, update: RecordingUpdate): boolean {
-  return utf8ByteLength(formatRecordLine(sequence, update)) <= MAX_RECORD_BYTES;
+    case "tool_call_update":
+      if (update.status === "in_progress") return "tool_call";
+      if (update.status === "completed" && update.content?.some((item) => item.type === "diff")) return "edit";
+      return undefined;
+
+    case "session_info_update":
+    case "state_update":
+      return undefined;
+  }
 }
 
 function withoutImage(block: ContentBlock): Extract<ContentBlock, { type: "text" }> {
   return block.type === "image" ? { type: "text", text: OVERSIZED_IMAGE_NOTICE } : block;
 }
 
-function shrinkUpdate(sequence: number, update: RecordingUpdate): RecordingUpdate {
+function shrinkUpdate(update: RecordingUpdate, fits: (candidate: RecordingUpdate) => boolean): RecordingUpdate {
   switch (update.sessionUpdate) {
     case "state_update":
       return update;
 
     case "session_info_update":
-      return fitText(sequence, update.title, (title) => ({ sessionUpdate: "session_info_update", title }));
+      return fitText(fits, update.title, (title) => ({ sessionUpdate: "session_info_update", title }));
 
     case "user_message":
     case "agent_message":
     case "agent_thought": {
       const content = update.content.map(withoutImage);
-      if (fitsRecord(sequence, { ...update, content })) return { ...update, content };
+      if (fits({ ...update, content })) return { ...update, content };
 
       const combined = content.map((block) => block.text).join("\n\n");
-      return fitText(sequence, combined, (text) => ({
+      return fitText(fits, combined, (text) => ({
         sessionUpdate: update.sessionUpdate,
         messageId: update.messageId,
         content: [{ type: "text", text }],
@@ -687,14 +704,14 @@ function shrinkUpdate(sequence: number, update: RecordingUpdate): RecordingUpdat
 
     case "tool_call_update": {
       const stripped = { ...update, rawInput: undefined, rawOutput: undefined };
-      if (fitsRecord(sequence, stripped)) return stripped;
+      if (fits(stripped)) return stripped;
 
       const content = stripped.content?.map((item): ToolCallContent =>
         item.type === "content"
           ? { type: "content", content: withoutImage(item.content) }
           : { type: "diff", changes: item.changes },
       );
-      if (fitsRecord(sequence, { ...stripped, content })) return { ...stripped, content };
+      if (fits({ ...stripped, content })) return { ...stripped, content };
 
       const base: RecordingUpdate = {
         sessionUpdate: "tool_call_update",
@@ -709,7 +726,7 @@ function shrinkUpdate(sequence: number, update: RecordingUpdate): RecordingUpdat
         .join("\n\n");
       if (combined.length === 0) return base;
 
-      return fitText(sequence, combined, (text) => ({
+      return fitText(fits, combined, (text) => ({
         ...base,
         content: [{ type: "content", content: { type: "text", text } }],
       }));
@@ -717,7 +734,11 @@ function shrinkUpdate(sequence: number, update: RecordingUpdate): RecordingUpdat
   }
 }
 
-function fitText(sequence: number, text: string, build: (value: string) => RecordingUpdate): RecordingUpdate {
+function fitText(
+  fits: (candidate: RecordingUpdate) => boolean,
+  text: string,
+  build: (value: string) => RecordingUpdate,
+): RecordingUpdate {
   let low = 0;
   let high = text.length;
   let best = build(truncateText(text, 0));
@@ -725,7 +746,7 @@ function fitText(sequence: number, text: string, build: (value: string) => Recor
   while (low <= high) {
     const mid = Math.floor((low + high) / 2);
     const candidate = build(truncateText(text, mid));
-    if (fitsRecord(sequence, candidate)) {
+    if (fits(candidate)) {
       best = candidate;
       low = mid + 1;
     } else {

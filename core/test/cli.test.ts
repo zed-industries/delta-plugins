@@ -509,6 +509,53 @@ local.txt
 });
 
 describe("DeltaCli.appendRecords", () => {
+  test("marks only live activity, counting tool starts separately from recorded edits", async () => {
+    const tool = { sessionUpdate: "tool_call_update", toolCallId: "t" } as const;
+    const reply: AppendRecord["update"] = { sessionUpdate: "agent_message", messageId: "a", content: [] };
+    const records: AppendRecord[] = [
+      textRecord(1, "import"),
+      { sequence: 2, historical: true, update: reply },
+      { sequence: 3, turnSequence: 3, update: { sessionUpdate: "state_update", state: "running" } },
+      { sequence: 4, turnSequence: 3, update: textRecord(4, "prompt").update },
+      { sequence: 5, turnSequence: 3, update: reply },
+      { sequence: 6, turnSequence: 3, update: { ...tool, status: "in_progress" } },
+      {
+        sequence: 7,
+        turnSequence: 3,
+        update: { ...tool, status: "completed", content: [{ type: "diff", changes: [] }] },
+      },
+      { sequence: 8, turnSequence: 3, update: { ...tool, toolCallId: "other", status: "failed" } },
+    ];
+    let input = "";
+    const cli = new DeltaCli({
+      source: "pi",
+      producerName: "Pi",
+      runProcess: async (_, { stdin }) => {
+        input = stdin ?? "";
+        return { tag: "exited", exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    await cli.appendRecords(THREAD, PRODUCER, records, new AbortController().signal);
+    const marker = (activity_kind: string) => ({
+      delta: { work_origin: "external_agent", interaction_surface: "cli", activity_kind },
+    });
+    expect(
+      input
+        .trim()
+        .split("\n")
+        .map((line) => (JSON.parse(line) as { update: { _meta?: unknown } }).update._meta),
+    ).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      marker("user_message"),
+      marker("agent_message"),
+      marker("tool_call"),
+      marker("edit"),
+      undefined,
+    ]);
+  });
+
   test("acknowledges fenced records only for the matching turn sequence", async () => {
     const records = [{ sequence: 2, update: textRecord(2, "late output").update, turnSequence: 1 }];
     const append = (turnSequence: number) => {

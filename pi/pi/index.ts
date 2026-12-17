@@ -365,7 +365,7 @@ export default function delta(pi: ExtensionAPI): void {
     session = null;
   });
 
-  // TODO: Include _meta.delta live-turn telemetry and generate post-turn search summaries.
+  // TODO: Generate post-turn search summaries.
   // Read saved history; message_end runs before Pi saves the final message.
   const recordSavedMessages = (_event: unknown, ctx: ExtensionContext) => session?.checkMessages(ctx);
   pi.on("message_start", recordSavedMessages);
