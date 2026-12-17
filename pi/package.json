@@ -1,6 +1,6 @@
 {
   "name": "@zed-industries/delta-pi",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Make Pi multiplayer: record sessions to Delta threads, share them, and join teammates' threads, powered by DeltaDB",
   "license": "AGPL-3.0-only",
