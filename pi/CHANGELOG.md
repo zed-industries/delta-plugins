@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Video comments from Delta now tell Pi the timestamp and which part of the frame you selected.
+
 ## [0.1.1] - 2026-12-17
 
 ### Fixed

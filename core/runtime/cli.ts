@@ -1025,7 +1025,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       const file = isRecord(target) && target.kind === "file" ? target : null;
       const transcript = isRecord(target) && target.kind === "transcript" ? target : null;
       const regions = Array.isArray(file?.regions) ? file.regions.filter(isRecord) : [];
-      const quote = transcript?.quote ?? file?.selected;
+      const quote = transcript?.quote ?? file?.selected ?? videoQuote(target);
       const lines = regions.flatMap(({ first_line: first, last_line: last }) =>
         isPositiveSafeInt(first) && isPositiveSafeInt(last) && first <= last ? [{ first, last }] : [],
       );
@@ -1061,6 +1061,22 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
     default:
       return null;
   }
+}
+
+function videoQuote(target: unknown): string | null {
+  if (!isRecord(target) || target.kind !== "video") return null;
+  // Delta's display source includes the timestamp and hides private inline media keys.
+  const source = target.source;
+  if (!isNonEmptyString(source)) return null;
+  const rect = target.rect_basis_points;
+  if (!isRecord(rect)) return source;
+
+  const { x, y, width, height } = rect;
+  if ((x !== 0 && !isPositiveSafeInt(x)) || (y !== 0 && !isPositiveSafeInt(y))) return source;
+  if (!isPositiveSafeInt(width) || !isPositiveSafeInt(height) || x + width > 10000 || y + height > 10000) return source;
+
+  const percent = (value: number) => `${(value / 100).toFixed(2)}%`;
+  return `${source}\nFrame selection: left ${percent(x)}, top ${percent(y)}, width ${percent(width)}, height ${percent(height)}`;
 }
 
 function transcriptText(value: unknown): string {

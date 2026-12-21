@@ -2191,6 +2191,22 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
           target: null,
         },
       },
+      {
+        type: "comment",
+        comment: {
+          id: "video-1",
+          chain: "video-1",
+          agent: false,
+          author: { name: "Ada" },
+          text: "The button jumps here.",
+          target: {
+            kind: "video",
+            source: "inline video at 0:12.600",
+            position_ms: 12600,
+            rect_basis_points: { x: 0, y: 7500, width: 3300, height: 1250 },
+          },
+        },
+      },
     ].map((frame) => shellQuote(JSON.stringify(frame)));
     writeFileSync(
       wrapper,
@@ -2215,7 +2231,10 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       await first.client.promptAndWait("Before sharing");
       sessionFile = (await first.client.getState()).sessionFile!;
       await first.client.prompt(share);
-      await waitUntil(() => readFileSync(sessionFile, "utf8").includes("I'll simplify it."), "comments before live");
+      await waitUntil(
+        () => readFileSync(sessionFile, "utf8").includes("The button jumps here."),
+        "comments before live",
+      );
       writeFileSync(finishSnapshot, "");
       await first.waitForWidget(working);
       expect(await first.client.getLastAssistantText()).toBe("Echo: Before sharing");
@@ -2232,6 +2251,7 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
       expect(JSON.parse((await second.client.getLastAssistantText())!)).toEqual([
         "[Delta] Ada commented on note.txt:\n\n> Before\n\nCould this be simpler?",
         "[Delta] Ada (agent) replied to a comment:\n\nI'll simplify it.",
+        "[Delta] Ada commented:\n\n> inline video at 0:12.600\n> Frame selection: left 0.00%, top 75.00%, width 33.00%, height 12.50%\n\nThe button jumps here.",
         expect.stringContaining("@zed-industries/delta-pi"),
       ]);
     } finally {
@@ -2295,6 +2315,9 @@ exec ${shellQuote(delta.env.DELTA_CLI!)} "$@"
     try {
       expect(existsSync(log)).toBe(false);
       await pi.promptWithSelections(share, ["Not now"]);
+      // The dialog helper writes the reply without waiting for Pi to process it.
+      // Round-trip through Pi before starting another share.
+      await pi.client.getState();
       expect(readFileSync(log, "utf8")).not.toContain("auth:login");
       await pi.promptWithSelections(share, ["Sign in"]);
       await waitUntil(
