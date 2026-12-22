@@ -225,6 +225,15 @@ pi -ne -e "$repo/pi"
 
 Run the following commands from the repository root. Use `npm test -w pi` for the extension's unit tests or `npm test -w core` for the shared core.
 
+The session-lock test runs the extension in a real Pi process with a faux model. It doesn't require Delta or provider credentials. By default it uses Pi on Node. Set `PI_TEST_EXECUTABLE` to test the official standalone Pi binary or Pi-Bolt instead.
+
+```sh
+npm run test:session-lock -w pi
+PI_TEST_EXECUTABLE=/absolute/path/to/pi npm run test:session-lock -w pi
+```
+
+The **Pi session locking** workflow tests all three distributions on Linux, macOS, and Windows. Pushes and pull requests affecting locking or its tests use pinned versions. Monday and manual runs use the latest stable releases.
+
 For end-to-end tests, build `delta` and `delta-app` with `--features mock-auth` and keep the two executables in the same directory:
 
 ```sh

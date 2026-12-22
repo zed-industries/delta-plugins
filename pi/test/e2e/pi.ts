@@ -30,7 +30,7 @@ export type StartPiOptions = {
   subagents?: boolean | "parent-only";
 };
 
-export async function startPi(options: StartPiOptions): Promise<PiHandle> {
+export function piLaunchOptions(options: StartPiOptions) {
   const sessionDir = join(options.profile ?? options.dir, "sessions");
   const agentDir = join(options.profile ?? options.dir, "agent");
   mkdirSync(sessionDir, { recursive: true });
@@ -64,7 +64,7 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
     args.push("--session", options.sessionFile);
   }
 
-  const client = new RpcClient({
+  return {
     cliPath: PI_CLI_PATH,
     cwd: options.dir,
     provider: "faux",
@@ -72,10 +72,20 @@ export async function startPi(options: StartPiOptions): Promise<PiHandle> {
     args,
     env: {
       ...options.env,
-      NODE_OPTIONS: `${options.env?.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ""} --import=${ISOLATED_HOME_URL}`,
-      PI_TEST_HOME: options.home ?? options.dir,
       PI_CODING_AGENT_DIR: agentDir,
       PI_OFFLINE: "1",
+    },
+  };
+}
+
+export async function startPi(options: StartPiOptions): Promise<PiHandle> {
+  const launch = piLaunchOptions(options);
+  const client = new RpcClient({
+    ...launch,
+    env: {
+      ...launch.env,
+      NODE_OPTIONS: `${options.env?.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ""} --import=${ISOLATED_HOME_URL}`,
+      PI_TEST_HOME: options.home ?? options.dir,
     },
   });
 

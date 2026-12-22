@@ -35,6 +35,7 @@
   },
   "scripts": {
     "test": "vitest run",
+    "test:session-lock": "vitest run --config vitest.session-lock.config.ts",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "test:package": "node scripts/pack.mjs --test",
     "pack:release": "node scripts/pack.mjs",
@@ -45,7 +46,7 @@
     "@earendil-works/pi-tui": "*"
   },
   "dependencies": {
-    "fs-native-extensions": "1.6.0"
+    "koffi": "3.5.1"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "1.6.0",

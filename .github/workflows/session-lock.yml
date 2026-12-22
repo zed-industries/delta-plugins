@@ -1,0 +1,123 @@
+name: Pi session locking
+
+on:
+  push:
+    paths: &lock-paths
+      - "pi/pi/*lock.ts"
+      - "pi/pi/session.ts"
+      - "pi/pi/session-state.ts"
+      - "pi/test/session-lock.test.ts"
+      - "pi/test/e2e/pi.ts"
+      - "pi/test/e2e/faux-model.ts"
+      - "pi/vitest*.config.ts"
+      - "pi/package.json"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/session-lock.yml"
+  pull_request:
+    paths: *lock-paths
+  schedule:
+    - cron: "17 12 * * 1" # Monday at 12:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  session-lock:
+    runs-on: ${{ matrix.os }}
+    env:
+      LATEST: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        runtime: [pi-node, pi-standalone, pi-bolt]
+        include:
+          - runtime: pi-standalone
+            repo: earendil-works/pi
+            tag: v1.11.0
+          - runtime: pi-bolt
+            repo: opensec-git/Pi-Bolt
+            tag: pi-bolt-v1.6.0
+          - os: ubuntu-latest
+            runtime: pi-standalone
+            archive: pi-linux-x64.tar.gz
+            exe: pi/pi
+            sha256: 347e2f9f2a33eca08b60587e227ea9262772bf1f344708a9b7fc31f7d2bcb6ba
+          - os: macos-latest
+            runtime: pi-standalone
+            archive: pi-darwin-arm64.tar.gz
+            exe: pi/pi
+            sha256: 44628583b354ea6ed3652befc8fbedffdea637086cd845d2e10e8347f2436621
+          - os: windows-latest
+            runtime: pi-standalone
+            archive: pi-windows-x64.zip
+            exe: pi.exe
+            sha256: 551ef784e8cb1e9ad72fe0ba266302072517794e695db2463c1b6f5a39115811
+          - os: ubuntu-latest
+            runtime: pi-bolt
+            archive: pi-bolt-linux-x64.tar.gz
+            exe: pi-bolt-linux-x64/pi
+            sha256: 04d6f9b286ebef98944b4ea66c4d0de2336e6a14d47c43a6da5406fd49962421
+          - os: macos-latest
+            runtime: pi-bolt
+            archive: pi-bolt-darwin-arm64.tar.gz
+            exe: pi-bolt-darwin-arm64/pi
+            sha256: 7c8eede27b9900aaac7c4ce394a5717286d550fa9e185dfa13c61196ef8e94b6
+          - os: windows-latest
+            runtime: pi-bolt
+            archive: pi-bolt-win32-x64.zip
+            exe: pi-bolt-win32-x64/pi-bolt.exe
+            sha256: 9dbcb52d57a11e9ee78734f91317be0bdee61348ed8cc37d59c7946cb8a02fb6
+    name: Session locking (${{ matrix.runtime }}, ${{ matrix.os }})
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - name: Install latest Pi on Node
+        if: matrix.runtime == 'pi-node' && env.LATEST == 'true'
+        shell: bash
+        run: >-
+          npm install --no-save --ignore-scripts -w pi
+          @earendil-works/pi-coding-agent@latest @earendil-works/pi-agent-core@latest
+          @earendil-works/pi-ai@latest @earendil-works/pi-tui@latest
+      - name: Show Pi version
+        if: matrix.runtime == 'pi-node'
+        run: npm exec -w pi -- pi --version
+      - name: Install ${{ matrix.runtime }}
+        if: matrix.runtime != 'pi-node'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $repo = '${{ matrix.repo }}'
+          $archive = '${{ matrix.archive }}'
+          $tag = '${{ matrix.tag }}'
+          $digest = 'sha256:${{ matrix.sha256 }}'
+          if ($env:LATEST -eq 'true') {
+            $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest"
+            $tag = $release.tag_name
+            $digest = ($release.assets | Where-Object name -eq $archive).digest
+            if (!$digest) { throw "Missing $archive or digest in $repo $tag" }
+          }
+          Invoke-WebRequest "https://github.com/$repo/releases/download/$tag/$archive" -OutFile $archive
+          if ("sha256:$((Get-FileHash $archive).Hash)" -ne $digest) { throw "Unexpected SHA256 for $archive" }
+          if ($IsWindows) {
+            Expand-Archive $archive -DestinationPath .
+          } else {
+            tar -xzf $archive
+          }
+          $path = (Resolve-Path '${{ matrix.exe }}').Path
+          & $path --version
+          "PI_TEST_EXECUTABLE=$path" >> $env:GITHUB_ENV
+      - run: npm run test:session-lock -w pi

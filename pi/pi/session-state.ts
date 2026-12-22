@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import type { FileHandle } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -8,6 +7,7 @@ import type { ProducerId } from "../../core/ids.ts";
 import { isRecord } from "../../core/json.ts";
 import { parseSavedSessionState } from "../../core/session.ts";
 import type { BranchRef, SavedSessionState } from "../../core/session.ts";
+import { tryLockFile } from "./file-lock.ts";
 
 export function activeParent(state: SavedSessionState | undefined, ref: BranchRef) {
   if (state?.root?.tag !== "active") return null;
@@ -30,21 +30,11 @@ export function syncSignalPath(root: ProducerId): string {
   return join(getAgentDir(), "delta", `${encodeURIComponent(root)}.sync`);
 }
 
-export async function tryLockSession(root: ProducerId): Promise<FileHandle | null> {
-  const { tryLock } = await import("fs-native-extensions");
+export async function tryLockSession(root: ProducerId) {
   // A producer ID can be reopened from another Pi profile. Share the lock across profiles.
   const directory = join(homedir(), CONFIG_DIR_NAME, "delta", "locks");
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  // Don't unlink lock files: another process may already have opened the same inode.
-  const file = await open(join(directory, `${encodeURIComponent(root)}.lock`), "a+", 0o600);
-  try {
-    if (tryLock(file.fd)) return file;
-  } catch (error: unknown) {
-    await file.close();
-    throw error;
-  }
-  await file.close();
-  return null;
+  return tryLockFile(join(directory, `${encodeURIComponent(root)}.lock`));
 }
 
 export async function readSessionState(root: ProducerId): Promise<SavedSessionState | undefined> {

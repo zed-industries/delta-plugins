@@ -1,4 +1,3 @@
-import type { FileHandle } from "node:fs/promises";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { entryId, producerId } from "../../core/ids.ts";
 import type { EntryId, ProducerId } from "../../core/ids.ts";
@@ -8,6 +7,7 @@ import type { BranchRef, SavedSessionState } from "../../core/session.ts";
 import { boundThreadId } from "../../core/thread.ts";
 import type { ForkOrigin, ThreadOrigin } from "../../core/thread.ts";
 import type { ParentCheckout } from "./checkout.ts";
+import type { FileLock } from "./file-lock.ts";
 import { findForkAnchor, HistoryIndex, localForkOrigin, ROOT } from "./history.ts";
 import type { ForkAnchor } from "./history.ts";
 import { readSessionState, tryLockSession, writeSessionState } from "./session-state.ts";
@@ -47,7 +47,7 @@ export class DeltaPiSession {
     private readonly cli: DeltaCli,
     private readonly pi: ExtensionAPI,
     private readonly session: Session,
-    private readonly lock: FileHandle | null,
+    private readonly lock: FileLock | null,
     private readonly parents?: readonly ParentCheckout[],
   ) {
     this.#history = new HistoryIndex(inheritedBoundary(session.toSavedState()));
@@ -62,7 +62,7 @@ export class DeltaPiSession {
     parents?: readonly ParentCheckout[],
   ): Promise<DeltaPiSession | null> {
     const root = producerId(ctx.sessionManager.getSessionId());
-    let lock: FileHandle | null = null;
+    let lock: FileLock | null = null;
     let session: DeltaPiSession | null = null;
     try {
       if (ctx.sessionManager.getSessionFile()) {
