@@ -12,7 +12,9 @@ With [Agent Blame](https://delta.dev/docs/agents/agent-blame), you can trace a l
 
 ### Install the extension
 
-With [Pi](https://pi.dev) installed, run this in your terminal:
+Delta works with the official standalone [Pi](https://pi.dev) binary, Pi on Node.js, and [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt). If you're using Pi-Bolt, replace `pi` with `pi-bolt` in the commands below.
+
+To install the extension, run this in your terminal:
 
 ```sh
 pi install npm:@zed-industries/delta-pi
