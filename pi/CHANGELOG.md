@@ -9,6 +9,8 @@
 ### Fixed
 
 - Delta no longer crashes Pi-Bolt or older versions of Bun on startup.
+- Browser comments from Delta now tell Pi which page and element you commented on.
+- Pi now warns the model when tool output is incomplete and tells it how to recover the omitted content.
 
 ## [0.1.1] - 2026-12-17
 

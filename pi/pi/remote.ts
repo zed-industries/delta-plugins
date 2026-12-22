@@ -31,7 +31,7 @@ export type RemoteDisplay = {
   quote: string | null;
   text: string;
   style?: "user" | "thinking" | "completion";
-  output?: { failed: boolean; blocks: readonly RemoteOutputBlock[] };
+  output?: { failed: boolean; blocks: readonly RemoteOutputBlock[]; truncated?: true };
   externalEdits?: { blocks: readonly ExternalEditBlock[]; warning: string };
   landMetadata?: readonly LandMetadataField[];
   file?: { path: string; worktree: WorktreeRef | null; range: string };
@@ -93,7 +93,7 @@ export function remoteMessageEntry(
       label = `${category}${title ? `: ${title}` : ""}${status ? ` (${status})` : ""}`;
       text = blocks.map((block) => block.text).join("\n\n");
       display.action = `${title || category}${failed ? ` (${status})` : ""}`;
-      display.output = { failed, blocks };
+      display.output = { failed, blocks, truncated: message.truncated };
     } else {
       label = oneLine(message.label);
       text = stripVTControlCharacters(message.text);

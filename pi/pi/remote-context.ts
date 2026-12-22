@@ -152,7 +152,8 @@ function handoffItem({ content: text, details }: Remote): HandoffItem {
   if (details.display?.style === "user") return { tag: "user", text, turnId: details.key, source };
   if (typeof details.deliveredWith === "string")
     return { tag: "user", text, turnId: `message:${details.deliveredWith}`, source };
-  if (details.display?.output) return { tag: "tool", text, turnId, source };
+  const output = details.display?.output;
+  if (output) return { tag: "tool", text, turnId, source, truncated: isRecord(output) && output.truncated === true };
   if (details.key.startsWith("message:")) return { tag: "assistant", text, turnId, source };
   return { tag: "received", text, source };
 }

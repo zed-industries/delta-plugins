@@ -949,7 +949,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
             kind: item.kind,
             title: truncateText(title, 240),
             status: truncateText(transcriptText(content.status), 40),
-            blocks: toolOutputBlocks(content, text),
+            ...toolOutput(content, text),
           },
         };
       }
@@ -1025,7 +1025,7 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
       const file = isRecord(target) && target.kind === "file" ? target : null;
       const transcript = isRecord(target) && target.kind === "transcript" ? target : null;
       const regions = Array.isArray(file?.regions) ? file.regions.filter(isRecord) : [];
-      const quote = transcript?.quote ?? file?.selected ?? videoQuote(target);
+      const quote = transcript?.quote ?? file?.selected ?? browserQuote(target) ?? videoQuote(target);
       const lines = regions.flatMap(({ first_line: first, last_line: last }) =>
         isPositiveSafeInt(first) && isPositiveSafeInt(last) && first <= last ? [{ first, last }] : [],
       );
@@ -1063,6 +1063,41 @@ function parseWatchUpdate(value: Record<string, unknown>): WatchUpdate | null {
   }
 }
 
+function browserQuote(target: unknown): string | null {
+  if (!isRecord(target) || target.kind !== "browser") return null;
+  const lines: string[] = [];
+  for (const [label, value] of [
+    ["", target.source],
+    ["Element: ", target.element_label],
+    ["Selector: ", target.selector],
+    ["Title: ", target.page_title],
+    ["Tag: ", target.html_tag],
+    ["Text: ", target.text_excerpt],
+  ] as const) {
+    if (typeof value !== "string") continue;
+    const field = value
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/delta-img:\/\/\S*/g, "[Image]");
+    if (field) {
+      lines.push(label + field);
+    }
+  }
+  const bounds = target.bounds;
+  const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+  if (isRecord(bounds)) {
+    const { x, y, width, height } = bounds;
+    if (finite(x) && finite(y) && finite(width) && finite(height)) {
+      lines.push(`Bounds: ${x},${y} ${width}x${height}`);
+    }
+  }
+  const viewport = target.viewport;
+  if (isRecord(viewport) && finite(viewport.width) && finite(viewport.height)) {
+    lines.push(`Viewport: ${viewport.width}x${viewport.height}`);
+  }
+  return lines.length ? truncateText(lines.join("\n"), 4096) : null;
+}
+
 function videoQuote(target: unknown): string | null {
   if (!isRecord(target) || target.kind !== "video") return null;
   // Delta's display source includes the timestamp and hides private inline media keys.
@@ -1083,7 +1118,7 @@ function transcriptText(value: unknown): string {
   return typeof value === "string" && value.trim() ? value : "";
 }
 
-function toolOutputBlocks(fields: Record<string, unknown>, text: string): RemoteOutputBlock[] {
+function toolOutput(fields: Record<string, unknown>, text: string) {
   const blocks: unknown[] = Array.isArray(fields.content) ? fields.content : [];
   const asText = (text: string): RemoteOutputBlock => ({ tag: "text", text });
   const parts = blocks.flatMap((block): RemoteOutputBlock[] => {
@@ -1139,12 +1174,19 @@ function toolOutputBlocks(fields: Record<string, unknown>, text: string): Remote
 
   let remaining = 12_000;
   const limited: RemoteOutputBlock[] = [];
-  for (const block of output) {
-    if (remaining <= 0) break;
-    limited.push({ ...block, text: truncateText(block.text, remaining) });
-    remaining -= block.text.length + 2;
+  for (const [index, block] of output.entries()) {
+    // The two newlines between blocks can consume the last of the budget.
+    const next = remaining - block.text.length - 2;
+    if (block.text.length > remaining || (next <= 0 && index + 1 < output.length)) {
+      const text =
+        block.text.length > remaining ? truncateText(block.text, remaining) : block.text + OVERSIZED_TRUNCATION_NOTICE;
+      limited.push({ ...block, text });
+      return { blocks: limited, truncated: true as const };
+    }
+    limited.push(block);
+    remaining = next;
   }
-  return limited;
+  return { blocks: limited };
 }
 
 function watchAuthor(author: unknown) {

@@ -11,6 +11,7 @@ export type HandoffItem = {
   text: string;
   tag: "user" | "assistant" | "tool" | "thinking" | "received";
   turnId?: string;
+  truncated?: boolean;
   source?: { threadId: string; itemId: string };
 };
 
@@ -62,7 +63,7 @@ export function handoff(items: readonly HandoffItem[], availableBytes: number, h
         shortened = true;
         break;
       }
-      shortened ||= marker !== "";
+      shortened ||= marker !== "" || item.truncated === true;
       kept.push({ index, text, bytes: length });
       resultBytes += length;
     }
@@ -94,7 +95,9 @@ export function handoff(items: readonly HandoffItem[], availableBytes: number, h
       source ??= item.source;
     }
     const after = source && content[marker] !== null ? items[marker]!.source : undefined;
-    source ??= items.find((item, i) => item.source && item.tag !== "thinking" && content[i] !== item.text)?.source;
+    source ??= items.find(
+      (item, i) => item.source && item.tag !== "thinking" && (item.truncated || content[i] !== item.text),
+    )?.source;
     let notice = hint;
     if (source && single <= noticeBytes) {
       notice +=

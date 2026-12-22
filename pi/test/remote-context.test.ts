@@ -11,9 +11,94 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "vitest";
 import { producerId, threadId } from "../../core/ids.ts";
+import { DeltaCli } from "../../core/runtime/cli.ts";
+import type { RemoteMessage } from "../../core/thread.ts";
 import { prepareDeltaContext } from "../pi/context.ts";
 import { registerRemoteContext } from "../pi/remote-context.ts";
-import { REMOTE_MESSAGE_TYPE } from "../pi/remote.ts";
+import { REMOTE_MESSAGE_TYPE, remoteSessionMessage } from "../pi/remote.ts";
+
+test("watch comments identify browser targets and clipped tool blocks point to the original item", async () => {
+  const { session, requests, close } = await setup();
+  try {
+    const comment = (id: string) => ({
+      type: "comment",
+      comment: {
+        id,
+        chain: id,
+        agent: false,
+        text: "Autofocus this input.",
+        target: {
+          kind: "browser",
+          source: "https://example.test/login",
+          element_label: id,
+          selector: `input[name=${id}]`,
+          screenshot_image_key: "delta-img://private",
+        },
+      },
+    });
+    const edit = (id: string, text: string) => ({
+      type: "item",
+      item: {
+        id,
+        kind: "tool_call",
+        open: false,
+        content: {
+          title: "Edit",
+          status: "completed",
+          content: [
+            { type: "content", content: { type: "text", text } },
+            { type: "diff", patch: { text: "-before\n+after" } },
+          ],
+        },
+      },
+    });
+    const thread = threadId("thread_test");
+    const messages: RemoteMessage[] = [];
+    const cli = new DeltaCli({ source: "pi", producerName: "Pi", runProcess: async () => ({ tag: "aborted" }) });
+    await cli.watchThread(
+      thread,
+      producerId("pi"),
+      (_, { onLine }) => {
+        for (const frame of [
+          { type: "ready", thread_id: thread },
+          comment("email"),
+          edit("complete", "a".repeat(11_900)),
+          { type: "live" },
+          comment("password"),
+          edit("separator", "b".repeat(11_998)),
+          edit("exact", "c".repeat(12_000)),
+          edit("partial", "d".repeat(11_999) + "🦀"),
+        ]) {
+          onLine?.(JSON.stringify(frame));
+        }
+        return { firstLine: Promise.resolve(""), exited: Promise.resolve({ tag: "aborted" }) };
+      },
+      new AbortController().signal,
+      (update) => {
+        if (update.tag === "remote_message") {
+          messages.push(update.message);
+        }
+      },
+    );
+    for (const message of messages) {
+      await session.sendCustomMessage(remoteSessionMessage(message, thread, session.sessionManager, true), {
+        triggerTurn: false,
+      });
+    }
+    await session.prompt("review");
+    const prompt = requests[0]!.join(" ");
+    expect(prompt).toContain("https://example.test/login");
+    expect(prompt).toContain("Selector: input[name=email]");
+    expect(prompt).toContain("Selector: input[name=password]");
+    expect(prompt).not.toContain("delta-img://");
+    expect(prompt.match(/\+after/g)).toHaveLength(1);
+    expect(prompt.match(/Truncated: exceeds Delta's size limit/g)).toHaveLength(3);
+    expect(prompt).not.toContain("\\ud83e");
+    expect(prompt).toContain("Activity shortened. First: separator");
+  } finally {
+    await close();
+  }
+});
 
 test("later backlogs and tool continuations preserve the remote prefix actually sent to Pi", async () => {
   const { session, requests, send, close } = await setup();

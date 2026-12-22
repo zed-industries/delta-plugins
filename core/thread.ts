@@ -200,6 +200,7 @@ export type RemoteMessage = { id: string } & (
           title: string;
           status: string;
           blocks: readonly RemoteOutputBlock[];
+          truncated?: true;
         }
     ))
 );
