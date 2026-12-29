@@ -556,6 +556,36 @@ describe("DeltaCli.appendRecords", () => {
     ]);
   });
 
+  test("escapes every control character so Delta accepts the record", async () => {
+    const text = Array.from({ length: 0xa0 }, (_, code) => String.fromCharCode(code)).join("");
+    const rawOutput = `echo "${text}"`;
+    const records: AppendRecord[] = [
+      textRecord(1, text),
+      {
+        sequence: 2,
+        historical: true,
+        update: { sessionUpdate: "tool_call_update", toolCallId: "t", status: "completed", rawOutput },
+      },
+    ];
+    let input = "";
+    const cli = new DeltaCli({
+      source: "pi",
+      producerName: "Pi",
+      runProcess: async (_, { stdin }) => {
+        input = stdin ?? "";
+        return { tag: "exited", exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    await cli.appendRecords(THREAD, PRODUCER, records, new AbortController().signal);
+
+    const lines = input.split("\n");
+    expect(lines.pop()).toBe("");
+    expect(lines).toHaveLength(2);
+    expect([...lines.join("")].filter((char) => char < " " || char === "\u007f")).toEqual([]);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ update: { content: [{ text }] } });
+    expect(JSON.parse(lines[1]!)).toMatchObject({ update: { rawOutput } });
+  });
+
   test("acknowledges fenced records only for the matching turn sequence", async () => {
     const records = [{ sequence: 2, update: textRecord(2, "late output").update, turnSequence: 1 }];
     const append = (turnSequence: number) => {

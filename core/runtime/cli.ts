@@ -650,7 +650,9 @@ function serializeRecord(record: AppendRecord): string {
   const delta = activity && { work_origin: "external_agent", interaction_surface: "cli", activity_kind: activity };
   const format = (value: RecordingUpdate) => {
     const update = delta ? { ...value, _meta: { delta } } : value;
-    return `${JSON.stringify({ schemaVersion: 1, sequence, turnSequence, historical, update })}\n`;
+    // JSON.stringify leaves DEL raw, but `delta thread append` rejects it as a control character.
+    const json = JSON.stringify({ schemaVersion: 1, sequence, turnSequence, historical, update });
+    return `${json.replaceAll("\u007f", "\\u007f")}\n`;
   };
   const line = format(update);
   if (utf8ByteLength(line) <= MAX_RECORD_BYTES) return line;
