@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Threads no longer stop syncing when a message or tool output contains a DEL control character.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
