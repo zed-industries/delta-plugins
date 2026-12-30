@@ -10,3 +10,7 @@ Delta also tracks **code provenance**. With [Agent Blame](https://delta.dev/docs
 
 - [Delta for Pi](pi/README.md) — install the extension, share your first session, and set up live recording for subagents.
 - [Delta for Claude Code](https://github.com/zed-industries/delta-claude) — install the plugin from the Claude Code marketplace. The plugin lives in its own repository for now, but will later move here.
+
+## Community integrations in development
+
+- [Theorem](theorem/README.md) records a command-line session and its delegated tasks in separate Delta threads. Theorem maintains the integration. The guide includes a read-only check for the resulting thread tree.
